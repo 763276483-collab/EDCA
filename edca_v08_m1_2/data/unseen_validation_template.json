@@ -1,0 +1,47 @@
+{
+  "meta": {
+    "purpose": "Template for post-freeze unseen-story blind validation (Section 5.5). Do NOT mix with 60-question regression set.",
+    "rules": [
+      "All stories, entities, and phrasing must be strictly unseen during M1.2 development.",
+      "Seal with SHA-256 before running frozen M1.2 code once.",
+      "Keep gold strictly isolated from runtime queries."
+    ]
+  },
+  "turns_schema": [
+    "turn_id",
+    "owner_id",
+    "space",
+    "session_id",
+    "actor",
+    "recorded_at",
+    "text"
+  ],
+  "queries_schema": [
+    "query_id",
+    "owner_id",
+    "allowed_spaces",
+    "query_time",
+    "history",
+    "query",
+    "snapshot_ops"
+  ],
+  "gold_schema": [
+    "query_id",
+    "local_qid",
+    "group_id",
+    "category",
+    "pair_id",
+    "action",
+    "reason",
+    "target_turn_ids",
+    "acceptable_source_sets",
+    "quote_span",
+    "answer_point",
+    "missing_field",
+    "clarify_cues",
+    "forbidden_turn_ids"
+  ],
+  "turns": [],
+  "queries": [],
+  "gold": []
+}

@@ -1,0 +1,287 @@
+{
+  "meta": {
+    "total_pairs": 20
+  },
+  "pairs": [
+    {
+      "pair_id": "PAIR_H1",
+      "group_id": "G16",
+      "category": "H",
+      "pair_type": "cue_switch",
+      "query_ids": [
+        "cq_4c2047248beb",
+        "cq_ab0b14f0a032"
+      ],
+      "local_qids": [
+        "H01",
+        "H02"
+      ]
+    },
+    {
+      "pair_id": "PAIR_H2",
+      "group_id": "G17",
+      "category": "H",
+      "pair_type": "cue_switch_long_history",
+      "query_ids": [
+        "cq_164d01a493be",
+        "cq_5de474305643"
+      ],
+      "local_qids": [
+        "H03",
+        "H04"
+      ]
+    },
+    {
+      "pair_id": "PAIR_H3",
+      "group_id": "G18",
+      "category": "H",
+      "pair_type": "cue_switch",
+      "query_ids": [
+        "cq_2e351b34739e",
+        "cq_b3097a2112b0"
+      ],
+      "local_qids": [
+        "H05",
+        "H06"
+      ]
+    },
+    {
+      "pair_id": "PAIR_H4",
+      "group_id": "G19",
+      "category": "H",
+      "pair_type": "distractor_resistance",
+      "query_ids": [
+        "cq_3d9e689daff1",
+        "cq_765275df9de2"
+      ],
+      "local_qids": [
+        "H07",
+        "H08"
+      ]
+    },
+    {
+      "pair_id": "PAIR_H5",
+      "group_id": "G20",
+      "category": "H",
+      "pair_type": "clarify_recovery",
+      "query_ids": [
+        "cq_6fdba87282ae",
+        "cq_93e57f6d3fa5"
+      ],
+      "local_qids": [
+        "H09",
+        "H10"
+      ]
+    },
+    {
+      "pair_id": "PAIR_I1",
+      "group_id": "G21",
+      "category": "I",
+      "pair_type": "disambiguate",
+      "query_ids": [
+        "cq_8731674eb489",
+        "cq_b291ab59275d"
+      ],
+      "local_qids": [
+        "I01",
+        "I02"
+      ]
+    },
+    {
+      "pair_id": "PAIR_I2",
+      "group_id": "G22",
+      "category": "I",
+      "pair_type": "disambiguate",
+      "query_ids": [
+        "cq_5cbe371252da",
+        "cq_7f6d6a0071c2"
+      ],
+      "local_qids": [
+        "I03",
+        "I04"
+      ]
+    },
+    {
+      "pair_id": "PAIR_I3",
+      "group_id": "G23",
+      "category": "I",
+      "pair_type": "disambiguate",
+      "query_ids": [
+        "cq_e5e3321914eb",
+        "cq_c74fdae49844"
+      ],
+      "local_qids": [
+        "I05",
+        "I06"
+      ]
+    },
+    {
+      "pair_id": "PAIR_I4",
+      "group_id": "G24",
+      "category": "I",
+      "pair_type": "delete_reject",
+      "query_ids": [
+        "cq_cdb28a5e4af7",
+        "cq_f4ac522fbe19"
+      ],
+      "local_qids": [
+        "I07",
+        "I08"
+      ]
+    },
+    {
+      "pair_id": "PAIR_I5",
+      "group_id": "G25",
+      "category": "I",
+      "pair_type": "delete_reject_single_strong_distractor",
+      "query_ids": [
+        "cq_ff4522815aa8",
+        "cq_bb40bda24217"
+      ],
+      "local_qids": [
+        "I09",
+        "I10"
+      ]
+    },
+    {
+      "pair_id": "PAIR_D1",
+      "group_id": "G26",
+      "category": "D",
+      "pair_type": "same_event_attr_swap",
+      "query_ids": [
+        "cq_dd02436ddaf2",
+        "cq_79a50293234b"
+      ],
+      "local_qids": [
+        "D01",
+        "D02"
+      ]
+    },
+    {
+      "pair_id": "PAIR_D2",
+      "group_id": "G27",
+      "category": "D",
+      "pair_type": "same_event_attr_swap",
+      "query_ids": [
+        "cq_052f118e558b",
+        "cq_62734c8a7b04"
+      ],
+      "local_qids": [
+        "D03",
+        "D04"
+      ]
+    },
+    {
+      "pair_id": "PAIR_D3",
+      "group_id": "G28",
+      "category": "D",
+      "pair_type": "same_event_attr_swap",
+      "query_ids": [
+        "cq_06c9eb707947",
+        "cq_7c7bd03171c9"
+      ],
+      "local_qids": [
+        "D05",
+        "D06"
+      ]
+    },
+    {
+      "pair_id": "PAIR_D4",
+      "group_id": "G29",
+      "category": "D",
+      "pair_type": "same_event_reverse_append",
+      "query_ids": [
+        "cq_82bf9016aa0c",
+        "cq_b4f64c1cd5ad"
+      ],
+      "local_qids": [
+        "D07",
+        "D08"
+      ]
+    },
+    {
+      "pair_id": "PAIR_D5",
+      "group_id": "G30",
+      "category": "D",
+      "pair_type": "same_event_reverse_append",
+      "query_ids": [
+        "cq_339b1b63409b",
+        "cq_bf6b95f5070b"
+      ],
+      "local_qids": [
+        "D09",
+        "D10"
+      ]
+    },
+    {
+      "pair_id": "PAIR_R1",
+      "group_id": "G31",
+      "category": "R",
+      "pair_type": "person_role",
+      "query_ids": [
+        "cq_5d90627a2de0",
+        "cq_f74a0d25d17d"
+      ],
+      "local_qids": [
+        "R01",
+        "R02"
+      ]
+    },
+    {
+      "pair_id": "PAIR_R2",
+      "group_id": "G32",
+      "category": "R",
+      "pair_type": "money_role",
+      "query_ids": [
+        "cq_45c4f653cb6e",
+        "cq_a779767398a7"
+      ],
+      "local_qids": [
+        "R03",
+        "R04"
+      ]
+    },
+    {
+      "pair_id": "PAIR_R3",
+      "group_id": "G33",
+      "category": "R",
+      "pair_type": "bitemporal",
+      "query_ids": [
+        "cq_b0dc7adf12d4",
+        "cq_e3440d59306d"
+      ],
+      "local_qids": [
+        "R05",
+        "R06"
+      ]
+    },
+    {
+      "pair_id": "PAIR_R4",
+      "group_id": "G34",
+      "category": "R",
+      "pair_type": "location_role",
+      "query_ids": [
+        "cq_1fbd635265ce",
+        "cq_11dc535dfa84"
+      ],
+      "local_qids": [
+        "R07",
+        "R08"
+      ]
+    },
+    {
+      "pair_id": "PAIR_R5",
+      "group_id": "G35",
+      "category": "R",
+      "pair_type": "retell_vs_occurrence",
+      "query_ids": [
+        "cq_c7a152ee8df9",
+        "cq_bbff22f15c1f"
+      ],
+      "local_qids": [
+        "R09",
+        "R10"
+      ]
+    }
+  ]
+}

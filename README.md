@@ -1,0 +1,48 @@
+# EDCA Desktop v0.9
+
+> **EDCA — Your memory belongs to you, no matter which AI you choose.**
+
+**EDCA Desktop** is a **local-first, privacy-preserving, cross-agent long-term memory system**.  
+When you switch daily between **Antigravity, Codex, Claude Code, Gemini CLI, DeepSeek Harness, WorkBuddy, Cursor, VS Code Copilot, and ChatGPT**, EDCA keeps your decisions, preferences, project conventions, and personal context stored **strictly on your own machine**, delivering concise, verifiable, and space-isolated memory fragments on demand to any authorized AI.
+
+## Key Features
+- **100% Local-First & Private**: The core daemon binds strictly to `127.0.0.1` with per-user DPAPI/0600 IPC credentials and a local SQLite WAL database. API keys, Bearer tokens, and verification codes are automatically redacted before storage and delivery.
+- **Dual Offline Small Models**:
+  - **Semantic Retrieval**: Offline `BAAI/bge-small-zh-v1.5` fused with lexical search for fast hybrid retrieval (< 60 ms avg on 1,000 memories).
+  - **Entity Extraction**: Offline `PaddleNLP uie-nano` runs **strictly at write time** (zero query-time overhead) to enrich entities (`Person / Location / Time / Amount`).
+- **13 AI Client Integrations**:
+  - **Local Clients**: Standard UTF-8 **stdio MCP** (`edca_search_memory`, `edca_read_fragment`, `edca_save_memory`, `edca_connection_self_test`) + **Native Hooks** with one-click unified authorization.
+  - **ChatGPT Remote MCP**: Built-in **Streamable HTTP MCP + OAuth 2.1 (PKCE S256 + Dynamic Client Registration)** on an isolated port (OFF by default, never exposing local management APIs or the database). Works with **Cloudflare Tunnel** without needing a public IP, with instant one-click token revocation.
+- **Past History Import & LLM Curation**: Read-only local scanner to idempotently import past chats/memory files from connected agents, plus an optional LLM-assisted review & curation workflow.
+- **Full Provenance & Control**: Every memory links back to its verbatim quote, revision timeline, and retrieval clues, with pause/private modes and dual-mode cascade deletion.
+
+## Quick Start
+
+### Option A: All-in-One Offline Bundle (Recommended)
+Download `EDCA_Desktop_v0.9_完整版_含模型.zip` from **[Releases](https://github.com/763276483-collab/EDCA/releases)** (pre-bundled with `bge-small-zh-v1.5` and `uie-nano`).
+
+### Option B: Run from Source
+```powershell
+git clone https://github.com/763276483-collab/EDCA.git
+cd EDCA\edca_desktop
+
+# 1. Install Python dependencies (Python 3.9–3.11 recommended; pin paddlepaddle==2.6.2 & paddlenlp==2.6.1)
+pip install -r requirements.txt
+
+# 2. Download the two offline models (BAAI/bge-small-zh-v1.5 & PaddleNLP uie-nano)
+python scripts\download_models.py
+
+# 3. Run the 24-test end-to-end verification suite
+python -m unittest discover -s tests -p "test_*.py" -v
+
+# 4. Launch EDCA Desktop silently (Windows)
+wscript.exe scripts\launch_edca_silent.vbs
+```
+
+## Documentation
+- Agent deployment & operations guide: [`edca_desktop/AGENT_USAGE_AND_DEPLOY.md`](edca_desktop/AGENT_USAGE_AND_DEPLOY.md)
+- External Agent MCP/Hook connection guide: [`edca_desktop/docs/AGENT_CONNECT_GUIDE.md`](edca_desktop/docs/AGENT_CONNECT_GUIDE.md)
+- Project handover & architecture notes: [`edca_desktop/HANDOVER.md`](edca_desktop/HANDOVER.md)
+
+## License
+MIT License — see [`LICENSE`](LICENSE).

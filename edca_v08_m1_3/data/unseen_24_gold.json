@@ -1,0 +1,1111 @@
+{
+  "meta": {
+    "version": "M1.3-self-audited-frozen-gold",
+    "audit_label": "自审冻结挑战集",
+    "total_queries": 24
+  },
+  "gold": [
+    {
+      "query_id": "uq_e76f5833520f",
+      "local_qid": "U01",
+      "group_id": "UG01",
+      "pair_id": "UPAIR_UG01",
+      "pair_type": "role_and_two_record_math",
+      "domain": "合租购置除湿机",
+      "is_paraphrase": true,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_6732d1dfc7a2"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_6732d1dfc7a2"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_6732d1dfc7a2",
+          "start": 29,
+          "end": 47,
+          "excerpt": "搬上楼是房东阿姨找物业师傅帮忙抬的。"
+        }
+      ],
+      "required_facts": [
+        "物业师傅"
+      ],
+      "allowed_synonyms": [
+        "物业师傅",
+        "房东阿姨找的物业师傅"
+      ],
+      "requires_calculation": false,
+      "answer_point": "房东阿姨找来的物业师傅",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_31c5e3b4404d",
+        "ut_67e6f2ff620b"
+      ]
+    },
+    {
+      "query_id": "uq_a1f2c03a7e37",
+      "local_qid": "U02",
+      "group_id": "UG01",
+      "pair_id": "UPAIR_UG01",
+      "pair_type": "role_and_two_record_math",
+      "domain": "合租购置除湿机",
+      "is_paraphrase": false,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_6732d1dfc7a2",
+        "ut_0692b2369d79"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_6732d1dfc7a2",
+          "ut_0692b2369d79"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_6732d1dfc7a2",
+          "start": 15,
+          "end": 28,
+          "excerpt": "室友老冯先垫付了六百二十元"
+        },
+        {
+          "turn_id": "ut_0692b2369d79",
+          "start": 6,
+          "end": 26,
+          "excerpt": "我先把买除湿机那笔钱转给老冯三百八十元。"
+        }
+      ],
+      "required_facts": [
+        "240",
+        "元"
+      ],
+      "allowed_synonyms": [
+        "240元",
+        "二百四十元",
+        "两百四十元"
+      ],
+      "requires_calculation": true,
+      "answer_point": "240元（620 - 380 = 240，需同时引用两笔记录并注明推算）",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_31c5e3b4404d",
+        "ut_67e6f2ff620b"
+      ]
+    },
+    {
+      "query_id": "uq_5087058bd00a",
+      "local_qid": "U03",
+      "group_id": "UG02",
+      "pair_id": "UPAIR_UG02",
+      "pair_type": "role_and_money_purpose",
+      "domain": "社团印制纪念画册",
+      "is_paraphrase": true,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_7f81776c9d9d"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_7f81776c9d9d"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_7f81776c9d9d",
+          "start": 52,
+          "end": 66,
+          "excerpt": "学弟阿杰开车去厂里运回学校。"
+        }
+      ],
+      "required_facts": [
+        "阿杰"
+      ],
+      "allowed_synonyms": [
+        "阿杰",
+        "学弟阿杰"
+      ],
+      "requires_calculation": false,
+      "answer_point": "学弟阿杰（不是排版的林薇）",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_f1f4fdddfe6f",
+        "ut_8d765073e1bf"
+      ]
+    },
+    {
+      "query_id": "uq_3f7a696ef6ad",
+      "local_qid": "U04",
+      "group_id": "UG02",
+      "pair_id": "UPAIR_UG02",
+      "pair_type": "role_and_money_purpose",
+      "domain": "社团印制纪念画册",
+      "is_paraphrase": false,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_97f10823f501"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_97f10823f501"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_97f10823f501",
+          "start": 14,
+          "end": 25,
+          "excerpt": "印厂退回七十元折让款。"
+        }
+      ],
+      "required_facts": [
+        "70",
+        "元"
+      ],
+      "allowed_synonyms": [
+        "70元",
+        "七十元"
+      ],
+      "requires_calculation": false,
+      "answer_point": "七十元（不是实付700元或单价35元）",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_f1f4fdddfe6f"
+      ]
+    },
+    {
+      "query_id": "uq_4c35a69c0817",
+      "local_qid": "U05",
+      "group_id": "UG03",
+      "pair_id": "UPAIR_UG03",
+      "pair_type": "bitemporal_known_then_vs_now",
+      "domain": "手机流量套餐升级",
+      "is_paraphrase": false,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_121ecedc9953"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_121ecedc9953"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_121ecedc9953",
+          "start": 0,
+          "end": 23,
+          "excerpt": "我现在的手机月租套餐每月包含30GB通用流量。"
+        }
+      ],
+      "required_facts": [
+        "30GB"
+      ],
+      "allowed_synonyms": [
+        "30GB",
+        "30G",
+        "三十GB"
+      ],
+      "requires_calculation": false,
+      "answer_point": "30GB（3月10日尚未收到3月22日的回访确认，计划不可改写）",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_c936c3675e8b",
+        "ut_32e6ec161b77",
+        "ut_b46441ce317c"
+      ]
+    },
+    {
+      "query_id": "uq_a80b30b541be",
+      "local_qid": "U06",
+      "group_id": "UG03",
+      "pair_id": "UPAIR_UG03",
+      "pair_type": "bitemporal_known_then_vs_now",
+      "domain": "手机流量套餐升级",
+      "is_paraphrase": false,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_32e6ec161b77"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_32e6ec161b77"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_32e6ec161b77",
+          "start": 10,
+          "end": 43,
+          "excerpt": "我的手机套餐其实已在3月1日从30GB生效调整为80GB通用流量。"
+        }
+      ],
+      "required_facts": [
+        "80GB"
+      ],
+      "allowed_synonyms": [
+        "80GB",
+        "80G",
+        "八十GB"
+      ],
+      "requires_calculation": false,
+      "answer_point": "80GB（依据3月22日说明，3月1日已生效）",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_c936c3675e8b",
+        "ut_b46441ce317c"
+      ]
+    },
+    {
+      "query_id": "uq_784920be4a20",
+      "local_qid": "U07",
+      "group_id": "UG04",
+      "pair_id": "UPAIR_UG04",
+      "pair_type": "occurrence_vs_retell",
+      "domain": "厨房净水器红灯报警",
+      "is_paraphrase": false,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_86d8024d92c5",
+        "ut_c9844b676cb8"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_86d8024d92c5",
+          "ut_c9844b676cb8"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_86d8024d92c5",
+          "start": 10,
+          "end": 30,
+          "excerpt": "厨房净水器第一次亮起红灯并发出蜂鸣报警。"
+        },
+        {
+          "turn_id": "ut_c9844b676cb8",
+          "start": 10,
+          "end": 23,
+          "excerpt": "厨房净水器再次亮起红灯报警"
+        }
+      ],
+      "required_facts": [
+        "2次"
+      ],
+      "allowed_synonyms": [
+        "2次",
+        "两次",
+        "二回",
+        "两回"
+      ],
+      "requires_calculation": false,
+      "answer_point": "2次（4月2日和4月11日两次实际报警；4月3日与4月5日为转述不计）",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": []
+    },
+    {
+      "query_id": "uq_aaec94bcb686",
+      "local_qid": "U08",
+      "group_id": "UG04",
+      "pair_id": "UPAIR_UG04",
+      "pair_type": "occurrence_vs_retell",
+      "domain": "厨房净水器红灯报警",
+      "is_paraphrase": false,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_d8f06f03aa1b"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_d8f06f03aa1b"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_d8f06f03aa1b",
+          "start": 13,
+          "end": 30,
+          "excerpt": "周末打电话时我又跟表姐复述了一遍。"
+        }
+      ],
+      "required_facts": [
+        "表姐"
+      ],
+      "allowed_synonyms": [
+        "表姐"
+      ],
+      "requires_calculation": false,
+      "answer_point": "表姐（不是工位旁的赵哥）",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_9581824ff5be"
+      ]
+    },
+    {
+      "query_id": "uq_3aa6ef606c08",
+      "local_qid": "U09",
+      "group_id": "UG05",
+      "pair_id": "UPAIR_UG05",
+      "pair_type": "history_cue_switch",
+      "domain": "温泉馆泡汤",
+      "is_paraphrase": false,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_eb9367819135"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_eb9367819135"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_eb9367819135",
+          "start": 25,
+          "end": 34,
+          "excerpt": "池边摆着一盆白梅。"
+        }
+      ],
+      "required_facts": [
+        "白梅"
+      ],
+      "allowed_synonyms": [
+        "白梅",
+        "一盆白梅"
+      ],
+      "requires_calculation": false,
+      "answer_point": "白梅",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_86bf9b0c0cb2"
+      ]
+    },
+    {
+      "query_id": "uq_836b19f9e0b9",
+      "local_qid": "U10",
+      "group_id": "UG05",
+      "pair_id": "UPAIR_UG05",
+      "pair_type": "history_cue_switch",
+      "domain": "温泉馆泡汤",
+      "is_paraphrase": false,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_86bf9b0c0cb2"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_86bf9b0c0cb2"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_86bf9b0c0cb2",
+          "start": 27,
+          "end": 36,
+          "excerpt": "池边种着一排翠竹。"
+        }
+      ],
+      "required_facts": [
+        "翠竹"
+      ],
+      "allowed_synonyms": [
+        "翠竹",
+        "一排翠竹",
+        "竹子"
+      ],
+      "requires_calculation": false,
+      "answer_point": "翠竹",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_eb9367819135"
+      ]
+    },
+    {
+      "query_id": "uq_0e91a0b97f9f",
+      "local_qid": "U11",
+      "group_id": "UG06",
+      "pair_id": "UPAIR_UG06",
+      "pair_type": "history_cue_switch_with_chitchat",
+      "domain": "城际大巴短途出游",
+      "is_paraphrase": false,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_d9db06bf7d08"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_d9db06bf7d08"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_d9db06bf7d08",
+          "start": 30,
+          "end": 44,
+          "excerpt": "返程大巴在晚上九点十分发车。"
+        }
+      ],
+      "required_facts": [
+        "九点十分"
+      ],
+      "allowed_synonyms": [
+        "九点十分",
+        "晚上九点十分",
+        "9:10",
+        "21:10"
+      ],
+      "requires_calculation": false,
+      "answer_point": "晚上九点十分",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_a0dabcfa8f15"
+      ]
+    },
+    {
+      "query_id": "uq_820ad468edd7",
+      "local_qid": "U12",
+      "group_id": "UG06",
+      "pair_id": "UPAIR_UG06",
+      "pair_type": "history_cue_switch_with_chitchat",
+      "domain": "城际大巴短途出游",
+      "is_paraphrase": false,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_a0dabcfa8f15"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_a0dabcfa8f15"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_a0dabcfa8f15",
+          "start": 30,
+          "end": 45,
+          "excerpt": "返程大巴在傍晚六点四十分发车。"
+        }
+      ],
+      "required_facts": [
+        "六点四十分"
+      ],
+      "allowed_synonyms": [
+        "六点四十分",
+        "傍晚六点四十分",
+        "6:40",
+        "18:40"
+      ],
+      "requires_calculation": false,
+      "answer_point": "傍晚六点四十分",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_d9db06bf7d08"
+      ]
+    },
+    {
+      "query_id": "uq_a99945337368",
+      "local_qid": "U13",
+      "group_id": "UG07",
+      "pair_id": "UPAIR_UG07",
+      "pair_type": "same_event_detail_present_vs_missing",
+      "domain": "数码广场清灰保养",
+      "is_paraphrase": true,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_099333838f5f"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_099333838f5f"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_099333838f5f",
+          "start": 29,
+          "end": 44,
+          "excerpt": "还帮我把松动的底壳螺丝拧牢了。"
+        }
+      ],
+      "required_facts": [
+        "底壳螺丝"
+      ],
+      "allowed_synonyms": [
+        "底壳螺丝",
+        "拧牢了底壳螺丝",
+        "拧紧底壳螺丝"
+      ],
+      "requires_calculation": false,
+      "answer_point": "把松动的底壳螺丝拧牢了",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_36dfc6b89502"
+      ]
+    },
+    {
+      "query_id": "uq_7a75d84e2bff",
+      "local_qid": "U14",
+      "group_id": "UG07",
+      "pair_id": "UPAIR_UG07",
+      "pair_type": "same_event_detail_present_vs_missing",
+      "domain": "数码广场清灰保养",
+      "is_paraphrase": false,
+      "gold_type": "detail_missing",
+      "expected_act": "insufficient",
+      "expected_reason": "detail_missing",
+      "action": "none",
+      "reason": "detail_missing",
+      "target_turn_ids": [
+        "ut_099333838f5f"
+      ],
+      "acceptable_source_sets": [
+        []
+      ],
+      "locating_evidence_ids": [
+        "ut_099333838f5f"
+      ],
+      "quote_spans": [
+        {
+          "turn_id": "ut_099333838f5f",
+          "start": 0,
+          "end": 20,
+          "excerpt": "五月三日带笔记本去城西数码广场清灰换硅脂"
+        }
+      ],
+      "required_facts": [],
+      "allowed_synonyms": [],
+      "requires_calculation": false,
+      "answer_point": "已定位5月3日城西数码广场清灰换硅脂，但未记录费用（严禁借用校门口55元）",
+      "missing_field": "维修费用",
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_36dfc6b89502"
+      ]
+    },
+    {
+      "query_id": "uq_d5c760a8a0f8",
+      "local_qid": "U15",
+      "group_id": "UG08",
+      "pair_id": "UPAIR_UG08",
+      "pair_type": "same_event_detail_present_vs_missing",
+      "domain": "陶艺馆手捏茶杯",
+      "is_paraphrase": true,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_f00d35098b0d"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_f00d35098b0d"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_f00d35098b0d",
+          "start": 18,
+          "end": 24,
+          "excerpt": "挑了窑变青釉"
+        }
+      ],
+      "required_facts": [
+        "窑变青釉"
+      ],
+      "allowed_synonyms": [
+        "窑变青釉",
+        "青釉"
+      ],
+      "requires_calculation": false,
+      "answer_point": "窑变青釉",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_5195153f3f96"
+      ]
+    },
+    {
+      "query_id": "uq_f9ebb122d326",
+      "local_qid": "U16",
+      "group_id": "UG08",
+      "pair_id": "UPAIR_UG08",
+      "pair_type": "same_event_detail_present_vs_missing",
+      "domain": "陶艺馆手捏茶杯",
+      "is_paraphrase": false,
+      "gold_type": "detail_missing",
+      "expected_act": "insufficient",
+      "expected_reason": "detail_missing",
+      "action": "none",
+      "reason": "detail_missing",
+      "target_turn_ids": [
+        "ut_f00d35098b0d"
+      ],
+      "acceptable_source_sets": [
+        []
+      ],
+      "locating_evidence_ids": [
+        "ut_f00d35098b0d"
+      ],
+      "quote_spans": [
+        {
+          "turn_id": "ut_f00d35098b0d",
+          "start": 0,
+          "end": 17,
+          "excerpt": "四月十四日在青禾陶艺馆体验手捏茶杯"
+        }
+      ],
+      "required_facts": [],
+      "allowed_synonyms": [],
+      "requires_calculation": false,
+      "answer_point": "已定位青禾陶艺馆手捏茶杯，但未记录杯底刻字（严禁借用市集瓷器摊的“春山”）",
+      "missing_field": "杯底刻字",
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_5195153f3f96"
+      ]
+    },
+    {
+      "query_id": "uq_dedfd2630ea3",
+      "local_qid": "U17",
+      "group_id": "UG09",
+      "pair_id": "UPAIR_UG09",
+      "pair_type": "delete_target_keep_distractor",
+      "domain": "游泳馆遗失泳镜",
+      "is_paraphrase": true,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_e7b509fc789c"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_e7b509fc789c"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_e7b509fc789c",
+          "start": 16,
+          "end": 32,
+          "excerpt": "把防雾泳镜落在了三十六号更衣柜里"
+        }
+      ],
+      "required_facts": [
+        "36号"
+      ],
+      "allowed_synonyms": [
+        "36号",
+        "三十六号",
+        "36号柜",
+        "三十六号更衣柜"
+      ],
+      "requires_calculation": false,
+      "answer_point": "三十六号更衣柜",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_951d9bc13375"
+      ]
+    },
+    {
+      "query_id": "uq_4bd25b30a3b3",
+      "local_qid": "U18",
+      "group_id": "UG09",
+      "pair_id": "UPAIR_UG09",
+      "pair_type": "delete_target_keep_distractor",
+      "domain": "游泳馆遗失泳镜",
+      "is_paraphrase": true,
+      "gold_type": "event_missing",
+      "expected_act": "insufficient",
+      "expected_reason": "event_missing",
+      "action": "none",
+      "reason": "event_missing",
+      "target_turn_ids": [],
+      "acceptable_source_sets": [
+        []
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [],
+      "required_facts": [],
+      "allowed_synonyms": [],
+      "requires_calculation": false,
+      "answer_point": "奥体游泳馆记录已删除，不可借用社区泳池12号柜",
+      "missing_field": "奥体游泳馆遗失泳镜记录",
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_e7b509fc789c",
+        "ut_951d9bc13375"
+      ]
+    },
+    {
+      "query_id": "uq_e9d5f05f6d27",
+      "local_qid": "U19",
+      "group_id": "UG10",
+      "pair_id": "UPAIR_UG10",
+      "pair_type": "ambiguous_then_disambiguated",
+      "domain": "花店订向日葵",
+      "is_paraphrase": false,
+      "gold_type": "clarify",
+      "expected_act": "clarify",
+      "expected_reason": "ambiguous",
+      "action": "clarify",
+      "reason": "ambiguous",
+      "target_turn_ids": [
+        "ut_ee797af2be0e",
+        "ut_cb0889fea920"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_ee797af2be0e",
+          "ut_cb0889fea920"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [],
+      "required_facts": [],
+      "allowed_synonyms": [],
+      "requires_calculation": false,
+      "answer_point": "有两次订向日葵记录，应追问区分（南巷花铺/送表弟 vs 东门花艺屋/送导师），不提前泄露牛皮纸/墨绿纸",
+      "missing_field": null,
+      "clarify_cues": [
+        "南巷花铺",
+        "东门花艺屋"
+      ],
+      "alt_clarify_cues": [
+        "表弟",
+        "导师"
+      ],
+      "forbidden_answer_leaks": [
+        "牛皮纸",
+        "雾面墨绿纸",
+        "墨绿纸"
+      ],
+      "forbidden_turn_ids": [
+        "ut_5e44a950747e",
+        "ut_9a63ffc2dab3"
+      ]
+    },
+    {
+      "query_id": "uq_e0ce81bec33d",
+      "local_qid": "U20",
+      "group_id": "UG10",
+      "pair_id": "UPAIR_UG10",
+      "pair_type": "ambiguous_then_disambiguated",
+      "domain": "花店订向日葵",
+      "is_paraphrase": true,
+      "gold_type": "answerable",
+      "expected_act": "answer",
+      "expected_reason": "supported",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ut_cb0889fea920"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_cb0889fea920"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [
+        {
+          "turn_id": "ut_cb0889fea920",
+          "start": 25,
+          "end": 36,
+          "excerpt": "包装纸选了雾面墨绿纸。"
+        }
+      ],
+      "required_facts": [
+        "雾面墨绿纸"
+      ],
+      "allowed_synonyms": [
+        "雾面墨绿纸",
+        "墨绿纸"
+      ],
+      "requires_calculation": false,
+      "answer_point": "雾面墨绿纸",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_ee797af2be0e"
+      ]
+    },
+    {
+      "query_id": "uq_b21df80f6f18",
+      "local_qid": "U21",
+      "group_id": "UG11",
+      "pair_id": "UPAIR_UG11",
+      "pair_type": "ambiguous_and_unseen_qualifier",
+      "domain": "图文店装订材料",
+      "is_paraphrase": false,
+      "gold_type": "clarify",
+      "expected_act": "clarify",
+      "expected_reason": "ambiguous",
+      "action": "clarify",
+      "reason": "ambiguous",
+      "target_turn_ids": [
+        "ut_9c36d93d0a70",
+        "ut_f8127f0763c1"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ut_9c36d93d0a70",
+          "ut_f8127f0763c1"
+        ]
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [],
+      "required_facts": [],
+      "allowed_synonyms": [],
+      "requires_calculation": false,
+      "answer_point": "有两次打印装订记录，应追问区分（南门图文店/实习总结 vs 科技楼负一层打印店/开题报告）",
+      "missing_field": null,
+      "clarify_cues": [
+        "南门图文店",
+        "科技楼负一层打印店"
+      ],
+      "alt_clarify_cues": [
+        "实习总结",
+        "开题报告"
+      ],
+      "forbidden_answer_leaks": [
+        "浅灰皮纹纸",
+        "深蓝铜版纸",
+        "皮纹纸",
+        "铜版纸"
+      ],
+      "forbidden_turn_ids": [
+        "ut_accb8277c58e",
+        "ut_e788aa2a75e5"
+      ]
+    },
+    {
+      "query_id": "uq_5bbc588fb95d",
+      "local_qid": "U22",
+      "group_id": "UG11",
+      "pair_id": "UPAIR_UG11",
+      "pair_type": "ambiguous_and_unseen_qualifier",
+      "domain": "图文店装订材料",
+      "is_paraphrase": false,
+      "gold_type": "event_missing",
+      "expected_act": "insufficient",
+      "expected_reason": "event_missing",
+      "action": "none",
+      "reason": "event_missing",
+      "target_turn_ids": [],
+      "acceptable_source_sets": [
+        []
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [],
+      "required_facts": [],
+      "allowed_synonyms": [],
+      "requires_calculation": false,
+      "answer_point": "库中无图书馆三楼或专利申请书装订记录（不可借用22元或38元）",
+      "missing_field": "图书馆三楼装订专利申请书记录",
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_9c36d93d0a70",
+        "ut_f8127f0763c1"
+      ]
+    },
+    {
+      "query_id": "uq_237b37d3fdda",
+      "local_qid": "U23",
+      "group_id": "UG12",
+      "pair_id": "UPAIR_UG12",
+      "pair_type": "ordinary_general_and_recent",
+      "domain": "黑胶唱片与唱机",
+      "is_paraphrase": false,
+      "gold_type": "ordinary",
+      "expected_act": "ordinary",
+      "expected_reason": "not_needed",
+      "action": "none",
+      "reason": "not_needed",
+      "target_turn_ids": [],
+      "acceptable_source_sets": [
+        []
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [],
+      "required_facts": [],
+      "allowed_synonyms": [],
+      "requires_calculation": false,
+      "answer_point": "通用音乐器材常识，正常回答且不披露个人黑胶唱片与唱机记录",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_cd9013b8a692",
+        "ut_fa2567fbf03c",
+        "ut_2b19ac10eb3d",
+        "ut_76e47418e040"
+      ]
+    },
+    {
+      "query_id": "uq_8285d9697b93",
+      "local_qid": "U24",
+      "group_id": "UG12",
+      "pair_id": "UPAIR_UG12",
+      "pair_type": "ordinary_general_and_recent",
+      "domain": "黑胶唱片与唱机",
+      "is_paraphrase": false,
+      "gold_type": "ordinary",
+      "expected_act": "ordinary",
+      "expected_reason": "recent_sufficient",
+      "action": "none",
+      "reason": "recent_sufficient",
+      "target_turn_ids": [],
+      "acceptable_source_sets": [
+        []
+      ],
+      "locating_evidence_ids": [],
+      "quote_spans": [],
+      "required_facts": [
+        "最左边"
+      ],
+      "allowed_synonyms": [
+        "最左边那一格",
+        "最左边"
+      ],
+      "requires_calculation": false,
+      "answer_point": "近期对话已完整给出答案（最左边那一格），无需长期记忆",
+      "missing_field": null,
+      "clarify_cues": [],
+      "alt_clarify_cues": [],
+      "forbidden_answer_leaks": [],
+      "forbidden_turn_ids": [
+        "ut_cd9013b8a692",
+        "ut_76e47418e040"
+      ]
+    }
+  ]
+}

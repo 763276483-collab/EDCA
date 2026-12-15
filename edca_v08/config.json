@@ -1,0 +1,64 @@
+{
+  "version": "0.8-draft.1",
+  "timezone_offset": "+08:00",
+  "write": {
+    "w_d": 0.5,
+    "w_b": 0.3,
+    "w_u": 0.2,
+    "w_threshold": 0.5,
+    "summary_min_chars": 30,
+    "summary_max_chars": 80,
+    "importance_mode": "rule"
+  },
+  "impression": {
+    "min_independent_events": 3,
+    "min_ratio": 0.6666666667
+  },
+  "retrieval": {
+    "weight_semantic": 0.65,
+    "weight_lexical": 0.35,
+    "top_k_per_channel": 12,
+    "extra_exact_entity_k": 4,
+    "extra_related_k": 4,
+    "max_history_turns": 6,
+    "history_decay": 0.8,
+    "a_topic_switch": 0.0,
+    "a_clarify_or_anaphora": 0.65,
+    "a_partial_context": 0.25,
+    "a_default": 0.0,
+    "enable_history": true,
+    "enable_raw_text_channel": true,
+    "enable_semantic_channel": false,
+    "enable_uie_channel": false,
+    "enable_confirmed_relations": true,
+    "enable_embedding_cache": true
+  },
+  "association": {
+    "base_coeff": 0.91,
+    "freq_coeff": 0.05,
+    "salience_coeff": 0.04,
+    "freq_log_cap": 1000,
+    "top_groups": 3,
+    "enable_association_boost": true
+  },
+  "decision": {
+    "r_min_threshold": 0.45,
+    "r_ambiguity_gap": 0.1,
+    "pending_timeout_minutes": 10,
+    "max_clarify_rounds": 1,
+    "enable_detail_verification": true,
+    "summary_only_retrieval": false,
+    "direct_top2_bypass": false,
+    "call_value_mode": "rule"
+  },
+  "evidence": {
+    "budget_limit": 256,
+    "budget_unit": "chars",
+    "test_budgets": [
+      128,
+      256,
+      512
+    ],
+    "llm_mode": "preview"
+  }
+}

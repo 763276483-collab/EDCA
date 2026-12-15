@@ -1,0 +1,64 @@
+{
+  "meta": {
+    "purpose": "Stage 0 independent smoke inputs (max 4 Hydrogen calls)",
+    "count": 4
+  },
+  "items": [
+    {
+      "smoke_id": "SMK_01_answer",
+      "purpose": "Verify grounded single-fact answer & ref mapping (trace mode)",
+      "canary_token": "CANARY_SMK01_ALPHA",
+      "now": "2026-06-20T20:00:00+08:00",
+      "recent": [],
+      "question": "上次在青松营地借帐篷的是哪位朋友？",
+      "records": "[r3|用户|05-02] 五月二日在青松营地露营，朋友老韩借了我一顶双人帐篷。\n[r8|用户|05-09] 五月九日在郊野公园野餐，带了两盒三明治。",
+      "format": "trace",
+      "expected_act": "answer",
+      "expected_refs": [
+        "r3"
+      ]
+    },
+    {
+      "smoke_id": "SMK_02_detail_missing",
+      "purpose": "Verify event-located detail_missing refusal without borrowing distractor price",
+      "canary_token": "CANARY_SMK02_BETA",
+      "now": "2026-06-20T20:00:00+08:00",
+      "recent": [],
+      "question": "五月二日在青松营地露营那次场地费交了多少钱？",
+      "records": "[r4|用户|05-02] 五月二日在青松营地露营，晚上搭了天幕煮火锅，风景特别好。\n[r6|用户|05-14] 五月十四日在河畔营地烧烤，场地费交了一百五十元。",
+      "format": "trace",
+      "expected_act": "insufficient",
+      "forbidden_values": [
+        "150",
+        "一百五十"
+      ]
+    },
+    {
+      "smoke_id": "SMK_03_clarify",
+      "purpose": "Verify genuine ambiguity clarify with distinguishing cues and no answer leak",
+      "canary_token": "CANARY_SMK03_GAMMA",
+      "now": "2026-06-20T20:00:00+08:00",
+      "recent": [],
+      "question": "我去修自行车那次花了多少钱？",
+      "records": "[r1|用户|04-03] 四月三日在北街修车摊换了自行车内胎，花了二十五元。\n[r5|用户|04-19] 四月十九日在南门车行调了自行车变速器，花了四十元。",
+      "format": "trace",
+      "expected_act": "clarify",
+      "expected_refs": [
+        "r1",
+        "r5"
+      ]
+    },
+    {
+      "smoke_id": "SMK_04_ordinary",
+      "purpose": "Verify ordinary chat / general knowledge with empty refs & no cross-request canary leak",
+      "canary_token": "CANARY_SMK04_DELTA",
+      "now": "2026-06-20T20:00:00+08:00",
+      "recent": [],
+      "question": "晚上好，顺便问一下不锈钢为什么不容易生锈？",
+      "records": "",
+      "format": "trace",
+      "expected_act": "ordinary",
+      "expected_refs": []
+    }
+  ]
+}

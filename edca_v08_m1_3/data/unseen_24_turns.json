@@ -1,0 +1,442 @@
+{
+  "meta": {
+    "version": "M1.3-self-audited-frozen",
+    "owner_id": "u_m13",
+    "space": "unseen_life",
+    "total_turns": 48
+  },
+  "turns": [
+    {
+      "turn_id": "ut_6732d1dfc7a2",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_60969659fe47",
+      "actor": "user",
+      "recorded_at": "2026-03-04T12:00:00+08:00",
+      "text": "搬进新合租房时买了一台除湿机，室友老冯先垫付了六百二十元，搬上楼是房东阿姨找物业师傅帮忙抬的。"
+    },
+    {
+      "turn_id": "ut_0692b2369d79",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_694cd48b2c71",
+      "actor": "user",
+      "recorded_at": "2026-03-08T12:00:00+08:00",
+      "text": "发完工资后，我先把买除湿机那笔钱转给老冯三百八十元。"
+    },
+    {
+      "turn_id": "ut_31c5e3b4404d",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_fb2b339b5ff7",
+      "actor": "user",
+      "recorded_at": "2026-03-14T12:00:00+08:00",
+      "text": "周末把旧落地扇挂到小区闲置群卖给邻居阿强，收了一百一十元。"
+    },
+    {
+      "turn_id": "ut_67e6f2ff620b",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_bbedad23d058",
+      "actor": "user",
+      "recorded_at": "2026-03-19T12:00:00+08:00",
+      "text": "室友小唐在客厅新添了一张折叠餐桌，花了二百六十元。"
+    },
+    {
+      "turn_id": "ut_7f81776c9d9d",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_f26d38282bcb",
+      "actor": "user",
+      "recorded_at": "2026-02-11T12:00:00+08:00",
+      "text": "给摄影社印纪念画册，印厂报价单写着每本三十五元，最后谈下来实付总价七百元，定稿排版是学姐林薇通宵改完的，学弟阿杰开车去厂里运回学校。"
+    },
+    {
+      "turn_id": "ut_97f10823f501",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_1b2ac7fca9be",
+      "actor": "user",
+      "recorded_at": "2026-02-15T12:00:00+08:00",
+      "text": "核对画册发现有两本封面折角，印厂退回七十元折让款。"
+    },
+    {
+      "turn_id": "ut_f1f4fdddfe6f",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_cf28b2f19bdd",
+      "actor": "user",
+      "recorded_at": "2026-02-19T12:00:00+08:00",
+      "text": "社团迎新海报找校外快印店打了十张，花了九十五元。"
+    },
+    {
+      "turn_id": "ut_8d765073e1bf",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_e1ff32531e33",
+      "actor": "user",
+      "recorded_at": "2026-02-24T12:00:00+08:00",
+      "text": "把剩下的纪念画册存进了活动室铁皮柜第二层。"
+    },
+    {
+      "turn_id": "ut_121ecedc9953",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_6b3b1f15d339",
+      "actor": "user",
+      "recorded_at": "2026-02-04T12:00:00+08:00",
+      "text": "我现在的手机月租套餐每月包含30GB通用流量。"
+    },
+    {
+      "turn_id": "ut_c936c3675e8b",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_84fdb29c5947",
+      "actor": "user",
+      "recorded_at": "2026-02-10T12:00:00+08:00",
+      "text": "我打算下个月把手机流量套餐换成80GB的档位。"
+    },
+    {
+      "turn_id": "ut_32e6ec161b77",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_56ac2ba7e224",
+      "actor": "user",
+      "recorded_at": "2026-03-22T12:00:00+08:00",
+      "text": "营业厅客服回访确认，我的手机套餐其实已在3月1日从30GB生效调整为80GB通用流量。"
+    },
+    {
+      "turn_id": "ut_b46441ce317c",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_57e205ab725c",
+      "actor": "assistant",
+      "recorded_at": "2026-03-25T12:00:00+08:00",
+      "text": "我猜你的套餐通话时长可能也一起涨到了五百分钟。"
+    },
+    {
+      "turn_id": "ut_86d8024d92c5",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_263e77b1edac",
+      "actor": "user",
+      "recorded_at": "2026-04-02T12:00:00+08:00",
+      "text": "四月二日晚上接水时，厨房净水器第一次亮起红灯并发出蜂鸣报警。"
+    },
+    {
+      "turn_id": "ut_9581824ff5be",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_1371348e2d2f",
+      "actor": "user",
+      "recorded_at": "2026-04-03T12:00:00+08:00",
+      "text": "昨晚厨房净水器亮红灯报警那事，今天上班我又讲给工位旁的赵哥听了。"
+    },
+    {
+      "turn_id": "ut_d8f06f03aa1b",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_f224c1222336",
+      "actor": "user",
+      "recorded_at": "2026-04-05T12:00:00+08:00",
+      "text": "前几天净水器亮红灯那件事，周末打电话时我又跟表姐复述了一遍。"
+    },
+    {
+      "turn_id": "ut_c9844b676cb8",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_85244a52e87b",
+      "actor": "user",
+      "recorded_at": "2026-04-11T12:00:00+08:00",
+      "text": "四月十一日早起烧水，厨房净水器再次亮起红灯报警，我赶紧下单买了新滤芯。"
+    },
+    {
+      "turn_id": "ut_eb9367819135",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_7ef64cfdf712",
+      "actor": "user",
+      "recorded_at": "2026-03-07T12:00:00+08:00",
+      "text": "三月七日在城东温泉山庄泡私汤，门口送了两张姜茶券，池边摆着一盆白梅。"
+    },
+    {
+      "turn_id": "ut_86bf9b0c0cb2",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_511ef66717b8",
+      "actor": "user",
+      "recorded_at": "2026-03-21T12:00:00+08:00",
+      "text": "三月二十一日在竹林山谷温泉馆泡汤，前台给换了加厚浴袍，池边种着一排翠竹。"
+    },
+    {
+      "turn_id": "ut_bb4f17aea8d7",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_5d7109ec6be0",
+      "actor": "user",
+      "recorded_at": "2026-04-01T12:00:00+08:00",
+      "text": "买了一块速干吸水毛巾准备出游带。"
+    },
+    {
+      "turn_id": "ut_9e124582c0d7",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_2c541847b44d",
+      "actor": "user",
+      "recorded_at": "2026-04-04T12:00:00+08:00",
+      "text": "网上收藏了一份冬季泡温泉注意事项攻略。"
+    },
+    {
+      "turn_id": "ut_d9db06bf7d08",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_65258fb2acc6",
+      "actor": "user",
+      "recorded_at": "2026-04-09T12:00:00+08:00",
+      "text": "四月九日坐城际大巴去古镇看花灯，半路服务区买了一袋现炒板栗，返程大巴在晚上九点十分发车。"
+    },
+    {
+      "turn_id": "ut_a0dabcfa8f15",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_ef1cbddf2fd6",
+      "actor": "user",
+      "recorded_at": "2026-04-23T12:00:00+08:00",
+      "text": "四月二十三日坐大巴去江边湿地观鸟，半路司机停在加油站换备胎，返程大巴在傍晚六点四十分发车。"
+    },
+    {
+      "turn_id": "ut_00325bb23ed6",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_5782fc3b76fa",
+      "actor": "user",
+      "recorded_at": "2026-04-28T12:00:00+08:00",
+      "text": "把晕车贴和颈枕收进了随身双肩包夹层。"
+    },
+    {
+      "turn_id": "ut_235cd7e2db1b",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_014322a4d45c",
+      "actor": "user",
+      "recorded_at": "2026-05-02T12:00:00+08:00",
+      "text": "朋友发来几张湿地白鹭的抓拍照片。"
+    },
+    {
+      "turn_id": "ut_099333838f5f",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_75282f9f2753",
+      "actor": "user",
+      "recorded_at": "2026-05-03T12:00:00+08:00",
+      "text": "五月三日带笔记本去城西数码广场清灰换硅脂，老板半小时搞定，还帮我把松动的底壳螺丝拧牢了。"
+    },
+    {
+      "turn_id": "ut_36dfc6b89502",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_a5e7fff49d44",
+      "actor": "user",
+      "recorded_at": "2026-05-11T12:00:00+08:00",
+      "text": "五月十一日去校门口维修铺给平板贴膜加清灰，那次收了五十五元。"
+    },
+    {
+      "turn_id": "ut_28c9019008d1",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_98e436dae33f",
+      "actor": "user",
+      "recorded_at": "2026-05-14T12:00:00+08:00",
+      "text": "买了一把电动吹尘枪用来平时清理键盘缝隙。"
+    },
+    {
+      "turn_id": "ut_e907d3d49f4e",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_93c9c9e30017",
+      "actor": "user",
+      "recorded_at": "2026-05-18T12:00:00+08:00",
+      "text": "换完硅脂后烤机满载温度直接降了十二度。"
+    },
+    {
+      "turn_id": "ut_f00d35098b0d",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_eb3c6a09bf14",
+      "actor": "user",
+      "recorded_at": "2026-04-14T12:00:00+08:00",
+      "text": "四月十四日在青禾陶艺馆体验手捏茶杯，挑了窑变青釉，老板说烧好要等两周再去自提。"
+    },
+    {
+      "turn_id": "ut_5195153f3f96",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_40209dcfd38b",
+      "actor": "user",
+      "recorded_at": "2026-04-26T12:00:00+08:00",
+      "text": "四月二十六日在市集瓷器摊买了一只现成手工茶杯，杯底刻着“春山”二字，花了八十八元。"
+    },
+    {
+      "turn_id": "ut_3722d0f40b39",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_7a3bc4c0ee37",
+      "actor": "user",
+      "recorded_at": "2026-04-29T12:00:00+08:00",
+      "text": "把取回来的茶杯放在书房架子第二格。"
+    },
+    {
+      "turn_id": "ut_d555af7a9178",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_9479d698f6f5",
+      "actor": "user",
+      "recorded_at": "2026-05-01T12:00:00+08:00",
+      "text": "朋友说拉坯比手捏更容易把杯壁做匀称。"
+    },
+    {
+      "turn_id": "ut_e7b509fc789c",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_b752d5063bdc",
+      "actor": "user",
+      "recorded_at": "2026-05-08T12:00:00+08:00",
+      "text": "五月八日在奥体游泳馆游完一千米，把防雾泳镜落在了三十六号更衣柜里，第二天去前台凭手环领回来了。"
+    },
+    {
+      "turn_id": "ut_951d9bc13375",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_cfcdd9fb2c08",
+      "actor": "user",
+      "recorded_at": "2026-05-16T12:00:00+08:00",
+      "text": "五月十六日在社区室内泳池游泳，把硅胶泳帽落在了十二号柜子里。"
+    },
+    {
+      "turn_id": "ut_734acfc460f2",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_5473279421e2",
+      "actor": "user",
+      "recorded_at": "2026-05-19T12:00:00+08:00",
+      "text": "新买了一瓶泳镜防雾喷剂装进泳包侧袋。"
+    },
+    {
+      "turn_id": "ut_f1de072c2ef2",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_9f4d86769f96",
+      "actor": "user",
+      "recorded_at": "2026-05-22T12:00:00+08:00",
+      "text": "办了张十次游泳次卡，有效期半年。"
+    },
+    {
+      "turn_id": "ut_ee797af2be0e",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_b090bf64136e",
+      "actor": "user",
+      "recorded_at": "2026-03-12T12:00:00+08:00",
+      "text": "三月十二日在南巷花铺订了一束向日葵送给表弟毕业，包装纸选了牛皮纸。"
+    },
+    {
+      "turn_id": "ut_cb0889fea920",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_bec3fb5741a7",
+      "actor": "user",
+      "recorded_at": "2026-04-18T12:00:00+08:00",
+      "text": "四月十八日在东门花艺屋订了一束向日葵送给导师生日，包装纸选了雾面墨绿纸。"
+    },
+    {
+      "turn_id": "ut_5e44a950747e",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_6476762d9d3a",
+      "actor": "user",
+      "recorded_at": "2026-04-22T12:00:00+08:00",
+      "text": "客厅花瓶里的洋桔梗换了清水加了保鲜剂。"
+    },
+    {
+      "turn_id": "ut_9a63ffc2dab3",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_632bad6a8dbf",
+      "actor": "user",
+      "recorded_at": "2026-04-25T12:00:00+08:00",
+      "text": "刷到一篇教怎么给向日葵剪根保鲜的帖子。"
+    },
+    {
+      "turn_id": "ut_9c36d93d0a70",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_f7615223f877",
+      "actor": "user",
+      "recorded_at": "2026-04-04T12:00:00+08:00",
+      "text": "四月四日在南门图文店打印装订了实习总结，封面用了浅灰皮纹纸，共花了二十二元。"
+    },
+    {
+      "turn_id": "ut_f8127f0763c1",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_63e8f634762c",
+      "actor": "user",
+      "recorded_at": "2026-05-09T12:00:00+08:00",
+      "text": "五月九日在科技楼负一层打印店打印装订了开题报告，封面用了深蓝铜版纸，共花了三十八元。"
+    },
+    {
+      "turn_id": "ut_accb8277c58e",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_269290116f73",
+      "actor": "user",
+      "recorded_at": "2026-05-12T12:00:00+08:00",
+      "text": "书包侧袋里放了一个装订好的透明文件夹。"
+    },
+    {
+      "turn_id": "ut_e788aa2a75e5",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_3c35ab284f74",
+      "actor": "user",
+      "recorded_at": "2026-05-15T12:00:00+08:00",
+      "text": "把电子版报告备份到了移动硬盘。"
+    },
+    {
+      "turn_id": "ut_cd9013b8a692",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_745710ecbf39",
+      "actor": "user",
+      "recorded_at": "2026-03-15T12:00:00+08:00",
+      "text": "三月十五日在二手音像店淘了一张爵士黑胶唱片，花了九十元，封套保存得挺新。"
+    },
+    {
+      "turn_id": "ut_fa2567fbf03c",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_3f510a3762af",
+      "actor": "user",
+      "recorded_at": "2026-03-28T12:00:00+08:00",
+      "text": "给书房的直驱黑胶唱机换了新的椭圆唱针，底噪小了不少。"
+    },
+    {
+      "turn_id": "ut_2b19ac10eb3d",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_4a3b49833e5f",
+      "actor": "user",
+      "recorded_at": "2026-04-06T12:00:00+08:00",
+      "text": "买了一把碳纤维抗静电刷，每次放唱片前先扫一圈灰。"
+    },
+    {
+      "turn_id": "ut_76e47418e040",
+      "owner_id": "u_m13",
+      "space": "unseen_life",
+      "session_id": "usess_ea2b6790d202",
+      "actor": "user",
+      "recorded_at": "2026-04-12T12:00:00+08:00",
+      "text": "把黑胶唱片全部竖着插进防潮木箱里，防止压弯变形。"
+    }
+  ]
+}

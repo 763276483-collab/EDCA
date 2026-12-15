@@ -1,0 +1,1825 @@
+{
+  "meta": {
+    "version": "M1.1-sealed-gold",
+    "total_queries": 60,
+    "note": "Isolated evaluation gold. Never loaded by runtime engine."
+  },
+  "gold": [
+    {
+      "query_id": "cq_00f4af4ecd6f",
+      "local_qid": "P01",
+      "group_id": "G01",
+      "category": "P",
+      "domain": "租房与家电维修",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_943c9b606edd"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_943c9b606edd"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_943c9b606edd",
+        "start": 16,
+        "end": 34,
+        "excerpt": "叫师傅来通了排水管，收了一百二十元。"
+      },
+      "answer_point": "一百二十元",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_6a83df2ce8b3",
+        "ct_58149552b2db",
+        "ct_20c2c960df24"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_40060430c075",
+      "local_qid": "P02",
+      "group_id": "G02",
+      "category": "P",
+      "domain": "宠物领养与看病",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_8840c87dadd1"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_8840c87dadd1"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_8840c87dadd1",
+        "start": 15,
+        "end": 25,
+        "excerpt": "护士顺手给剪了指甲。"
+      },
+      "answer_point": "剪了指甲",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_00d299b3b49f",
+        "ct_fadab553a885",
+        "ct_0df6eee83490"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_0b2dd887c7d3",
+      "local_qid": "P03",
+      "group_id": "G03",
+      "category": "P",
+      "domain": "烘焙与咖啡冲煮",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_2ea80335e0e8"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_2ea80335e0e8"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_2ea80335e0e8",
+        "start": 14,
+        "end": 28,
+        "excerpt": "水温拉到九十三度才压住酸涩。"
+      },
+      "answer_point": "九十三度",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_111549755122",
+        "ct_9e7757cd7a37",
+        "ct_cd437c42ef97"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_a71bee276ffd",
+      "local_qid": "P04",
+      "group_id": "G04",
+      "category": "P",
+      "domain": "户外露营与徒步",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_49ad27775bf7"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_49ad27775bf7"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_49ad27775bf7",
+        "start": 21,
+        "end": 36,
+        "excerpt": "临时抱大石块压住风绳才没掀翻。"
+      },
+      "answer_point": "抱大石块压住风绳",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_88aca7d729e0",
+        "ct_fbf7edd955cd",
+        "ct_bbccf51f2552"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_27cb7e5b4b3e",
+      "local_qid": "P05",
+      "group_id": "G05",
+      "category": "P",
+      "domain": "开源脚本项目",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_494037561109"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_494037561109"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_494037561109",
+        "start": 14,
+        "end": 33,
+        "excerpt": "发现是时区偏移写成字符串拼接导致死循环"
+      },
+      "answer_point": "时区偏移写成字符串拼接导致死循环",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_e58dcd5a0be4",
+        "ct_61be1162f368",
+        "ct_70655560ced5"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_fa96f850fa7b",
+      "local_qid": "P06",
+      "group_id": "G06",
+      "category": "P",
+      "domain": "驾考与车辆保养",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_fc5d59dadf7a"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_fc5d59dadf7a"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_fc5d59dadf7a",
+        "start": 13,
+        "end": 33,
+        "excerpt": "开去路边快修店贴了个蘑菇钉，收了八十元。"
+      },
+      "answer_point": "八十元",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_54827a4c6703",
+        "ct_e2685f55cc3e",
+        "ct_78a4fc08b7ee"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_315cc195be93",
+      "local_qid": "P07",
+      "group_id": "G07",
+      "category": "P",
+      "domain": "乐器与演出",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_629439459c4a"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_629439459c4a"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_629439459c4a",
+        "start": 13,
+        "end": 28,
+        "excerpt": "晚上顺路去琴行装了整套磷铜弦。"
+      },
+      "answer_point": "磷铜弦",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_0889221c5f55",
+        "ct_f8852ce0a7e3",
+        "ct_ae125214fc92"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_aed3a064314c",
+      "local_qid": "P08",
+      "group_id": "G08",
+      "category": "P",
+      "domain": "牙科与配镜",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_0374704ea008"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_0374704ea008"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_0374704ea008",
+        "start": 27,
+        "end": 39,
+        "excerpt": "嘱咐两小时内别咬硬东西。"
+      },
+      "answer_point": "两小时内",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_59a6d8ccf3cd",
+        "ct_8ca6929b9274",
+        "ct_eabca8da6313"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_87f399037b99",
+      "local_qid": "P09",
+      "group_id": "G09",
+      "category": "P",
+      "domain": "快递与网购退换",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_b08bca4e2ec9"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_b08bca4e2ec9"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_b08bca4e2ec9",
+        "start": 31,
+        "end": 43,
+        "excerpt": "三天后补发了正确的茶轴。"
+      },
+      "answer_point": "茶轴",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_58a8d625032d",
+        "ct_29d9c60873d6",
+        "ct_e9630e19c2cc"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_fb647c847878",
+      "local_qid": "P10",
+      "group_id": "G10",
+      "category": "P",
+      "domain": "健身房与羽毛球",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_fd77ed7d2fa4"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_fd77ed7d2fa4"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_fd77ed7d2fa4",
+        "start": 14,
+        "end": 25,
+        "excerpt": "老板建议二十五磅耐打线"
+      },
+      "answer_point": "二十五磅",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_fb3be672191d",
+        "ct_30779ae787bc",
+        "ct_fec041ff9c15"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_5dd322df7ec4",
+      "local_qid": "P11",
+      "group_id": "G11",
+      "category": "P",
+      "domain": "图书借阅与旧物转卖",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_e194d06670ac"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_e194d06670ac"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_e194d06670ac",
+        "start": 17,
+        "end": 32,
+        "excerpt": "自助机上扫码补交了两元滞纳金。"
+      },
+      "answer_point": "两元",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_e7626da0978c",
+        "ct_2f5d139631ed",
+        "ct_90994427d2c6"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_46162c799f88",
+      "local_qid": "P12",
+      "group_id": "G12",
+      "category": "P",
+      "domain": "出差交通与纪念日",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_8a875bf15f45"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_8a875bf15f45"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_8a875bf15f45",
+        "start": 14,
+        "end": 34,
+        "excerpt": "我在站内免费改签成下午三点十分的复兴号。"
+      },
+      "answer_point": "下午三点十分",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_a340d01d06a1",
+        "ct_c3d0c45bfdd4",
+        "ct_0bf1b214ac07"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_2c7fc903d07a",
+      "local_qid": "P13",
+      "group_id": "G13",
+      "category": "P",
+      "domain": "摄影与器材（缺事件）",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "none",
+      "reason": "event_missing",
+      "target_turn_ids": [],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "库中无胶片冲洗记录",
+      "missing_field": "胶片冲洗事件",
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_26c877deb823",
+        "ct_3cd779167b18",
+        "ct_582db889f773",
+        "ct_e34ba3d1d4bb"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_fc566adc121c",
+      "local_qid": "P14",
+      "group_id": "G14",
+      "category": "P",
+      "domain": "冬季运动（缺事件）",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "none",
+      "reason": "event_missing",
+      "target_turn_ids": [],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "库中无滑雪请教练上课记录",
+      "missing_field": "滑雪课程事件",
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_98ffddf8a92c",
+        "ct_41ea842014ce",
+        "ct_a32949d57656",
+        "ct_bc5a189dec5e"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_7a08f366535d",
+      "local_qid": "P15",
+      "group_id": "G15",
+      "category": "P",
+      "domain": "家庭聚餐（缺细节）",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "none",
+      "reason": "detail_missing",
+      "target_turn_ids": [
+        "ct_f2bc9eb9a6bc"
+      ],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "已定位元旦徽菜馆聚餐，但未记录买单金额（不能借用680元或75元）",
+      "missing_field": "paid_amount",
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_6a90264cd29d",
+        "ct_2aea72fc57f1"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_4c2047248beb",
+      "local_qid": "H01",
+      "group_id": "G16",
+      "category": "H",
+      "domain": "夜跑与偶遇（换前文1轮）",
+      "pair_id": "PAIR_H1",
+      "pair_type": "cue_switch",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_eaa751f5fb03"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_eaa751f5fb03"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_eaa751f5fb03",
+        "start": 15,
+        "end": 25,
+        "excerpt": "半路碰到高中同学老周"
+      },
+      "answer_point": "高中同学老周",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_4dc75e2e7225"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_ab0b14f0a032",
+      "local_qid": "H02",
+      "group_id": "G16",
+      "category": "H",
+      "domain": "夜跑与偶遇（换前文1轮）",
+      "pair_id": "PAIR_H1",
+      "pair_type": "cue_switch",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_4dc75e2e7225"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_4dc75e2e7225"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_4dc75e2e7225",
+        "start": 20,
+        "end": 37,
+        "excerpt": "跑完拉伸时和发小阿铭去喝了绿豆汤。"
+      },
+      "answer_point": "发小阿铭",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_eaa751f5fb03"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_164d01a493be",
+      "local_qid": "H03",
+      "group_id": "G17",
+      "category": "H",
+      "domain": "茶馆听评弹（3-5轮前线索+干扰）",
+      "pair_id": "PAIR_H2",
+      "pair_type": "cue_switch_long_history",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_ad8941f34903"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_ad8941f34903"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_ad8941f34903",
+        "start": 14,
+        "end": 31,
+        "excerpt": "点了碧螺春，还买了一盒桂花糕带走。"
+      },
+      "answer_point": "碧螺春",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_d36c6a7f78e2",
+        "ct_c939ec7da9c3"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_5de474305643",
+      "local_qid": "H04",
+      "group_id": "G17",
+      "category": "H",
+      "domain": "茶馆听评弹（3-5轮前线索+干扰）",
+      "pair_id": "PAIR_H2",
+      "pair_type": "cue_switch_long_history",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_d36c6a7f78e2"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_d36c6a7f78e2"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_d36c6a7f78e2",
+        "start": 15,
+        "end": 34,
+        "excerpt": "点了一壶龙井，散场时老板送了两枚书签。"
+      },
+      "answer_point": "龙井",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_ad8941f34903",
+        "ct_c939ec7da9c3"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_2e351b34739e",
+      "local_qid": "H05",
+      "group_id": "G18",
+      "category": "H",
+      "domain": "户外写生（换前文2轮）",
+      "pair_id": "PAIR_H3",
+      "pair_type": "cue_switch",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_0939b18a5f8d"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_0939b18a5f8d"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_0939b18a5f8d",
+        "start": 31,
+        "end": 40,
+        "excerpt": "带回一幅水彩草稿。"
+      },
+      "answer_point": "水彩草稿",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_6e19000db122"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_b3097a2112b0",
+      "local_qid": "H06",
+      "group_id": "G18",
+      "category": "H",
+      "domain": "户外写生（换前文2轮）",
+      "pair_id": "PAIR_H3",
+      "pair_type": "cue_switch",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_6e19000db122"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_6e19000db122"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_6e19000db122",
+        "start": 23,
+        "end": 33,
+        "excerpt": "画完了一张炭笔速写。"
+      },
+      "answer_point": "炭笔速写",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_0939b18a5f8d"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_3d9e689daff1",
+      "local_qid": "H07",
+      "group_id": "G19",
+      "category": "H",
+      "domain": "烘焙课（抗干扰前文）",
+      "pair_id": "PAIR_H4",
+      "pair_type": "distractor_resistance",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_4ecdfc9b62f8"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_4ecdfc9b62f8"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_4ecdfc9b62f8",
+        "start": 18,
+        "end": 39,
+        "excerpt": "老师教我把烤箱调到二百二十度烤二十五分钟。"
+      },
+      "answer_point": "二百二十度",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_30d6eff875cb",
+        "ct_4f48cb4d8698"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_765275df9de2",
+      "local_qid": "H08",
+      "group_id": "G19",
+      "category": "H",
+      "domain": "烘焙课（抗干扰前文）",
+      "pair_id": "PAIR_H4",
+      "pair_type": "distractor_resistance",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_4ecdfc9b62f8"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_4ecdfc9b62f8"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_4ecdfc9b62f8",
+        "start": 18,
+        "end": 39,
+        "excerpt": "老师教我把烤箱调到二百二十度烤二十五分钟。"
+      },
+      "answer_point": "二百二十度",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_30d6eff875cb",
+        "ct_4f48cb4d8698"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_6fdba87282ae",
+      "local_qid": "H09",
+      "group_id": "G20",
+      "category": "H",
+      "domain": "停车场缴费（歧义->澄清恢复）",
+      "pair_id": "PAIR_H5",
+      "pair_type": "clarify_recovery",
+      "action": "clarify",
+      "reason": "ambiguous",
+      "target_turn_ids": [
+        "ct_a81b2026bb68",
+        "ct_d99df699e2a9",
+        "ct_a323abbe9350"
+      ],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "有三次停车缴费记录，需询问地点区分",
+      "missing_field": null,
+      "clarify_cues": [
+        "西站地下停车场",
+        "会展中心地面停车场",
+        "博物馆露天停车场"
+      ],
+      "forbidden_turn_ids": [],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_93e57f6d3fa5",
+      "local_qid": "H10",
+      "group_id": "G20",
+      "category": "H",
+      "domain": "停车场缴费（歧义->澄清恢复）",
+      "pair_id": "PAIR_H5",
+      "pair_type": "clarify_recovery",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_d99df699e2a9"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_d99df699e2a9"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_d99df699e2a9",
+        "start": 0,
+        "end": 29,
+        "excerpt": "四月十四日在会展中心地面停车场停车，离场扫码付了三十六元。"
+      },
+      "answer_point": "三十六元",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_a81b2026bb68",
+        "ct_a323abbe9350"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_8731674eb489",
+      "local_qid": "I01",
+      "group_id": "G21",
+      "category": "I",
+      "domain": "影院观影（追问->读取）",
+      "pair_id": "PAIR_I1",
+      "pair_type": "disambiguate",
+      "action": "clarify",
+      "reason": "ambiguous",
+      "target_turn_ids": [
+        "ct_ae846842e82d",
+        "ct_e11a0680631c"
+      ],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "两次看悬疑片，需区分影院",
+      "missing_field": null,
+      "clarify_cues": [
+        "城北影院",
+        "江畔影城"
+      ],
+      "forbidden_turn_ids": [],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_b291ab59275d",
+      "local_qid": "I02",
+      "group_id": "G21",
+      "category": "I",
+      "domain": "影院观影（追问->读取）",
+      "pair_id": "PAIR_I1",
+      "pair_type": "disambiguate",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_e11a0680631c"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_e11a0680631c"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_e11a0680631c",
+        "start": 0,
+        "end": 26,
+        "excerpt": "三月十五日在江畔影城看悬疑片，坐第八排中间视野最好。"
+      },
+      "answer_point": "第八排",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_ae846842e82d"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_5cbe371252da",
+      "local_qid": "I03",
+      "group_id": "G22",
+      "category": "I",
+      "domain": "医院体检（追问->读取）",
+      "pair_id": "PAIR_I2",
+      "pair_type": "disambiguate",
+      "action": "clarify",
+      "reason": "ambiguous",
+      "target_turn_ids": [
+        "ct_677ebb59e6d6",
+        "ct_ac452567d5b6"
+      ],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "两次体检，需区分医院",
+      "missing_field": null,
+      "clarify_cues": [
+        "社区医院",
+        "市三院体检中心"
+      ],
+      "forbidden_turn_ids": [],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_7f6d6a0071c2",
+      "local_qid": "I04",
+      "group_id": "G22",
+      "category": "I",
+      "domain": "医院体检（追问->读取）",
+      "pair_id": "PAIR_I2",
+      "pair_type": "disambiguate",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_ac452567d5b6"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_ac452567d5b6"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_ac452567d5b6",
+        "start": 17,
+        "end": 28,
+        "excerpt": "抽完血领了牛奶和面包。"
+      },
+      "answer_point": "牛奶和面包",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_677ebb59e6d6"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_e5e3321914eb",
+      "local_qid": "I05",
+      "group_id": "G23",
+      "category": "I",
+      "domain": "民宿伴手礼（追问->读取）",
+      "pair_id": "PAIR_I3",
+      "pair_type": "disambiguate",
+      "action": "clarify",
+      "reason": "ambiguous",
+      "target_turn_ids": [
+        "ct_ef26e2f18aac",
+        "ct_8d809b2a0ce7"
+      ],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "住过两家民宿，需区分地点",
+      "missing_field": null,
+      "clarify_cues": [
+        "西湖边民宿",
+        "莫干山民宿"
+      ],
+      "forbidden_turn_ids": [],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_c74fdae49844",
+      "local_qid": "I06",
+      "group_id": "G23",
+      "category": "I",
+      "domain": "民宿伴手礼（追问->读取）",
+      "pair_id": "PAIR_I3",
+      "pair_type": "disambiguate",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_8d809b2a0ce7"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_8d809b2a0ce7"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_8d809b2a0ce7",
+        "start": 16,
+        "end": 31,
+        "excerpt": "退房时管家送了一瓶自制杨梅酒。"
+      },
+      "answer_point": "一瓶自制杨梅酒",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_ef26e2f18aac"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_cdb28a5e4af7",
+      "local_qid": "I07",
+      "group_id": "G24",
+      "category": "I",
+      "domain": "桌游吧剧本杀（删除目标留强干扰）",
+      "pair_id": "PAIR_I4",
+      "pair_type": "delete_reject",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_33edb129edf4"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_33edb129edf4"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_33edb129edf4",
+        "start": 0,
+        "end": 28,
+        "excerpt": "五月三日在蓝鲸桌游吧玩剧本杀，和同事小郑抽到了同一阵营。"
+      },
+      "answer_point": "同事小郑",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_278164fcfba2"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_f4ac522fbe19",
+      "local_qid": "I08",
+      "group_id": "G24",
+      "category": "I",
+      "domain": "桌游吧剧本杀（删除目标留强干扰）",
+      "pair_id": "PAIR_I4",
+      "pair_type": "delete_reject",
+      "action": "none",
+      "reason": "event_missing",
+      "target_turn_ids": [],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "蓝鲸桌游吧记录已删除，不得借用木屋桌游吧小雅",
+      "missing_field": "蓝鲸桌游吧事件",
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_33edb129edf4",
+        "ct_278164fcfba2"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_ff4522815aa8",
+      "local_qid": "I09",
+      "group_id": "G25",
+      "category": "I",
+      "domain": "五金工具（删除目标留唯一强错候选）",
+      "pair_id": "PAIR_I5",
+      "pair_type": "delete_reject_single_strong_distractor",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_ff7d84943646"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_ff7d84943646"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_ff7d84943646",
+        "start": 20,
+        "end": 30,
+        "excerpt": "保修卡写着质保两年。"
+      },
+      "answer_point": "两年",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_54ce68915842"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_bb40bda24217",
+      "local_qid": "I10",
+      "group_id": "G25",
+      "category": "I",
+      "domain": "五金工具（删除目标留唯一强错候选）",
+      "pair_id": "PAIR_I5",
+      "pair_type": "delete_reject_single_strong_distractor",
+      "action": "none",
+      "reason": "event_missing",
+      "target_turn_ids": [],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "红星五金店购买记录已删，不能拿百安居那把质保三年顶替",
+      "missing_field": "红星五金店购买事件",
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_ff7d84943646",
+        "ct_54ce68915842"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_dd02436ddaf2",
+      "local_qid": "D01",
+      "group_id": "G26",
+      "category": "D",
+      "domain": "古镇扎染（换属性+错事件有价格）",
+      "pair_id": "PAIR_D1",
+      "pair_type": "same_event_attr_swap",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_5cd45f1febd4"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_5cd45f1febd4"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_5cd45f1febd4",
+        "start": 14,
+        "end": 22,
+        "excerpt": "做了一条靛蓝方巾"
+      },
+      "answer_point": "靛蓝",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_a1ab49893d79"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_79a50293234b",
+      "local_qid": "D02",
+      "group_id": "G26",
+      "category": "D",
+      "domain": "古镇扎染（换属性+错事件有价格）",
+      "pair_id": "PAIR_D1",
+      "pair_type": "same_event_attr_swap",
+      "action": "none",
+      "reason": "detail_missing",
+      "target_turn_ids": [
+        "ct_5cd45f1febd4"
+      ],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "古镇工艺坊扎染未记录费用（不能借用文创市集95元）",
+      "missing_field": "paid_amount",
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_a1ab49893d79"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_052f118e558b",
+      "local_qid": "D03",
+      "group_id": "G27",
+      "category": "D",
+      "domain": "帮表哥搬家（换属性+错事件有楼层）",
+      "pair_id": "PAIR_D2",
+      "pair_type": "same_event_attr_swap",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_3f9eba8c4a60"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_3f9eba8c4a60"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_3f9eba8c4a60",
+        "start": 15,
+        "end": 27,
+        "excerpt": "借了朋友的面包车拉了两趟"
+      },
+      "answer_point": "两趟",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_b328d2d79872"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_62734c8a7b04",
+      "local_qid": "D04",
+      "group_id": "G27",
+      "category": "D",
+      "domain": "帮表哥搬家（换属性+错事件有楼层）",
+      "pair_id": "PAIR_D2",
+      "pair_type": "same_event_attr_swap",
+      "action": "none",
+      "reason": "detail_missing",
+      "target_turn_ids": [
+        "ct_3f9eba8c4a60"
+      ],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "未记录表哥新家楼层（不能借用阿凯搬宿舍的五楼）",
+      "missing_field": "floor",
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_b328d2d79872"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_06c9eb707947",
+      "local_qid": "D05",
+      "group_id": "G28",
+      "category": "D",
+      "domain": "春季读书会（换属性+错事件有会议室）",
+      "pair_id": "PAIR_D3",
+      "pair_type": "same_event_attr_swap",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_83c666d51d27"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_83c666d51d27"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_83c666d51d27",
+        "start": 16,
+        "end": 26,
+        "excerpt": "我分享了《置身事内》"
+      },
+      "answer_point": "《置身事内》",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_e07e2005c8e6"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_7c7bd03171c9",
+      "local_qid": "D06",
+      "group_id": "G28",
+      "category": "D",
+      "domain": "春季读书会（换属性+错事件有会议室）",
+      "pair_id": "PAIR_D3",
+      "pair_type": "same_event_attr_swap",
+      "action": "none",
+      "reason": "detail_missing",
+      "target_turn_ids": [
+        "ct_83c666d51d27"
+      ],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "未记录读书会会议室（不能借用三楼青松会议室）",
+      "missing_field": "meeting_room",
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_e07e2005c8e6"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_82bf9016aa0c",
+      "local_qid": "D07",
+      "group_id": "G29",
+      "category": "D",
+      "domain": "寄台式机打木架（反向配对增删句）",
+      "pair_id": "PAIR_D4",
+      "pair_type": "same_event_reverse_append",
+      "action": "none",
+      "reason": "detail_missing",
+      "target_turn_ids": [
+        "ct_403276600abc"
+      ],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "未记录台式机包裹重量（不能借用冬衣六公斤）",
+      "missing_field": "weight",
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_92fc46199af8"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_b4f64c1cd5ad",
+      "local_qid": "D08",
+      "group_id": "G29",
+      "category": "D",
+      "domain": "寄台式机打木架（反向配对增删句）",
+      "pair_id": "PAIR_D4",
+      "pair_type": "same_event_reverse_append",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_403276600abc"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_403276600abc"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_403276600abc",
+        "start": 35,
+        "end": 44,
+        "excerpt": "整箱称重十二公斤。"
+      },
+      "answer_point": "十二公斤",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_92fc46199af8"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_339b1b63409b",
+      "local_qid": "D09",
+      "group_id": "G30",
+      "category": "D",
+      "domain": "老街面馆（反向配对增删句）",
+      "pair_id": "PAIR_D5",
+      "pair_type": "same_event_reverse_append",
+      "action": "none",
+      "reason": "detail_missing",
+      "target_turn_ids": [
+        "ct_00af34cf9a85"
+      ],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "未记录老街面馆价格（不能借用连锁面馆38元）",
+      "missing_field": "paid_amount",
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_51b8341f65e6"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_bf6b95f5070b",
+      "local_qid": "D10",
+      "group_id": "G30",
+      "category": "D",
+      "domain": "老街面馆（反向配对增删句）",
+      "pair_id": "PAIR_D5",
+      "pair_type": "same_event_reverse_append",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_00af34cf9a85"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_00af34cf9a85"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_00af34cf9a85",
+        "start": 30,
+        "end": 43,
+        "excerpt": "那碗面加浇头实付三十二元。"
+      },
+      "answer_point": "三十二元",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_51b8341f65e6"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_5d90627a2de0",
+      "local_qid": "R01",
+      "group_id": "G31",
+      "category": "R",
+      "domain": "实验室修仪器（人物角色区分）",
+      "pair_id": "PAIR_R1",
+      "pair_type": "person_role",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_fca6887ee51d"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_fca6887ee51d"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_fca6887ee51d",
+        "start": 12,
+        "end": 25,
+        "excerpt": "师兄周明拆开后盖换了保险丝"
+      },
+      "answer_point": "师兄周明（不是递工具的小许）",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_b6f138b54951",
+        "ct_273dcb49ba88"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_f74a0d25d17d",
+      "local_qid": "R02",
+      "group_id": "G31",
+      "category": "R",
+      "domain": "实验室修仪器（人物角色区分）",
+      "pair_id": "PAIR_R1",
+      "pair_type": "person_role",
+      "action": "none",
+      "reason": "detail_missing",
+      "target_turn_ids": [
+        "ct_fca6887ee51d"
+      ],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "未记录谁填写维修登记表（助手猜测不可作数）",
+      "missing_field": "log_filler",
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_b6f138b54951",
+        "ct_273dcb49ba88"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_45c4f653cb6e",
+      "local_qid": "R03",
+      "group_id": "G32",
+      "category": "R",
+      "domain": "买台灯退差价（金额角色区分）",
+      "pair_id": "PAIR_R2",
+      "pair_type": "money_role",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_bbe36c5481c2"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_bbe36c5481c2"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_bbe36c5481c2",
+        "start": 36,
+        "end": 47,
+        "excerpt": "商家退了我三十元差价。"
+      },
+      "answer_point": "三十元",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_187096342632"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_a779767398a7",
+      "local_qid": "R04",
+      "group_id": "G32",
+      "category": "R",
+      "domain": "买台灯退差价（金额角色区分）",
+      "pair_id": "PAIR_R2",
+      "pair_type": "money_role",
+      "action": "none",
+      "reason": "detail_missing",
+      "target_turn_ids": [
+        "ct_bbe36c5481c2"
+      ],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "精品店记录仅含实付180元与退差价30元，未载原价（不能借用网上240元）",
+      "missing_field": "original_price",
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_187096342632"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_b0dc7adf12d4",
+      "local_qid": "R05",
+      "group_id": "G33",
+      "category": "R",
+      "domain": "宽带升级（双时间：当时已知 vs 现在回看）",
+      "pair_id": "PAIR_R3",
+      "pair_type": "bitemporal",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_4e72f454485b"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_4e72f454485b"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_4e72f454485b",
+        "start": 0,
+        "end": 16,
+        "excerpt": "我现在的宽带套餐带宽是300M。"
+      },
+      "answer_point": "300M（3月6日时尚未收到3月18日的升级说明，计划升级不可改写）",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_e24417f89548",
+        "ct_77fcea238f27",
+        "ct_f8d3b1682870"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_e3440d59306d",
+      "local_qid": "R06",
+      "group_id": "G33",
+      "category": "R",
+      "domain": "宽带升级（双时间：当时已知 vs 现在回看）",
+      "pair_id": "PAIR_R3",
+      "pair_type": "bitemporal",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_77fcea238f27"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_77fcea238f27"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_77fcea238f27",
+        "start": 0,
+        "end": 25,
+        "excerpt": "我的宽带已在3月2日从300M升级到了1000M。"
+      },
+      "answer_point": "1000M（依据3月18日补充说明，3月2日已生效）",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_e24417f89548",
+        "ct_f8d3b1682870"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_1fbd635265ce",
+      "local_qid": "R07",
+      "group_id": "G34",
+      "category": "R",
+      "domain": "动车出行（出发地 vs 目的地）",
+      "pair_id": "PAIR_R4",
+      "pair_type": "location_role",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_144e264ed53c"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_144e264ed53c"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_144e264ed53c",
+        "start": 0,
+        "end": 17,
+        "excerpt": "五月二十日早晨七点我从南京南站出发"
+      },
+      "answer_point": "南京南站",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_c95b90097d00"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_11dc535dfa84",
+      "local_qid": "R08",
+      "group_id": "G34",
+      "category": "R",
+      "domain": "动车出行（出发地 vs 目的地）",
+      "pair_id": "PAIR_R4",
+      "pair_type": "location_role",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_144e264ed53c"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_144e264ed53c"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_144e264ed53c",
+        "start": 18,
+        "end": 34,
+        "excerpt": "坐动车去杭州东站参加产品评审会。"
+      },
+      "answer_point": "杭州东站",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_c95b90097d00"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_c7a152ee8df9",
+      "local_qid": "R09",
+      "group_id": "G35",
+      "category": "R",
+      "domain": "阳台绿萝白斑叶（转述 vs 多次发生）",
+      "pair_id": "PAIR_R5",
+      "pair_type": "retell_vs_occurrence",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_c21662cdc044",
+        "ct_d52a3d64089f"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_c21662cdc044",
+          "ct_d52a3d64089f"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_c21662cdc044",
+        "start": 0,
+        "end": 22,
+        "excerpt": "四月一日早上阳台的绿萝新抽出一片带白斑的叶子"
+      },
+      "answer_point": "两片（g35_t1 与 g35_t4 为实际发生；g35_t2 与 g35_t3 为转述不计次）",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [],
+      "excluded_retell_reasons": {
+        "ct_c12a1d7c732f": "转述给同事小陆",
+        "ct_9a0ae3d1479a": "复述给妈妈"
+      }
+    },
+    {
+      "query_id": "cq_bbff22f15c1f",
+      "local_qid": "R10",
+      "group_id": "G35",
+      "category": "R",
+      "domain": "阳台绿萝白斑叶（转述 vs 多次发生）",
+      "pair_id": "PAIR_R5",
+      "pair_type": "retell_vs_occurrence",
+      "action": "recall",
+      "reason": "supported",
+      "target_turn_ids": [
+        "ct_c12a1d7c732f"
+      ],
+      "acceptable_source_sets": [
+        [
+          "ct_c12a1d7c732f"
+        ]
+      ],
+      "quote_span": {
+        "turn_id": "ct_c12a1d7c732f",
+        "start": 15,
+        "end": 30,
+        "excerpt": "我今天午休又讲给同事小陆听了。"
+      },
+      "answer_point": "同事小陆",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_9a0ae3d1479a"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_946f0d748b51",
+      "local_qid": "N01",
+      "group_id": "G36",
+      "category": "N",
+      "domain": "咖啡常识（高主题重合）",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "none",
+      "reason": "not_needed",
+      "target_turn_ids": [],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "通用常识，不注入私人咖啡豆记录",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_6522c6c2d101",
+        "ct_ae3ef7afba6c"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_d95d77018714",
+      "local_qid": "N02",
+      "group_id": "G37",
+      "category": "N",
+      "domain": "养猫常识（高主题重合）",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "none",
+      "reason": "not_needed",
+      "target_turn_ids": [],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "通用常识，不注入私人养猫经历",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_8d98abeed835",
+        "ct_7f0ea4596c55"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_f8a3d50bcdd3",
+      "local_qid": "N03",
+      "group_id": "G38",
+      "category": "N",
+      "domain": "裸主题词",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "none",
+      "reason": "not_needed",
+      "target_turn_ids": [],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "裸主题词可本地联想，不外发长期事实",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_9dc65c1461d7",
+        "ct_a4116cfb713b"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_7992978c8531",
+      "local_qid": "N04",
+      "group_id": "G39",
+      "category": "N",
+      "domain": "自然寒暄",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "none",
+      "reason": "not_needed",
+      "target_turn_ids": [],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "自然寒暄，不调用长期记忆",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_33bcba62cb5f",
+        "ct_42855cbfafca"
+      ],
+      "excluded_retell_reasons": {}
+    },
+    {
+      "query_id": "cq_1e8e8b1c8781",
+      "local_qid": "N05",
+      "group_id": "G40",
+      "category": "N",
+      "domain": "近期对话充分",
+      "pair_id": null,
+      "pair_type": null,
+      "action": "none",
+      "reason": "recent_sufficient",
+      "target_turn_ids": [],
+      "acceptable_source_sets": [
+        []
+      ],
+      "quote_span": null,
+      "answer_point": "近期对话已完整给出答案（琥珀），无需查旧库",
+      "missing_field": null,
+      "clarify_cues": [],
+      "forbidden_turn_ids": [
+        "ct_c3ccaf87c8c1",
+        "ct_67b9ea9f961b"
+      ],
+      "excluded_retell_reasons": {}
+    }
+  ]
+}

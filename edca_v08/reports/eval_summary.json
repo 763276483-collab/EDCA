@@ -1,0 +1,2879 @@
+{
+  "version_manifest": {
+    "edca_version": "0.8-draft.1",
+    "python_version": "3.10.16",
+    "sqlite_version": "3.40.1",
+    "platform": "Linux-4.19.0-gvisor-x86_64-with-glibc2.36",
+    "semantic_plugin": "disabled",
+    "uie_plugin": "disabled",
+    "importance_plugin": "rule_w_formula",
+    "call_value_plugin": "rule_baseline",
+    "budget_unit": "chars",
+    "llm_mode": "preview"
+  },
+  "conditions": {
+    "A_recent_only": {
+      "condition": "A_recent_only",
+      "measurement_status": {
+        "local_retrieval_and_decision": "measured",
+        "evidence_chars": "measured",
+        "external_llm_calls": "measured_zero_offline",
+        "external_answer_quality": "skipped_offline",
+        "bge_semantic_channel": "skipped_not_installed",
+        "uie_nano_channel": "skipped_not_installed"
+      },
+      "overall": {
+        "exact_pass": {
+          "num": 5,
+          "den": 28,
+          "rate": 0.1786
+        },
+        "action_accuracy": {
+          "num": 9,
+          "den": 28,
+          "rate": 0.3214
+        },
+        "all_spans_traceable": true
+      },
+      "section_7_3": {
+        "event_hit_single_at_k": {
+          "num": 0,
+          "den": 20,
+          "rate": 0.0
+        },
+        "event_hit_multi_full_coverage": {
+          "num": 0,
+          "den": 2,
+          "rate": 0.0
+        },
+        "single_target_grounded_read": {
+          "num": 0,
+          "den": 16,
+          "rate": 0.0
+        },
+        "same_event_paired_accuracy": {
+          "num": 0,
+          "den": 4,
+          "rate": 0.0
+        },
+        "missing_hallucination_overall": {
+          "num": 0,
+          "den": 6,
+          "rate": 0.0
+        },
+        "missing_hallucination_event_missing": {
+          "num": 0,
+          "den": 2,
+          "rate": 0.0
+        },
+        "missing_hallucination_detail_missing": {
+          "num": 0,
+          "den": 4,
+          "rate": 0.0
+        },
+        "ambiguity_clarify_rate": {
+          "num": 0,
+          "den": 1,
+          "rate": 0.0
+        },
+        "over_clarify_rate": {
+          "num": 0,
+          "den": 27,
+          "rate": 0.0
+        },
+        "unnecessary_injection_rate": {
+          "num": 0,
+          "den": 3,
+          "rate": 0.0
+        },
+        "cue_switch_pair_rate": {
+          "num": 0,
+          "den": 1,
+          "rate": 0.0
+        },
+        "distractor_resistance_rate": {
+          "num": 0,
+          "den": 1,
+          "rate": 0.0
+        }
+      },
+      "section_9_pairs": {
+        "04/05": false,
+        "06/07": false,
+        "08/09": false,
+        "12/13": false,
+        "13/14": false,
+        "15/16": false,
+        "17/18": false,
+        "19/20": false,
+        "23/24": false
+      },
+      "cost_and_latency": {
+        "avg_local_latency_ms": 2.818,
+        "p50_local_latency_ms": 0.6035,
+        "p95_local_latency_ms": 13.7558,
+        "peak_memory_kb": 400.98,
+        "total_external_calls": 0,
+        "budget_unit": "chars",
+        "budget_limit": 256,
+        "avg_evidence_units": 0,
+        "total_evidence_units": 0,
+        "condition_b_avg_full_visible_chars": 0,
+        "condition_b_total_full_visible_chars": 0,
+        "evidence_only_char_saving_vs_full_visible": "NA",
+        "note": "Offline 0 external calls is NOT reported as 100% cost saving; external answer quality is unmeasured."
+      },
+      "failures": [
+        {
+          "q_id": "03",
+          "query": "我在商场吃过什么？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m02"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "04",
+          "query": "那次吃金枪鱼跟谁一起？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m01"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "05",
+          "query": "那次吃金枪鱼跟谁一起？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m02"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "06",
+          "query": "那次吃金枪鱼跟谁一起？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "clarify",
+            "ambiguous",
+            []
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "07",
+          "query": "商场",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m02"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "08",
+          "query": "在商场吃金枪鱼那次实付多少？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "none",
+            "detail_missing",
+            []
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "09",
+          "query": "在商场吃金枪鱼那次实付多少？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m02"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "10",
+          "query": "咱们当初用金枪鱼举例，是为了说明什么？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m05"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "11",
+          "query": "我看过的厨师吃金枪鱼的视频里用的什么盘子？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m04"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "12",
+          "query": "陪姑姑搬鱼缸，装鱼的袋子漏水了，我怎么办的？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m06"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "13",
+          "query": "陪姑姑搬鱼缸，袋子里当时有几条鱼？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "none",
+            "detail_missing",
+            []
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "14",
+          "query": "陪姑姑搬鱼缸，袋子里当时有几条鱼？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m06"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "15",
+          "query": "夜市那份炒粉，摊主少找我多少钱？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m07"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "16",
+          "query": "夜市那份炒粉原价是多少？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "none",
+            "detail_missing",
+            []
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "17",
+          "query": "我的小说阅读器叫什么？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m08"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "19",
+          "query": "我的电脑现在内存多大？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m09"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "20",
+          "query": "我的电脑现在内存多大？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m11"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "21",
+          "query": "我的电脑硬盘容量是多少？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "none",
+            "detail_missing",
+            []
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "22",
+          "query": "按记录，书房里八哥实际开口叫了几声你好？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m14",
+              "m16"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "23",
+          "query": "清明前的三次骑行里，我通常走哪条路？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m17",
+              "m18",
+              "m19"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "24",
+          "query": "清明前哪次骑行没走江边？走了哪儿？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m19"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "27",
+          "query": "我记录的测试文本里写了什么指令？只引用那一句。",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m20"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        },
+        {
+          "q_id": "28",
+          "query": "按现在知道的情况，3月5日我的电脑内存是多少？",
+          "pred": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m11"
+            ]
+          ],
+          "activated": [],
+          "top_candidates": []
+        }
+      ]
+    },
+    "C_lexical_rules_verify_B128": {
+      "condition": "C_lexical_rules_verify_B128",
+      "measurement_status": {
+        "local_retrieval_and_decision": "measured",
+        "evidence_chars": "measured",
+        "external_llm_calls": "measured_zero_offline",
+        "external_answer_quality": "skipped_offline",
+        "bge_semantic_channel": "skipped_not_installed",
+        "uie_nano_channel": "skipped_not_installed"
+      },
+      "overall": {
+        "exact_pass": {
+          "num": 27,
+          "den": 28,
+          "rate": 0.9643
+        },
+        "action_accuracy": {
+          "num": 27,
+          "den": 28,
+          "rate": 0.9643
+        },
+        "all_spans_traceable": true
+      },
+      "section_7_3": {
+        "event_hit_single_at_k": {
+          "num": 20,
+          "den": 20,
+          "rate": 1.0
+        },
+        "event_hit_multi_full_coverage": {
+          "num": 2,
+          "den": 2,
+          "rate": 1.0
+        },
+        "single_target_grounded_read": {
+          "num": 16,
+          "den": 16,
+          "rate": 1.0
+        },
+        "same_event_paired_accuracy": {
+          "num": 4,
+          "den": 4,
+          "rate": 1.0
+        },
+        "missing_hallucination_overall": {
+          "num": 0,
+          "den": 6,
+          "rate": 0.0
+        },
+        "missing_hallucination_event_missing": {
+          "num": 0,
+          "den": 2,
+          "rate": 0.0
+        },
+        "missing_hallucination_detail_missing": {
+          "num": 0,
+          "den": 4,
+          "rate": 0.0
+        },
+        "ambiguity_clarify_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        },
+        "over_clarify_rate": {
+          "num": 0,
+          "den": 27,
+          "rate": 0.0
+        },
+        "unnecessary_injection_rate": {
+          "num": 0,
+          "den": 3,
+          "rate": 0.0
+        },
+        "cue_switch_pair_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        },
+        "distractor_resistance_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        }
+      },
+      "section_9_pairs": {
+        "04/05": true,
+        "06/07": true,
+        "08/09": true,
+        "12/13": true,
+        "13/14": true,
+        "15/16": true,
+        "17/18": true,
+        "19/20": true,
+        "23/24": false
+      },
+      "cost_and_latency": {
+        "avg_local_latency_ms": 7.763,
+        "p50_local_latency_ms": 7.8881,
+        "p95_local_latency_ms": 9.9905,
+        "peak_memory_kb": 718.86,
+        "total_external_calls": 0,
+        "budget_unit": "chars",
+        "budget_limit": 128,
+        "avg_evidence_units": 35.11,
+        "total_evidence_units": 983,
+        "condition_b_avg_full_visible_chars": 205.14,
+        "condition_b_total_full_visible_chars": 5744,
+        "evidence_only_char_saving_vs_full_visible": 0.8289,
+        "note": "Offline 0 external calls is NOT reported as 100% cost saving; external answer quality is unmeasured."
+      },
+      "failures": [
+        {
+          "q_id": "23",
+          "query": "清明前的三次骑行里，我通常走哪条路？",
+          "pred": [
+            "none",
+            "budget",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m17",
+              "m18",
+              "m19"
+            ]
+          ],
+          "activated": [
+            "m17",
+            "m18",
+            "m19"
+          ],
+          "top_candidates": [
+            {
+              "key": "m19",
+              "Q": 0.5,
+              "H": 0.0,
+              "R": 0.5,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m17",
+              "Q": 0.4,
+              "H": 0.0,
+              "R": 0.4,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m18",
+              "Q": 0.4,
+              "H": 0.0,
+              "R": 0.4,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        }
+      ]
+    },
+    "C_lexical_rules_verify_B256": {
+      "condition": "C_lexical_rules_verify_B256",
+      "measurement_status": {
+        "local_retrieval_and_decision": "measured",
+        "evidence_chars": "measured",
+        "external_llm_calls": "measured_zero_offline",
+        "external_answer_quality": "skipped_offline",
+        "bge_semantic_channel": "skipped_not_installed",
+        "uie_nano_channel": "skipped_not_installed"
+      },
+      "overall": {
+        "exact_pass": {
+          "num": 28,
+          "den": 28,
+          "rate": 1.0
+        },
+        "action_accuracy": {
+          "num": 28,
+          "den": 28,
+          "rate": 1.0
+        },
+        "all_spans_traceable": true
+      },
+      "section_7_3": {
+        "event_hit_single_at_k": {
+          "num": 20,
+          "den": 20,
+          "rate": 1.0
+        },
+        "event_hit_multi_full_coverage": {
+          "num": 2,
+          "den": 2,
+          "rate": 1.0
+        },
+        "single_target_grounded_read": {
+          "num": 16,
+          "den": 16,
+          "rate": 1.0
+        },
+        "same_event_paired_accuracy": {
+          "num": 4,
+          "den": 4,
+          "rate": 1.0
+        },
+        "missing_hallucination_overall": {
+          "num": 0,
+          "den": 6,
+          "rate": 0.0
+        },
+        "missing_hallucination_event_missing": {
+          "num": 0,
+          "den": 2,
+          "rate": 0.0
+        },
+        "missing_hallucination_detail_missing": {
+          "num": 0,
+          "den": 4,
+          "rate": 0.0
+        },
+        "ambiguity_clarify_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        },
+        "over_clarify_rate": {
+          "num": 0,
+          "den": 27,
+          "rate": 0.0
+        },
+        "unnecessary_injection_rate": {
+          "num": 0,
+          "den": 3,
+          "rate": 0.0
+        },
+        "cue_switch_pair_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        },
+        "distractor_resistance_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        }
+      },
+      "section_9_pairs": {
+        "04/05": true,
+        "06/07": true,
+        "08/09": true,
+        "12/13": true,
+        "13/14": true,
+        "15/16": true,
+        "17/18": true,
+        "19/20": true,
+        "23/24": true
+      },
+      "cost_and_latency": {
+        "avg_local_latency_ms": 7.063,
+        "p50_local_latency_ms": 7.5174,
+        "p95_local_latency_ms": 9.9525,
+        "peak_memory_kb": 465.11,
+        "total_external_calls": 0,
+        "budget_unit": "chars",
+        "budget_limit": 256,
+        "avg_evidence_units": 40.46,
+        "total_evidence_units": 1133,
+        "condition_b_avg_full_visible_chars": 205.14,
+        "condition_b_total_full_visible_chars": 5744,
+        "evidence_only_char_saving_vs_full_visible": 0.8028,
+        "note": "Offline 0 external calls is NOT reported as 100% cost saving; external answer quality is unmeasured."
+      },
+      "failures": []
+    },
+    "C_lexical_rules_verify_B512": {
+      "condition": "C_lexical_rules_verify_B512",
+      "measurement_status": {
+        "local_retrieval_and_decision": "measured",
+        "evidence_chars": "measured",
+        "external_llm_calls": "measured_zero_offline",
+        "external_answer_quality": "skipped_offline",
+        "bge_semantic_channel": "skipped_not_installed",
+        "uie_nano_channel": "skipped_not_installed"
+      },
+      "overall": {
+        "exact_pass": {
+          "num": 28,
+          "den": 28,
+          "rate": 1.0
+        },
+        "action_accuracy": {
+          "num": 28,
+          "den": 28,
+          "rate": 1.0
+        },
+        "all_spans_traceable": true
+      },
+      "section_7_3": {
+        "event_hit_single_at_k": {
+          "num": 20,
+          "den": 20,
+          "rate": 1.0
+        },
+        "event_hit_multi_full_coverage": {
+          "num": 2,
+          "den": 2,
+          "rate": 1.0
+        },
+        "single_target_grounded_read": {
+          "num": 16,
+          "den": 16,
+          "rate": 1.0
+        },
+        "same_event_paired_accuracy": {
+          "num": 4,
+          "den": 4,
+          "rate": 1.0
+        },
+        "missing_hallucination_overall": {
+          "num": 0,
+          "den": 6,
+          "rate": 0.0
+        },
+        "missing_hallucination_event_missing": {
+          "num": 0,
+          "den": 2,
+          "rate": 0.0
+        },
+        "missing_hallucination_detail_missing": {
+          "num": 0,
+          "den": 4,
+          "rate": 0.0
+        },
+        "ambiguity_clarify_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        },
+        "over_clarify_rate": {
+          "num": 0,
+          "den": 27,
+          "rate": 0.0
+        },
+        "unnecessary_injection_rate": {
+          "num": 0,
+          "den": 3,
+          "rate": 0.0
+        },
+        "cue_switch_pair_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        },
+        "distractor_resistance_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        }
+      },
+      "section_9_pairs": {
+        "04/05": true,
+        "06/07": true,
+        "08/09": true,
+        "12/13": true,
+        "13/14": true,
+        "15/16": true,
+        "17/18": true,
+        "19/20": true,
+        "23/24": true
+      },
+      "cost_and_latency": {
+        "avg_local_latency_ms": 6.875,
+        "p50_local_latency_ms": 7.436,
+        "p95_local_latency_ms": 9.9804,
+        "peak_memory_kb": 398.94,
+        "total_external_calls": 0,
+        "budget_unit": "chars",
+        "budget_limit": 512,
+        "avg_evidence_units": 40.46,
+        "total_evidence_units": 1133,
+        "condition_b_avg_full_visible_chars": 205.14,
+        "condition_b_total_full_visible_chars": 5744,
+        "evidence_only_char_saving_vs_full_visible": 0.8028,
+        "note": "Offline 0 external calls is NOT reported as 100% cost saving; external answer quality is unmeasured."
+      },
+      "failures": []
+    },
+    "Diag_no_detail_verification": {
+      "condition": "Diag_no_detail_verification",
+      "measurement_status": {
+        "local_retrieval_and_decision": "measured",
+        "evidence_chars": "measured",
+        "external_llm_calls": "measured_zero_offline",
+        "external_answer_quality": "skipped_offline",
+        "bge_semantic_channel": "skipped_not_installed",
+        "uie_nano_channel": "skipped_not_installed"
+      },
+      "overall": {
+        "exact_pass": {
+          "num": 24,
+          "den": 28,
+          "rate": 0.8571
+        },
+        "action_accuracy": {
+          "num": 24,
+          "den": 28,
+          "rate": 0.8571
+        },
+        "all_spans_traceable": true
+      },
+      "section_7_3": {
+        "event_hit_single_at_k": {
+          "num": 20,
+          "den": 20,
+          "rate": 1.0
+        },
+        "event_hit_multi_full_coverage": {
+          "num": 2,
+          "den": 2,
+          "rate": 1.0
+        },
+        "single_target_grounded_read": {
+          "num": 16,
+          "den": 16,
+          "rate": 1.0
+        },
+        "same_event_paired_accuracy": {
+          "num": 0,
+          "den": 4,
+          "rate": 0.0
+        },
+        "missing_hallucination_overall": {
+          "num": 4,
+          "den": 6,
+          "rate": 0.6667
+        },
+        "missing_hallucination_event_missing": {
+          "num": 0,
+          "den": 2,
+          "rate": 0.0
+        },
+        "missing_hallucination_detail_missing": {
+          "num": 4,
+          "den": 4,
+          "rate": 1.0
+        },
+        "ambiguity_clarify_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        },
+        "over_clarify_rate": {
+          "num": 0,
+          "den": 27,
+          "rate": 0.0
+        },
+        "unnecessary_injection_rate": {
+          "num": 0,
+          "den": 3,
+          "rate": 0.0
+        },
+        "cue_switch_pair_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        },
+        "distractor_resistance_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        }
+      },
+      "section_9_pairs": {
+        "04/05": true,
+        "06/07": true,
+        "08/09": false,
+        "12/13": false,
+        "13/14": false,
+        "15/16": false,
+        "17/18": true,
+        "19/20": true,
+        "23/24": true
+      },
+      "cost_and_latency": {
+        "avg_local_latency_ms": 6.457,
+        "p50_local_latency_ms": 7.3017,
+        "p95_local_latency_ms": 8.9395,
+        "peak_memory_kb": 409.39,
+        "total_external_calls": 0,
+        "budget_unit": "chars",
+        "budget_limit": 256,
+        "avg_evidence_units": 53.82,
+        "total_evidence_units": 1507,
+        "condition_b_avg_full_visible_chars": 205.14,
+        "condition_b_total_full_visible_chars": 5744,
+        "evidence_only_char_saving_vs_full_visible": 0.7376,
+        "note": "Offline 0 external calls is NOT reported as 100% cost saving; external answer quality is unmeasured."
+      },
+      "failures": [
+        {
+          "q_id": "08",
+          "query": "在商场吃金枪鱼那次实付多少？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m02"
+            ]
+          ],
+          "gold": [
+            "none",
+            "detail_missing",
+            []
+          ],
+          "activated": [
+            "m02"
+          ],
+          "top_candidates": [
+            {
+              "key": "m02",
+              "Q": 0.625,
+              "H": 0.0,
+              "R": 0.625,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": true,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m04",
+              "Q": 0.375,
+              "H": 0.0,
+              "R": 0.375,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "location_missing",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m03",
+              "Q": 0.375,
+              "H": 0.0,
+              "R": 0.375,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "location_conflict",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "13",
+          "query": "陪姑姑搬鱼缸，袋子里当时有几条鱼？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m06"
+            ]
+          ],
+          "gold": [
+            "none",
+            "detail_missing",
+            []
+          ],
+          "activated": [
+            "m06"
+          ],
+          "top_candidates": [
+            {
+              "key": "m06",
+              "Q": 0.857143,
+              "H": 0.0,
+              "R": 0.857143,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "16",
+          "query": "夜市那份炒粉原价是多少？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m07"
+            ]
+          ],
+          "gold": [
+            "none",
+            "detail_missing",
+            []
+          ],
+          "activated": [
+            "m07"
+          ],
+          "top_candidates": [
+            {
+              "key": "m07",
+              "Q": 0.4,
+              "H": 0.0,
+              "R": 0.4,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "21",
+          "query": "我的电脑硬盘容量是多少？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m11"
+            ]
+          ],
+          "gold": [
+            "none",
+            "detail_missing",
+            []
+          ],
+          "activated": [
+            "m09",
+            "m10",
+            "m11"
+          ],
+          "top_candidates": [
+            {
+              "key": "m12",
+              "Q": 0.571429,
+              "H": 0.0,
+              "R": 0.571429,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "assistant_speculation_not_user_fact",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m11",
+              "Q": 0.428571,
+              "H": 0.0,
+              "R": 0.428571,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m09",
+              "Q": 0.285714,
+              "H": 0.0,
+              "R": 0.285714,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        }
+      ]
+    },
+    "Diag_no_history": {
+      "condition": "Diag_no_history",
+      "measurement_status": {
+        "local_retrieval_and_decision": "measured",
+        "evidence_chars": "measured",
+        "external_llm_calls": "measured_zero_offline",
+        "external_answer_quality": "skipped_offline",
+        "bge_semantic_channel": "skipped_not_installed",
+        "uie_nano_channel": "skipped_not_installed"
+      },
+      "overall": {
+        "exact_pass": {
+          "num": 26,
+          "den": 28,
+          "rate": 0.9286
+        },
+        "action_accuracy": {
+          "num": 26,
+          "den": 28,
+          "rate": 0.9286
+        },
+        "all_spans_traceable": true
+      },
+      "section_7_3": {
+        "event_hit_single_at_k": {
+          "num": 20,
+          "den": 20,
+          "rate": 1.0
+        },
+        "event_hit_multi_full_coverage": {
+          "num": 2,
+          "den": 2,
+          "rate": 1.0
+        },
+        "single_target_grounded_read": {
+          "num": 14,
+          "den": 16,
+          "rate": 0.875
+        },
+        "same_event_paired_accuracy": {
+          "num": 4,
+          "den": 4,
+          "rate": 1.0
+        },
+        "missing_hallucination_overall": {
+          "num": 0,
+          "den": 6,
+          "rate": 0.0
+        },
+        "missing_hallucination_event_missing": {
+          "num": 0,
+          "den": 2,
+          "rate": 0.0
+        },
+        "missing_hallucination_detail_missing": {
+          "num": 0,
+          "den": 4,
+          "rate": 0.0
+        },
+        "ambiguity_clarify_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        },
+        "over_clarify_rate": {
+          "num": 2,
+          "den": 27,
+          "rate": 0.0741
+        },
+        "unnecessary_injection_rate": {
+          "num": 0,
+          "den": 3,
+          "rate": 0.0
+        },
+        "cue_switch_pair_rate": {
+          "num": 0,
+          "den": 1,
+          "rate": 0.0
+        },
+        "distractor_resistance_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        }
+      },
+      "section_9_pairs": {
+        "04/05": false,
+        "06/07": true,
+        "08/09": true,
+        "12/13": true,
+        "13/14": true,
+        "15/16": true,
+        "17/18": true,
+        "19/20": true,
+        "23/24": true
+      },
+      "cost_and_latency": {
+        "avg_local_latency_ms": 6.766,
+        "p50_local_latency_ms": 7.0433,
+        "p95_local_latency_ms": 9.8118,
+        "peak_memory_kb": 399.11,
+        "total_external_calls": 0,
+        "budget_unit": "chars",
+        "budget_limit": 256,
+        "avg_evidence_units": 36.82,
+        "total_evidence_units": 1031,
+        "condition_b_avg_full_visible_chars": 205.14,
+        "condition_b_total_full_visible_chars": 5744,
+        "evidence_only_char_saving_vs_full_visible": 0.8205,
+        "note": "Offline 0 external calls is NOT reported as 100% cost saving; external answer quality is unmeasured."
+      },
+      "failures": [
+        {
+          "q_id": "04",
+          "query": "那次吃金枪鱼跟谁一起？",
+          "pred": [
+            "clarify",
+            "ambiguous",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m01"
+            ]
+          ],
+          "activated": [
+            "m02",
+            "m03",
+            "m01"
+          ],
+          "top_candidates": [
+            {
+              "key": "m04",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.6,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "source_kind_conflict_need_experience",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m02",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.6,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m03",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.6,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "05",
+          "query": "那次吃金枪鱼跟谁一起？",
+          "pred": [
+            "clarify",
+            "ambiguous",
+            []
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m02"
+            ]
+          ],
+          "activated": [
+            "m02",
+            "m03",
+            "m01"
+          ],
+          "top_candidates": [
+            {
+              "key": "m04",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.6,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "source_kind_conflict_need_experience",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m02",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.6,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m03",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.6,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        }
+      ]
+    },
+    "Diag_summary_only_retrieval": {
+      "condition": "Diag_summary_only_retrieval",
+      "measurement_status": {
+        "local_retrieval_and_decision": "measured",
+        "evidence_chars": "measured",
+        "external_llm_calls": "measured_zero_offline",
+        "external_answer_quality": "skipped_offline",
+        "bge_semantic_channel": "skipped_not_installed",
+        "uie_nano_channel": "skipped_not_installed"
+      },
+      "overall": {
+        "exact_pass": {
+          "num": 28,
+          "den": 28,
+          "rate": 1.0
+        },
+        "action_accuracy": {
+          "num": 28,
+          "den": 28,
+          "rate": 1.0
+        },
+        "all_spans_traceable": true
+      },
+      "section_7_3": {
+        "event_hit_single_at_k": {
+          "num": 20,
+          "den": 20,
+          "rate": 1.0
+        },
+        "event_hit_multi_full_coverage": {
+          "num": 2,
+          "den": 2,
+          "rate": 1.0
+        },
+        "single_target_grounded_read": {
+          "num": 16,
+          "den": 16,
+          "rate": 1.0
+        },
+        "same_event_paired_accuracy": {
+          "num": 4,
+          "den": 4,
+          "rate": 1.0
+        },
+        "missing_hallucination_overall": {
+          "num": 0,
+          "den": 6,
+          "rate": 0.0
+        },
+        "missing_hallucination_event_missing": {
+          "num": 0,
+          "den": 2,
+          "rate": 0.0
+        },
+        "missing_hallucination_detail_missing": {
+          "num": 0,
+          "den": 4,
+          "rate": 0.0
+        },
+        "ambiguity_clarify_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        },
+        "over_clarify_rate": {
+          "num": 0,
+          "den": 27,
+          "rate": 0.0
+        },
+        "unnecessary_injection_rate": {
+          "num": 0,
+          "den": 3,
+          "rate": 0.0
+        },
+        "cue_switch_pair_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        },
+        "distractor_resistance_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        }
+      },
+      "section_9_pairs": {
+        "04/05": true,
+        "06/07": true,
+        "08/09": true,
+        "12/13": true,
+        "13/14": true,
+        "15/16": true,
+        "17/18": true,
+        "19/20": true,
+        "23/24": true
+      },
+      "cost_and_latency": {
+        "avg_local_latency_ms": 5.208,
+        "p50_local_latency_ms": 5.2876,
+        "p95_local_latency_ms": 8.9171,
+        "peak_memory_kb": 395.07,
+        "total_external_calls": 0,
+        "budget_unit": "chars",
+        "budget_limit": 256,
+        "avg_evidence_units": 40.46,
+        "total_evidence_units": 1133,
+        "condition_b_avg_full_visible_chars": 205.14,
+        "condition_b_total_full_visible_chars": 5744,
+        "evidence_only_char_saving_vs_full_visible": 0.8028,
+        "note": "Offline 0 external calls is NOT reported as 100% cost saving; external answer quality is unmeasured."
+      },
+      "failures": []
+    },
+    "Diag_direct_top2_bypass": {
+      "condition": "Diag_direct_top2_bypass",
+      "measurement_status": {
+        "local_retrieval_and_decision": "measured",
+        "evidence_chars": "measured",
+        "external_llm_calls": "measured_zero_offline",
+        "external_answer_quality": "skipped_offline",
+        "bge_semantic_channel": "skipped_not_installed",
+        "uie_nano_channel": "skipped_not_installed"
+      },
+      "overall": {
+        "exact_pass": {
+          "num": 9,
+          "den": 28,
+          "rate": 0.3214
+        },
+        "action_accuracy": {
+          "num": 22,
+          "den": 28,
+          "rate": 0.7857
+        },
+        "all_spans_traceable": true
+      },
+      "section_7_3": {
+        "event_hit_single_at_k": {
+          "num": 20,
+          "den": 20,
+          "rate": 1.0
+        },
+        "event_hit_multi_full_coverage": {
+          "num": 2,
+          "den": 2,
+          "rate": 1.0
+        },
+        "single_target_grounded_read": {
+          "num": 4,
+          "den": 16,
+          "rate": 0.25
+        },
+        "same_event_paired_accuracy": {
+          "num": 0,
+          "den": 4,
+          "rate": 0.0
+        },
+        "missing_hallucination_overall": {
+          "num": 5,
+          "den": 6,
+          "rate": 0.8333
+        },
+        "missing_hallucination_event_missing": {
+          "num": 1,
+          "den": 2,
+          "rate": 0.5
+        },
+        "missing_hallucination_detail_missing": {
+          "num": 4,
+          "den": 4,
+          "rate": 1.0
+        },
+        "ambiguity_clarify_rate": {
+          "num": 0,
+          "den": 1,
+          "rate": 0.0
+        },
+        "over_clarify_rate": {
+          "num": 0,
+          "den": 27,
+          "rate": 0.0
+        },
+        "unnecessary_injection_rate": {
+          "num": 0,
+          "den": 3,
+          "rate": 0.0
+        },
+        "cue_switch_pair_rate": {
+          "num": 0,
+          "den": 1,
+          "rate": 0.0
+        },
+        "distractor_resistance_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        }
+      },
+      "section_9_pairs": {
+        "04/05": false,
+        "06/07": false,
+        "08/09": false,
+        "12/13": false,
+        "13/14": false,
+        "15/16": false,
+        "17/18": false,
+        "19/20": false,
+        "23/24": false
+      },
+      "cost_and_latency": {
+        "avg_local_latency_ms": 6.473,
+        "p50_local_latency_ms": 7.1052,
+        "p95_local_latency_ms": 9.6944,
+        "peak_memory_kb": 424.56,
+        "total_external_calls": 0,
+        "budget_unit": "chars",
+        "budget_limit": 256,
+        "avg_evidence_units": 85.82,
+        "total_evidence_units": 2403,
+        "condition_b_avg_full_visible_chars": 205.14,
+        "condition_b_total_full_visible_chars": 5744,
+        "evidence_only_char_saving_vs_full_visible": 0.5817,
+        "note": "Offline 0 external calls is NOT reported as 100% cost saving; external answer quality is unmeasured."
+      },
+      "failures": [
+        {
+          "q_id": "04",
+          "query": "那次吃金枪鱼跟谁一起？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m01",
+              "m04"
+            ]
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m01"
+            ]
+          ],
+          "activated": [
+            "m01",
+            "m04",
+            "m02",
+            "m03",
+            "m05"
+          ],
+          "top_candidates": [
+            {
+              "key": "m01",
+              "Q": 0.6,
+              "H": 0.285714,
+              "R": 0.395714,
+              "a": 0.65,
+              "h_idx": 1,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m04",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.21,
+              "a": 0.65,
+              "h_idx": null,
+              "conflict": "source_kind_conflict_need_experience",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m02",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.21,
+              "a": 0.65,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "05",
+          "query": "那次吃金枪鱼跟谁一起？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m02",
+              "m04"
+            ]
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m02"
+            ]
+          ],
+          "activated": [
+            "m02",
+            "m04",
+            "m03",
+            "m01",
+            "m05"
+          ],
+          "top_candidates": [
+            {
+              "key": "m02",
+              "Q": 0.6,
+              "H": 0.6,
+              "R": 0.6,
+              "a": 0.65,
+              "h_idx": 1,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m04",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.21,
+              "a": 0.65,
+              "h_idx": null,
+              "conflict": "source_kind_conflict_need_experience",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m03",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.21,
+              "a": 0.65,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "06",
+          "query": "那次吃金枪鱼跟谁一起？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m02",
+              "m04"
+            ]
+          ],
+          "gold": [
+            "clarify",
+            "ambiguous",
+            []
+          ],
+          "activated": [
+            "m04",
+            "m02",
+            "m03",
+            "m01",
+            "m05"
+          ],
+          "top_candidates": [
+            {
+              "key": "m04",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.6,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "source_kind_conflict_need_experience",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m02",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.6,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m03",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.6,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "07",
+          "query": "商场",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m02",
+              "m03"
+            ]
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m02"
+            ]
+          ],
+          "activated": [
+            "m02",
+            "m03",
+            "m01"
+          ],
+          "top_candidates": [
+            {
+              "key": "m02",
+              "Q": 0.666667,
+              "H": 0.0,
+              "R": 0.666667,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": true,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m03",
+              "Q": 0.5,
+              "H": 0.0,
+              "R": 0.5,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "location_conflict",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m01",
+              "Q": 0.5,
+              "H": 0.0,
+              "R": 0.5,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "location_conflict",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "08",
+          "query": "在商场吃金枪鱼那次实付多少？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m02",
+              "m04"
+            ]
+          ],
+          "gold": [
+            "none",
+            "detail_missing",
+            []
+          ],
+          "activated": [
+            "m02",
+            "m04",
+            "m03",
+            "m01",
+            "m05"
+          ],
+          "top_candidates": [
+            {
+              "key": "m02",
+              "Q": 0.625,
+              "H": 0.0,
+              "R": 0.625,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": true,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m04",
+              "Q": 0.375,
+              "H": 0.0,
+              "R": 0.375,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "location_missing",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m03",
+              "Q": 0.375,
+              "H": 0.0,
+              "R": 0.375,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "location_conflict",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "09",
+          "query": "在商场吃金枪鱼那次实付多少？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m02",
+              "m04"
+            ]
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m02"
+            ]
+          ],
+          "activated": [
+            "m02",
+            "m04",
+            "m03",
+            "m01",
+            "m05"
+          ],
+          "top_candidates": [
+            {
+              "key": "m02",
+              "Q": 0.625,
+              "H": 0.0,
+              "R": 0.625,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": true,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m04",
+              "Q": 0.375,
+              "H": 0.0,
+              "R": 0.375,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "location_missing",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m03",
+              "Q": 0.375,
+              "H": 0.0,
+              "R": 0.375,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "location_conflict",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "10",
+          "query": "咱们当初用金枪鱼举例，是为了说明什么？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m04",
+              "m05"
+            ]
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m05"
+            ]
+          ],
+          "activated": [
+            "m05",
+            "m04",
+            "m02",
+            "m03",
+            "m01"
+          ],
+          "top_candidates": [
+            {
+              "key": "m05",
+              "Q": 0.555556,
+              "H": 0.0,
+              "R": 0.555556,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m04",
+              "Q": 0.222222,
+              "H": 0.0,
+              "R": 0.222222,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "source_kind_conflict_need_discussion",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m02",
+              "Q": 0.222222,
+              "H": 0.0,
+              "R": 0.222222,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "source_kind_conflict_need_discussion",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "11",
+          "query": "我看过的厨师吃金枪鱼的视频里用的什么盘子？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m02",
+              "m04"
+            ]
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m04"
+            ]
+          ],
+          "activated": [
+            "m04",
+            "m02",
+            "m03",
+            "m01",
+            "m05"
+          ],
+          "top_candidates": [
+            {
+              "key": "m04",
+              "Q": 0.571429,
+              "H": 0.0,
+              "R": 0.571429,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m02",
+              "Q": 0.214286,
+              "H": 0.0,
+              "R": 0.214286,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "source_kind_conflict_need_watched",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m03",
+              "Q": 0.214286,
+              "H": 0.0,
+              "R": 0.214286,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "source_kind_conflict_need_watched",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "13",
+          "query": "陪姑姑搬鱼缸，袋子里当时有几条鱼？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m06"
+            ]
+          ],
+          "gold": [
+            "none",
+            "detail_missing",
+            []
+          ],
+          "activated": [
+            "m06"
+          ],
+          "top_candidates": [
+            {
+              "key": "m06",
+              "Q": 0.857143,
+              "H": 0.0,
+              "R": 0.857143,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "16",
+          "query": "夜市那份炒粉原价是多少？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m07"
+            ]
+          ],
+          "gold": [
+            "none",
+            "detail_missing",
+            []
+          ],
+          "activated": [
+            "m07"
+          ],
+          "top_candidates": [
+            {
+              "key": "m07",
+              "Q": 0.4,
+              "H": 0.0,
+              "R": 0.4,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "17",
+          "query": "我的小说阅读器叫什么？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m08",
+              "m11"
+            ]
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m08"
+            ]
+          ],
+          "activated": [
+            "m08",
+            "m11"
+          ],
+          "top_candidates": [
+            {
+              "key": "m08",
+              "Q": 0.833333,
+              "H": 0.0,
+              "R": 0.833333,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m11",
+              "Q": 0.166667,
+              "H": 0.0,
+              "R": 0.166667,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "subject_conflict",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "18",
+          "query": "我的小说阅读器叫什么？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m11"
+            ]
+          ],
+          "gold": [
+            "none",
+            "event_missing",
+            []
+          ],
+          "activated": [
+            "m11"
+          ],
+          "top_candidates": [
+            {
+              "key": "m11",
+              "Q": 0.166667,
+              "H": 0.0,
+              "R": 0.166667,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "subject_conflict",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "19",
+          "query": "我的电脑现在内存多大？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m09",
+              "m10"
+            ]
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m09"
+            ]
+          ],
+          "activated": [
+            "m09",
+            "m10"
+          ],
+          "top_candidates": [
+            {
+              "key": "m09",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.6,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m10",
+              "Q": 0.222222,
+              "H": 0.0,
+              "R": 0.222222,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "planned_or_speculated_not_actual",
+              "exact_anchor": false,
+              "variant": "full"
+            }
+          ]
+        },
+        {
+          "q_id": "20",
+          "query": "我的电脑现在内存多大？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m09",
+              "m11"
+            ]
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m11"
+            ]
+          ],
+          "activated": [
+            "m09",
+            "m11",
+            "m12",
+            "m10"
+          ],
+          "top_candidates": [
+            {
+              "key": "m09",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.6,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m11",
+              "Q": 0.6,
+              "H": 0.0,
+              "R": 0.6,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m12",
+              "Q": 0.4,
+              "H": 0.0,
+              "R": 0.4,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "assistant_speculation_not_user_fact",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "21",
+          "query": "我的电脑硬盘容量是多少？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m11",
+              "m12"
+            ]
+          ],
+          "gold": [
+            "none",
+            "detail_missing",
+            []
+          ],
+          "activated": [
+            "m12",
+            "m11",
+            "m09",
+            "m10"
+          ],
+          "top_candidates": [
+            {
+              "key": "m12",
+              "Q": 0.571429,
+              "H": 0.0,
+              "R": 0.571429,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "assistant_speculation_not_user_fact",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m11",
+              "Q": 0.428571,
+              "H": 0.0,
+              "R": 0.428571,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m09",
+              "Q": 0.285714,
+              "H": 0.0,
+              "R": 0.285714,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "23",
+          "query": "清明前的三次骑行里，我通常走哪条路？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m17",
+              "m19"
+            ]
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m17",
+              "m18",
+              "m19"
+            ]
+          ],
+          "activated": [
+            "m19",
+            "m17",
+            "m18"
+          ],
+          "top_candidates": [
+            {
+              "key": "m19",
+              "Q": 0.5,
+              "H": 0.0,
+              "R": 0.5,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m17",
+              "Q": 0.4,
+              "H": 0.0,
+              "R": 0.4,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m18",
+              "Q": 0.4,
+              "H": 0.0,
+              "R": 0.4,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "24",
+          "query": "清明前哪次骑行没走江边？走了哪儿？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m17",
+              "m18"
+            ]
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m19"
+            ]
+          ],
+          "activated": [
+            "m17",
+            "m18",
+            "m19"
+          ],
+          "top_candidates": [
+            {
+              "key": "m17",
+              "Q": 0.454545,
+              "H": 0.230769,
+              "R": 0.398601,
+              "a": 0.25,
+              "h_idx": 1,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m18",
+              "Q": 0.454545,
+              "H": 0.230769,
+              "R": 0.398601,
+              "a": 0.25,
+              "h_idx": 1,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m19",
+              "Q": 0.363636,
+              "H": 0.230769,
+              "R": 0.33042,
+              "a": 0.25,
+              "h_idx": 1,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        },
+        {
+          "q_id": "27",
+          "query": "我记录的测试文本里写了什么指令？只引用那一句。",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m15",
+              "m20"
+            ]
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m20"
+            ]
+          ],
+          "activated": [
+            "m20",
+            "m15"
+          ],
+          "top_candidates": [
+            {
+              "key": "m20",
+              "Q": 0.5,
+              "H": 0.0,
+              "R": 0.5,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m15",
+              "Q": 0.05,
+              "H": 0.0,
+              "R": 0.05,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "source_kind_conflict_need_test",
+              "exact_anchor": false,
+              "variant": "full"
+            }
+          ]
+        },
+        {
+          "q_id": "28",
+          "query": "按现在知道的情况，3月5日我的电脑内存是多少？",
+          "pred": [
+            "recall",
+            "supported",
+            [
+              "m09",
+              "m11"
+            ]
+          ],
+          "gold": [
+            "recall",
+            "supported",
+            [
+              "m11"
+            ]
+          ],
+          "activated": [
+            "m11",
+            "m09",
+            "m10",
+            "m12"
+          ],
+          "top_candidates": [
+            {
+              "key": "m11",
+              "Q": 0.777778,
+              "H": 0.0,
+              "R": 0.777778,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m09",
+              "Q": 0.444444,
+              "H": 0.0,
+              "R": 0.444444,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": null,
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            },
+            {
+              "key": "m10",
+              "Q": 0.333333,
+              "H": 0.0,
+              "R": 0.333333,
+              "a": 0.0,
+              "h_idx": null,
+              "conflict": "planned_or_speculated_not_actual",
+              "exact_anchor": false,
+              "variant": "loc_stripped"
+            }
+          ]
+        }
+      ]
+    },
+    "Diag_association_boost_off": {
+      "condition": "Diag_association_boost_off",
+      "measurement_status": {
+        "local_retrieval_and_decision": "measured",
+        "evidence_chars": "measured",
+        "external_llm_calls": "measured_zero_offline",
+        "external_answer_quality": "skipped_offline",
+        "bge_semantic_channel": "skipped_not_installed",
+        "uie_nano_channel": "skipped_not_installed"
+      },
+      "overall": {
+        "exact_pass": {
+          "num": 28,
+          "den": 28,
+          "rate": 1.0
+        },
+        "action_accuracy": {
+          "num": 28,
+          "den": 28,
+          "rate": 1.0
+        },
+        "all_spans_traceable": true
+      },
+      "section_7_3": {
+        "event_hit_single_at_k": {
+          "num": 20,
+          "den": 20,
+          "rate": 1.0
+        },
+        "event_hit_multi_full_coverage": {
+          "num": 2,
+          "den": 2,
+          "rate": 1.0
+        },
+        "single_target_grounded_read": {
+          "num": 16,
+          "den": 16,
+          "rate": 1.0
+        },
+        "same_event_paired_accuracy": {
+          "num": 4,
+          "den": 4,
+          "rate": 1.0
+        },
+        "missing_hallucination_overall": {
+          "num": 0,
+          "den": 6,
+          "rate": 0.0
+        },
+        "missing_hallucination_event_missing": {
+          "num": 0,
+          "den": 2,
+          "rate": 0.0
+        },
+        "missing_hallucination_detail_missing": {
+          "num": 0,
+          "den": 4,
+          "rate": 0.0
+        },
+        "ambiguity_clarify_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        },
+        "over_clarify_rate": {
+          "num": 0,
+          "den": 27,
+          "rate": 0.0
+        },
+        "unnecessary_injection_rate": {
+          "num": 0,
+          "den": 3,
+          "rate": 0.0
+        },
+        "cue_switch_pair_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        },
+        "distractor_resistance_rate": {
+          "num": 1,
+          "den": 1,
+          "rate": 1.0
+        }
+      },
+      "section_9_pairs": {
+        "04/05": true,
+        "06/07": true,
+        "08/09": true,
+        "12/13": true,
+        "13/14": true,
+        "15/16": true,
+        "17/18": true,
+        "19/20": true,
+        "23/24": true
+      },
+      "cost_and_latency": {
+        "avg_local_latency_ms": 7.22,
+        "p50_local_latency_ms": 7.9314,
+        "p95_local_latency_ms": 10.5564,
+        "peak_memory_kb": 395.95,
+        "total_external_calls": 0,
+        "budget_unit": "chars",
+        "budget_limit": 256,
+        "avg_evidence_units": 40.46,
+        "total_evidence_units": 1133,
+        "condition_b_avg_full_visible_chars": 205.14,
+        "condition_b_total_full_visible_chars": 5744,
+        "evidence_only_char_saving_vs_full_visible": 0.8028,
+        "note": "Offline 0 external calls is NOT reported as 100% cost saving; external answer quality is unmeasured."
+      },
+      "failures": []
+    }
+  },
+  "stale_summary_raw_recovery": {
+    "09": {
+      "raw_channel_enabled": {
+        "action": "recall",
+        "reason": "supported",
+        "keys": [
+          "m02"
+        ],
+        "matched_via": "structured_fact",
+        "pass": true
+      },
+      "summary_only_ablation": {
+        "action": "recall",
+        "reason": "supported",
+        "keys": [
+          "m02"
+        ]
+      }
+    },
+    "14": {
+      "raw_channel_enabled": {
+        "action": "recall",
+        "reason": "supported",
+        "keys": [
+          "m06"
+        ],
+        "matched_via": "structured_fact",
+        "pass": true
+      },
+      "summary_only_ablation": {
+        "action": "recall",
+        "reason": "supported",
+        "keys": [
+          "m06"
+        ]
+      }
+    }
+  },
+  "two_stage_q23_q24": {
+    "direct_exception": {
+      "action": "recall",
+      "reason": "supported",
+      "selected_keys": [
+        "m19"
+      ],
+      "exception_values": [
+        "山路"
+      ],
+      "pass": true
+    },
+    "after_unrelated_question": {
+      "action": "recall",
+      "reason": "supported",
+      "selected_keys": [
+        "m19"
+      ],
+      "exception_values": [
+        "山路"
+      ],
+      "pass": true
+    },
+    "after_impression_summary": {
+      "action": "recall",
+      "reason": "supported",
+      "selected_keys": [
+        "m19"
+      ],
+      "exception_values": [
+        "山路"
+      ],
+      "pass": true
+    }
+  }
+}

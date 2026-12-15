@@ -1,0 +1,9 @@
+# EDCA Desktop v0.9 Local Core + Dual Small Models (BGE-small-zh-v1.5 + PaddleNLP UIE-nano)
+# Tested compatible on Python 3.9 / 3.10 (Windows x64 CPU)
+sentence-transformers>=5.0.0
+torch>=2.0.0
+paddlepaddle==2.6.2
+paddlenlp==2.6.1
+protobuf<=3.20.2
+numpy>=1.24.0
+psutil>=5.9.0

@@ -1,0 +1,97 @@
+{
+  "version": "0.8-M1.2",
+  "base_v08_version": "0.8-draft.1",
+  "reference_retrieval_condition": "D",
+  "timezone_offset": "+08:00",
+  "experiment_arms": {
+    "M12_A": {
+      "description": "共同修正基线（仅修复时间边界与评分/澄清，沿用旧问题解析与单候选核验）",
+      "parser_mode": "legacy",
+      "verifier_mode": "single_top1",
+      "top_k_verify": 1
+    },
+    "M12_B": {
+      "description": "仅升级通用问题解析（角色/物品/动作与原因/数值与单位/次数/时间视角），保持单候选核验",
+      "parser_mode": "enhanced",
+      "verifier_mode": "single_top1",
+      "top_k_verify": 1
+    },
+    "M12_C": {
+      "description": "保持旧问题解析，仅将核验升级为前三条逐项核验",
+      "parser_mode": "legacy",
+      "verifier_mode": "multi_top3",
+      "top_k_verify": 3
+    },
+    "M12_D": {
+      "description": "完整升级：通用问题解析 + 前三条逐项核验",
+      "parser_mode": "enhanced",
+      "verifier_mode": "multi_top3",
+      "top_k_verify": 3
+    },
+    "M12_D_top2": {
+      "description": "前二 vs 前三成本与质量对照子臂（通用问题解析 + 前两条逐项核验）",
+      "parser_mode": "enhanced",
+      "verifier_mode": "multi_top2",
+      "top_k_verify": 2
+    }
+  },
+  "retrieval": {
+    "weight_semantic": 0.65,
+    "weight_lexical": 0.35,
+    "top_k_lexical": 12,
+    "top_k_semantic": 12,
+    "max_history_turns": 6,
+    "history_decay": 0.8,
+    "r_min_threshold": 0.45,
+    "r_ambiguity_gap": 0.1,
+    "use_vectorized_numpy": true
+  },
+  "evidence": {
+    "budget_limit": 256,
+    "budget_unit": "chars",
+    "test_budgets": [
+      128,
+      256,
+      512
+    ],
+    "primary_format": "5_field",
+    "fallback_compress_format": "compact",
+    "llm_mode": "preview"
+  },
+  "models": {
+    "bge": {
+      "model_name": "BAAI/bge-small-zh-v1.5",
+      "query_prefix": "",
+      "pooling": "cls",
+      "normalize_embeddings": true,
+      "max_length": 512,
+      "batch_size": 32,
+      "num_threads": 4,
+      "device": "cpu"
+    },
+    "uie": {
+      "enabled_by_default": false,
+      "model_name": "uie-nano",
+      "schema": [
+        "人物",
+        "地点",
+        "时间",
+        "金额"
+      ],
+      "device": "cpu"
+    }
+  },
+  "evaluation": {
+    "bootstrap_resamples": 5000,
+    "bootstrap_seed": 42,
+    "stress_seed": 42,
+    "stress_scales": [
+      100,
+      1000,
+      10000
+    ],
+    "stress_unique_queries": 100,
+    "stress_rounds": 3,
+    "cold_start_runs": 3
+  }
+}

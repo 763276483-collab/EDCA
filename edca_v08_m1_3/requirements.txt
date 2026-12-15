@@ -1,0 +1,5 @@
+# Local Fixed-D retrieval (frozen BAAI/bge-small-zh-v1.5) & vectorized NumPy search:
+numpy>=1.24.0
+torch>=2.1.0
+sentence-transformers>=2.6.0
+psutil>=5.9.0

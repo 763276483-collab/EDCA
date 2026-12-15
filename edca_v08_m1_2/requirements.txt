@@ -1,0 +1,6 @@
+# Offline unit tests & lexical mode: Python 3.10+ stdlib (numpy recommended for vectorized search)
+numpy>=1.24.0
+# Reference Condition D (frozen BAAI/bge-small-zh-v1.5) & true peak RSS benchmark:
+torch>=2.1.0
+sentence-transformers>=2.6.0
+psutil>=5.9.0

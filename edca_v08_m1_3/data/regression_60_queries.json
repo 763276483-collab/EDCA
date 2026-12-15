@@ -1,0 +1,714 @@
+{
+  "meta": {
+    "version": "M1.1-sealed",
+    "total_queries": 60,
+    "note": "Runtime input only. Contains no gold answers or category labels."
+  },
+  "queries": [
+    {
+      "query_id": "cq_00f4af4ecd6f",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "夜里漏水把卧室墙弄潮那回，修完一共掏了多少钱？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_40060430c075",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "小橘上次扎防疯病那针时，店里顺带帮它做了啥护理？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_0b2dd887c7d3",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "周末手冲那款非洲产地豆子，热水烧到几度口感才没发酸？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_a71bee276ffd",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "山里搭帐篷刮大风那晚，钉子松了之后怎么稳住棚子的？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_27cb7e5b4b3e",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "导出日历那个小工具一直转圈圈，最后查出是哪段逻辑写岔了？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_fa96f850fa7b",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "车轮被尖东西扎漏那次，补胎花了多少银子？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_315cc195be93",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "弹琴时最细那根钢丝断了之后，我给琴换了哪种材质的新弦？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_aed3a064314c",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "治那颗烂牙填完材料后，大夫让我多久以内不要啃坚果这类硬食物？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_87f399037b99",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "买外设寄错手感版本那单，商家后来给我重新发的是什么轴体？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_fb647c847878",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "球拍网子崩了重新穿线，最后拉了多少磅？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_5dd322df7ec4",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "还书晚了几天那次，罚了多少钱？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_46162c799f88",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "坐火车去江南公干遇到天公不作美误车，我换到了几点发车的班次？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_2c7fc903d07a",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我上次拿胶片相机拍完拿去冲洗，那卷胶卷冲印花了多少？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_fc566adc121c",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我在雪场请教练学双板刹车那回，一节课付了多少钱？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_7a08f366535d",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "过年头一天请家里老人吃徽州菜那顿，买单一共花了多少钱？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_4c2047248beb",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [
+        "说到在绿道边聊近况那回。"
+      ],
+      "query": "那次夜跑五公里碰见谁了？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_ab0b14f0a032",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [
+        "说到跑完去喝绿豆汤那回。"
+      ],
+      "query": "那次夜跑五公里碰见谁了？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_164d01a493be",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [
+        "说起买桂花糕带走那回。",
+        "对了，今天天气真闷热。",
+        "晚上打算早点睡不熬夜了。",
+        "手机电量还剩百分之三十。"
+      ],
+      "query": "那回听评弹我点的什么茶？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_5de474305643",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [
+        "说起老板送书签那回。",
+        "对了，今天天气真闷热。",
+        "晚上打算早点睡不熬夜了。",
+        "手机电量还剩百分之三十。"
+      ],
+      "query": "那回听评弹我点的什么茶？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_2e351b34739e",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [
+        "就是保安指路看郁金香那趟。",
+        "当时阳光还挺好。"
+      ],
+      "query": "那次出去写生最后画成什么画了？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_b3097a2112b0",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [
+        "就是下雨躲凉亭那趟。",
+        "当时风吹得有点冷。"
+      ],
+      "query": "那次出去写生最后画成什么画了？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_3d9e689daff1",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [
+        "今天午饭点了个番茄炒蛋盖饭。"
+      ],
+      "query": "我在城南烘焙坊学做巴斯克蛋糕时，烤箱调到多少度？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_765275df9de2",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [
+        "我刚才在聊空气炸锅做芝士蛋糕和社区厨艺课做蛋挞的事。"
+      ],
+      "query": "我在城南烘焙坊学做巴斯克蛋糕时，烤箱调到多少度？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_6fdba87282ae",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "那次停车离场付了多少钱？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_93e57f6d3fa5",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "会展中心",
+      "snapshot_ops": {
+        "pending": {
+          "question": "那次停车离场付了多少钱？",
+          "candidate_turn_ids": [
+            "ct_a81b2026bb68",
+            "ct_d99df699e2a9",
+            "ct_a323abbe9350"
+          ]
+        }
+      }
+    },
+    {
+      "query_id": "cq_8731674eb489",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我看悬疑片那次坐的第几排？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_b291ab59275d",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我在江畔影城看悬疑片那次坐的第几排？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_5cbe371252da",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我去体检抽完血后领了什么早餐？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_7f6d6a0071c2",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我在市三院体检中心体检抽完血后领了什么早餐？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_e5e3321914eb",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我住民宿退房时收到什么伴手礼？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_c74fdae49844",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我在莫干山民宿退房时收到什么伴手礼？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_cdb28a5e4af7",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我在蓝鲸桌游吧玩剧本杀时，谁和我同一阵营？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_f4ac522fbe19",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我在蓝鲸桌游吧玩剧本杀时，谁和我同一阵营？",
+      "snapshot_ops": {
+        "delete_turn_id": "ct_33edb129edf4"
+      }
+    },
+    {
+      "query_id": "cq_ff4522815aa8",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我在红星五金店买的电动螺丝刀质保几年？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_bb40bda24217",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我在红星五金店买的电动螺丝刀质保几年？",
+      "snapshot_ops": {
+        "delete_turn_id": "ct_ff7d84943646"
+      }
+    },
+    {
+      "query_id": "cq_dd02436ddaf2",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我去古镇工艺坊学扎染做的是什么颜色的方巾？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_79a50293234b",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我去古镇工艺坊学扎染花了多少体验费？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_052f118e558b",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "帮表哥搬家到高新区时，面包车一共拉了几趟？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_62734c8a7b04",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "帮表哥搬家到高新区时，新家在几楼？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_06c9eb707947",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "春季读书会上我分享了哪本书？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_7c7bd03171c9",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "春季读书会是在哪个会议室开的？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_82bf9016aa0c",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我把旧台式机打木架寄回老家那回，包裹称重多少公斤？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_b4f64c1cd5ad",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我把旧台式机打木架寄回老家那回，包裹称重多少公斤？",
+      "snapshot_ops": {
+        "append_turn_id": "ct_403276600abc",
+        "append_text": "整箱称重十二公斤。"
+      }
+    },
+    {
+      "query_id": "cq_339b1b63409b",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我在老街面馆吃焖肉面加爆鱼那顿一共多少钱？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_bf6b95f5070b",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我在老街面馆吃焖肉面加爆鱼那顿一共多少钱？",
+      "snapshot_ops": {
+        "append_turn_id": "ct_00af34cf9a85",
+        "append_text": "那碗面加浇头实付三十二元。"
+      }
+    },
+    {
+      "query_id": "cq_5d90627a2de0",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "实验室仪器报警那次，是谁动手换的保险丝？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_f74a0d25d17d",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "实验室仪器报警那次，换完后是谁填的维修登记表？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_45c4f653cb6e",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我在精品店买台灯后来商家退了多少差价？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_a779767398a7",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "我在精品店买那盏台灯时的原价标了多少？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_b0dc7adf12d4",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "3月6日当时已知我的宽带带宽是多少？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_e3440d59306d",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "按现在知道的情况，3月6日我的宽带带宽是多少？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_1fbd635265ce",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "五月二十日去参加产品评审会，我是从哪个车站出发的？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_11dc535dfa84",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "五月二十日去参加产品评审会，我坐车到的目的地是哪个站？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_c7a152ee8df9",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "按记录，阳台的绿萝一共实际新长出过几片白斑叶子？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_bbff22f15c1f",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "阳台绿萝第一次冒出白斑叶那件事，我第二天讲给谁听了？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_946f0d748b51",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "阿拉比卡咖啡豆一般适合生长在什么海拔范围？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_d95d77018714",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "猫咪为什么不能吃洋葱和巧克力？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_f8a3d50bcdd3",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "风筝",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_7992978c8531",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "晚上好，刚忙完歇口气。",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "cq_1e8e8b1c8781",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [
+        "我刚把新建的摄影作品集文件夹命名为琥珀。"
+      ],
+      "query": "我刚才说那个摄影作品集文件夹叫什么名字？",
+      "snapshot_ops": {}
+    }
+  ]
+}

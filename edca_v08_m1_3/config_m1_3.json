@@ -1,0 +1,95 @@
+{
+  "version": "0.8-M1.3",
+  "base_m12_version": "0.8-M1.2",
+  "base_v08_version": "0.8-draft.1",
+  "timezone_offset": "+08:00",
+  "seed": 42,
+  "conditions": {
+    "N": {
+      "description": "只看近期对话（records为空）",
+      "inject_records": false,
+      "max_k": 0
+    },
+    "V": {
+      "description": "复用M12_B严格本地核验后的已核实原文（未读取则为空）",
+      "inject_records": true,
+      "source_mode": "m12_b_verified"
+    },
+    "K2": {
+      "description": "本轮默认主方案：冻结Fixed-D排序前2条允许候选（共同触发+256字符预算）",
+      "inject_records": true,
+      "source_mode": "fixed_d_topk",
+      "max_k": 2
+    },
+    "K3": {
+      "description": "数量对照：前2条与K2一字不变，预算允许时追加第3条",
+      "inject_records": true,
+      "source_mode": "fixed_d_topk",
+      "max_k": 3
+    },
+    "F": {
+      "description": "可容纳的完整允许历史（按时间正序、去重近期、免256字符限制）",
+      "inject_records": true,
+      "source_mode": "full_visible_history",
+      "max_context_chars": 24000
+    }
+  },
+  "retrieval": {
+    "retriever_id": "Fixed-D-M12-vectorized",
+    "weight_semantic": 0.65,
+    "weight_lexical": 0.35,
+    "top_k_lexical": 12,
+    "top_k_semantic": 12,
+    "max_history_turns": 6,
+    "history_decay": 0.8,
+    "use_vectorized_numpy": true,
+    "bge_model_name": "BAAI/bge-small-zh-v1.5",
+    "bge_query_prefix": "",
+    "bge_pooling": "cls",
+    "bge_normalize": true,
+    "bge_max_length": 512,
+    "bge_batch_size": 32,
+    "bge_num_threads": 4,
+    "bge_device": "cpu"
+  },
+  "packing": {
+    "budget_chars": 256,
+    "budget_unit": "unicode_chars",
+    "max_single_record_chars": 220,
+    "preserve_k2_prefix_in_k3": true,
+    "short_id_prefix": "r",
+    "escape_record_delimiters": true
+  },
+  "hydrogen": {
+    "subagent_name": "hydrogen",
+    "reader_prompt_path": "prompts/EDCA-Hydrogen-Reader.md",
+    "serial_single_instance": true,
+    "reset_context_per_request": true,
+    "temperature": 0.0,
+    "max_output_tokens": 256,
+    "default_format": "trace",
+    "natural_format": "natural",
+    "forbid_tools_and_workspace_access": true
+  },
+  "execution_budget": {
+    "stage_0_smoke": 4,
+    "stage_1_pilot_12": 48,
+    "stage_2_remaining_48": 192,
+    "stage_3_unseen_24": 96,
+    "stage_4_full_history_f_12": 12,
+    "stage_5_natural_12": 24,
+    "stage_6_h09_real_chain": 6,
+    "total_logical_request_cap": 382
+  },
+  "evaluation": {
+    "bootstrap_resamples": 5000,
+    "bootstrap_seed": 42,
+    "pricing_per_million": {
+      "input_uncached": null,
+      "input_cached": null,
+      "output": null,
+      "reasoning": null,
+      "note": "Leave null unless exact provider pricing table is known; costs report NA when null."
+    }
+  }
+}

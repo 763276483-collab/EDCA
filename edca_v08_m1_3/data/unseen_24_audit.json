@@ -1,0 +1,88 @@
+{
+  "audit_label": "自审冻结挑战集",
+  "passed": true,
+  "errors": [],
+  "counts": {
+    "groups": 12,
+    "turns": 48,
+    "queries": 24,
+    "expected_acts": {
+      "answer": 16,
+      "insufficient": 4,
+      "clarify": 2,
+      "ordinary": 2
+    },
+    "expected_reasons": {
+      "supported": 16,
+      "detail_missing": 2,
+      "event_missing": 2,
+      "ambiguous": 2,
+      "not_needed": 1,
+      "recent_sufficient": 1
+    },
+    "paraphrase_answerable_count": 6
+  },
+  "paraphrase_overlap_audit": [
+    {
+      "local_qid": "U01",
+      "target_bigram_overlap": 1
+    },
+    {
+      "local_qid": "U03",
+      "target_bigram_overlap": 1
+    },
+    {
+      "local_qid": "U13",
+      "target_bigram_overlap": 0
+    },
+    {
+      "local_qid": "U15",
+      "target_bigram_overlap": 3
+    },
+    {
+      "local_qid": "U17",
+      "target_bigram_overlap": 2
+    },
+    {
+      "local_qid": "U20",
+      "target_bigram_overlap": 4
+    }
+  ],
+  "splits_summary": {
+    "pilot_12": [
+      "H09",
+      "I03",
+      "I07",
+      "R06",
+      "P04",
+      "P12",
+      "P11",
+      "R08",
+      "I10",
+      "D04",
+      "R04",
+      "N01"
+    ],
+    "pilot_12_quotas": {
+      "ambiguous": 2,
+      "supported": 6,
+      "event_missing": 1,
+      "detail_missing": 2,
+      "not_needed": 1
+    },
+    "unseen_f_and_natural_12": [
+      "U02",
+      "U04",
+      "U06",
+      "U08",
+      "U09",
+      "U12",
+      "U14",
+      "U16",
+      "U17",
+      "U19",
+      "U21",
+      "U23"
+    ]
+  }
+}

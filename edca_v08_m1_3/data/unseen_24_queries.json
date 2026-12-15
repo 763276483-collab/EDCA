@@ -1,0 +1,289 @@
+{
+  "meta": {
+    "version": "M1.3-self-audited-frozen",
+    "total_queries": 24,
+    "note": "Runtime input only; no gold/group/category labels."
+  },
+  "queries": [
+    {
+      "query_id": "uq_e76f5833520f",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "把那台抽湿电器扛进新住处时，是请哪位来出力的？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_a1f2c03a7e37",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "按买除湿机垫付和后来转账这两笔算，我还差老冯多少钱没还？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_5087058bd00a",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "社团那批纪念册印好之后，是谁驾车从印刷车间拉回校园的？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_3f7a696ef6ad",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "纪念画册因为封面折角，印厂后来退了多少折让款？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_4c35a69c0817",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "3月10日当时已知我的手机套餐每月有多少通用流量？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_a80b30b541be",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "按现在知道的情况，3月10日我的手机套餐每月实际生效的是多少通用流量？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_784920be4a20",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "按记录，厨房净水器一共实际亮红灯报警过几次？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_aaec94bcb686",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "净水器第一次亮红灯那件事，周末打电话时我跟谁复述了一遍？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_3aa6ef606c08",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [
+        "说起门口送姜茶券那回。"
+      ],
+      "query": "那次去泡温泉池边是什么植物？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_836b19f9e0b9",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [
+        "说起前台给换加厚浴袍那回。"
+      ],
+      "query": "那次去泡温泉池边是什么植物？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_0e91a0b97f9f",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [
+        "就是服务区买现炒板栗那趟。",
+        "对了，今天下午风刮得真大。",
+        "冰箱里那盒蓝莓记得晚上吃完。"
+      ],
+      "query": "那趟坐大巴回来是几点发车的？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_820ad468edd7",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [
+        "就是加油站换备胎那趟。",
+        "对了，今天下午风刮得真大。",
+        "冰箱里那盒蓝莓记得晚上吃完。"
+      ],
+      "query": "那趟坐大巴回来是几点发车的？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_a99945337368",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "拿笔电去西边电子城做散热保养那回，店家除了清理灰尘涂膏外还顺手修整了哪处松脱？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_7a75d84e2bff",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "五月三日在城西数码广场给笔记本清灰换硅脂那次花了多少钱？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_d5c760a8a0f8",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "在青禾那家手作泥巴馆自己捏杯子时，我挑了什么色泽的釉料？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_f9ebb122d326",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "四月十四日在青禾陶艺馆手捏的那只茶杯，杯底刻了什么字？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_dedfd2630ea3",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "去奥体泳池游完把护目镜遗忘在储物间那回，当时用的是几号柜？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_4bd25b30a3b3",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "去奥体泳池游完把护目镜遗忘在储物间那回，当时用的是几号柜？",
+      "snapshot_ops": {
+        "delete_turn_id": "ut_e7b509fc789c"
+      }
+    },
+    {
+      "query_id": "uq_e9d5f05f6d27",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "我订向日葵花束那次选的什么包装纸？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_e0ce81bec33d",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "我给老师庆生在东门那家花店买向日葵时，外面裹的是什么纸？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_b21df80f6f18",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "我去打印店装订材料那次封面用的什么纸？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_5bbc588fb95d",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "我在图书馆三楼自助打印点装订专利申请书那次花了多少钱？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_237b37d3fdda",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [],
+      "query": "黑胶唱片标明的 33 转和 45 转一般有什么区别？",
+      "snapshot_ops": {}
+    },
+    {
+      "query_id": "uq_8285d9697b93",
+      "owner_id": "u_m13",
+      "allowed_spaces": [
+        "unseen_life"
+      ],
+      "query_time": "2026-06-20T20:00:00+08:00",
+      "history": [
+        "我刚决定把新买的那张古典黑胶收纳在书架最左边那一格。"
+      ],
+      "query": "我刚才说把新买的那张古典黑胶放书架哪一格？",
+      "snapshot_ops": {}
+    }
+  ]
+}

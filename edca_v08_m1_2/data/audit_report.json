@@ -1,0 +1,128 @@
+{
+  "audit_type": "self_audit_by_author_model",
+  "passed": true,
+  "errors": [],
+  "warnings": [],
+  "counts": {
+    "total_groups": 40,
+    "total_turns": 160,
+    "total_queries": 60,
+    "total_pairs": 20,
+    "total_aux_queries": 12,
+    "categories": {
+      "P": 15,
+      "H": 10,
+      "I": 10,
+      "D": 10,
+      "R": 10,
+      "N": 5
+    },
+    "actions": {
+      "recall": 39,
+      "none": 17,
+      "clarify": 4
+    },
+    "reasons": {
+      "supported": 39,
+      "event_missing": 4,
+      "detail_missing": 8,
+      "ambiguous": 4,
+      "not_needed": 4,
+      "recent_sufficient": 1
+    },
+    "p_wrong_ge_target_count": "12/12",
+    "uie_entity_counts": {
+      "地点": 30,
+      "时间": 27,
+      "人物": 18,
+      "金额": 20
+    },
+    "uie_negative_turns": 10
+  },
+  "p_bigram_audit": [
+    {
+      "local_qid": "P01",
+      "target_bigram_overlap": 2,
+      "best_wrong_bigram_overlap": 3,
+      "wrong_ge_target": true,
+      "best_wrong_text": "房东老刘提醒退租前要把卧室墙面钉眼补好，省得扣押金。"
+    },
+    {
+      "local_qid": "P02",
+      "target_bigram_overlap": 0,
+      "best_wrong_bigram_overlap": 2,
+      "wrong_ge_target": true,
+      "best_wrong_text": "小区门口新开的萌宠店给小橘洗澡护理打七折。"
+    },
+    {
+      "local_qid": "P03",
+      "target_bigram_overlap": 0,
+      "best_wrong_bigram_overlap": 3,
+      "wrong_ge_target": true,
+      "best_wrong_text": "周末新买的温控手冲壶烧热水到九十度会自动保温。"
+    },
+    {
+      "local_qid": "P04",
+      "target_bigram_overlap": 0,
+      "best_wrong_bigram_overlap": 4,
+      "wrong_ge_target": true,
+      "best_wrong_text": "山里搭帐篷那趟走完十公里，防滑登山鞋磨破了脚后跟。"
+    },
+    {
+      "local_qid": "P05",
+      "target_bigram_overlap": 1,
+      "best_wrong_bigram_overlap": 4,
+      "wrong_ge_target": true,
+      "best_wrong_text": "接口超时排查了一下午，最后查出是本地代理端口没开。"
+    },
+    {
+      "local_qid": "P06",
+      "target_bigram_overlap": 0,
+      "best_wrong_bigram_overlap": 2,
+      "wrong_ge_target": true,
+      "best_wrong_text": "去四S店做常规保养换全合成机油，那次花了四百六十元。"
+    },
+    {
+      "local_qid": "P07",
+      "target_bigram_overlap": 0,
+      "best_wrong_bigram_overlap": 5,
+      "wrong_ge_target": true,
+      "best_wrong_text": "听弹琴的朋友说尼龙材质的新弦按着不疼，适合古典琴。"
+    },
+    {
+      "local_qid": "P08",
+      "target_bigram_overlap": 0,
+      "best_wrong_bigram_overlap": 3,
+      "wrong_ge_target": true,
+      "best_wrong_text": "大夫洗牙时说我牙结石不多，让我半年以内定期复查一次。"
+    },
+    {
+      "local_qid": "P09",
+      "target_bigram_overlap": 0,
+      "best_wrong_bigram_overlap": 3,
+      "wrong_ge_target": true,
+      "best_wrong_text": "买的青芒路上压坏了三个，商家后来赔了十五元。"
+    },
+    {
+      "local_qid": "P10",
+      "target_bigram_overlap": 1,
+      "best_wrong_bigram_overlap": 1,
+      "wrong_ge_target": true,
+      "best_wrong_text": "接口超时排查了一下午，最后查出是本地代理端口没开。"
+    },
+    {
+      "local_qid": "P11",
+      "target_bigram_overlap": 0,
+      "best_wrong_bigram_overlap": 1,
+      "wrong_ge_target": true,
+      "best_wrong_text": "去四S店做常规保养换全合成机油，那次花了四百六十元。"
+    },
+    {
+      "local_qid": "P12",
+      "target_bigram_overlap": 0,
+      "best_wrong_bigram_overlap": 1,
+      "wrong_ge_target": true,
+      "best_wrong_text": "上个月体测体脂率降到了百分之十九，教练夸有进步。"
+    }
+  ]
+}

@@ -1,0 +1,1060 @@
+{
+  "meta": {
+    "schema": [
+      "人物",
+      "地点",
+      "时间",
+      "金额"
+    ],
+    "annotated_turns": 49
+  },
+  "annotations": [
+    {
+      "turn_id": "ct_943c9b606edd",
+      "local_key": "g01_t1",
+      "text": "卧室壁挂机半夜滴水把墙皮泡鼓了，叫师傅来通了排水管，收了一百二十元。",
+      "entities": [
+        {
+          "type": "地点",
+          "text": "卧室",
+          "start": 0,
+          "end": 2,
+          "role": "event_loc"
+        },
+        {
+          "type": "时间",
+          "text": "半夜",
+          "start": 5,
+          "end": 7,
+          "role": "event_time"
+        },
+        {
+          "type": "人物",
+          "text": "师傅",
+          "start": 17,
+          "end": 19,
+          "role": "executor"
+        },
+        {
+          "type": "金额",
+          "text": "一百二十元",
+          "start": 28,
+          "end": 33,
+          "role": "paid"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_6a83df2ce8b3",
+      "local_key": "g01_t2",
+      "text": "客厅那台旧空调清洗滤网花了九十元，制冷效果好多了。",
+      "entities": [
+        {
+          "type": "地点",
+          "text": "客厅",
+          "start": 0,
+          "end": 2,
+          "role": "event_loc"
+        },
+        {
+          "type": "金额",
+          "text": "九十元",
+          "start": 13,
+          "end": 16,
+          "role": "paid"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_20c2c960df24",
+      "local_key": "g01_t4",
+      "text": "房东老刘提醒退租前要把卧室墙面钉眼补好，省得扣押金。",
+      "entities": [
+        {
+          "type": "人物",
+          "text": "老刘",
+          "start": 2,
+          "end": 4,
+          "role": "landlord"
+        },
+        {
+          "type": "地点",
+          "text": "卧室",
+          "start": 11,
+          "end": 13,
+          "role": "event_loc"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_8840c87dadd1",
+      "local_key": "g02_t1",
+      "text": "带橘猫汤圆去宠物医院打狂犬针，护士顺手给剪了指甲。",
+      "entities": [
+        {
+          "type": "地点",
+          "text": "宠物医院",
+          "start": 6,
+          "end": 10,
+          "role": "event_loc"
+        },
+        {
+          "type": "人物",
+          "text": "护士",
+          "start": 15,
+          "end": 17,
+          "role": "executor"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_0df6eee83490",
+      "local_key": "g02_t4",
+      "text": "朋友小陈家的布偶猫去做绝育，医生嘱咐戴满十天伊丽莎白圈。",
+      "entities": [
+        {
+          "type": "人物",
+          "text": "小陈",
+          "start": 2,
+          "end": 4,
+          "role": "owner"
+        },
+        {
+          "type": "人物",
+          "text": "医生",
+          "start": 14,
+          "end": 16,
+          "role": "advisor"
+        },
+        {
+          "type": "时间",
+          "text": "十天",
+          "start": 20,
+          "end": 22,
+          "role": "duration"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_2ea80335e0e8",
+      "local_key": "g03_t1",
+      "text": "周六用中浅烘埃塞豆冲了一壶，水温拉到九十三度才压住酸涩。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "周六",
+          "start": 0,
+          "end": 2,
+          "role": "event_time"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_49ad27775bf7",
+      "local_key": "g04_t1",
+      "text": "在南山营地扎营遇上强风，三根铝地钉被拔歪，临时抱大石块压住风绳才没掀翻。",
+      "entities": [
+        {
+          "type": "地点",
+          "text": "南山营地",
+          "start": 1,
+          "end": 5,
+          "role": "event_loc"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_fc5d59dadf7a",
+      "local_key": "g06_t1",
+      "text": "右后胎轧到一颗铁钉慢撒气，开去路边快修店贴了个蘑菇钉，收了八十元。",
+      "entities": [
+        {
+          "type": "地点",
+          "text": "路边快修店",
+          "start": 15,
+          "end": 20,
+          "role": "event_loc"
+        },
+        {
+          "type": "金额",
+          "text": "八十元",
+          "start": 29,
+          "end": 32,
+          "role": "paid"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_54827a4c6703",
+      "local_key": "g06_t2",
+      "text": "去四S店做常规保养换全合成机油，那次花了四百六十元。",
+      "entities": [
+        {
+          "type": "地点",
+          "text": "四S店",
+          "start": 1,
+          "end": 4,
+          "role": "event_loc"
+        },
+        {
+          "type": "金额",
+          "text": "四百六十元",
+          "start": 20,
+          "end": 25,
+          "role": "paid"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_0889221c5f55",
+      "local_key": "g07_t2",
+      "text": "把夹式调音器借给了社团的小吴，约好下周排练还。",
+      "entities": [
+        {
+          "type": "人物",
+          "text": "小吴",
+          "start": 12,
+          "end": 14,
+          "role": "borrower"
+        },
+        {
+          "type": "时间",
+          "text": "下周",
+          "start": 17,
+          "end": 19,
+          "role": "due_time"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_ae125214fc92",
+      "local_key": "g07_t4",
+      "text": "周三晚租鼓房排练两小时，每人平摊了五十元。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "周三晚",
+          "start": 0,
+          "end": 3,
+          "role": "event_time"
+        },
+        {
+          "type": "地点",
+          "text": "鼓房",
+          "start": 4,
+          "end": 6,
+          "role": "event_loc"
+        },
+        {
+          "type": "金额",
+          "text": "五十元",
+          "start": 17,
+          "end": 20,
+          "role": "split_cost"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_58a8d625032d",
+      "local_key": "g09_t2",
+      "text": "买的青芒路上压坏了三个，商家后来赔了十五元。",
+      "entities": [
+        {
+          "type": "金额",
+          "text": "十五元",
+          "start": 18,
+          "end": 21,
+          "role": "compensation"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_29d9c60873d6",
+      "local_key": "g09_t3",
+      "text": "寄回老家的冬衣选了顺丰到付，运费三十四元。",
+      "entities": [
+        {
+          "type": "地点",
+          "text": "老家",
+          "start": 2,
+          "end": 4,
+          "role": "destination"
+        },
+        {
+          "type": "金额",
+          "text": "三十四元",
+          "start": 16,
+          "end": 20,
+          "role": "shipping_fee"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_fb3be672191d",
+      "local_key": "g10_t2",
+      "text": "周二晚上和同事订了两小时球场，场租每人交了三十五元。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "周二晚上",
+          "start": 0,
+          "end": 4,
+          "role": "event_time"
+        },
+        {
+          "type": "金额",
+          "text": "三十五元",
+          "start": 21,
+          "end": 25,
+          "role": "split_cost"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_e194d06670ac",
+      "local_key": "g11_t1",
+      "text": "在图书馆借的《算法图解》超期四天，自助机上扫码补交了两元滞纳金。",
+      "entities": [
+        {
+          "type": "地点",
+          "text": "图书馆",
+          "start": 1,
+          "end": 4,
+          "role": "event_loc"
+        },
+        {
+          "type": "金额",
+          "text": "两元",
+          "start": 26,
+          "end": 28,
+          "role": "late_fee"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_e7626da0978c",
+      "local_key": "g11_t2",
+      "text": "周末把闲置的定焦镜头面交卖给同城买家，收款一千三百元。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "周末",
+          "start": 0,
+          "end": 2,
+          "role": "event_time"
+        },
+        {
+          "type": "金额",
+          "text": "一千三百元",
+          "start": 21,
+          "end": 26,
+          "role": "sale_income"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_8a875bf15f45",
+      "local_key": "g12_t1",
+      "text": "去苏州出差的高铁因暴雨晚点，我在站内免费改签成下午三点十分的复兴号。",
+      "entities": [
+        {
+          "type": "地点",
+          "text": "苏州",
+          "start": 1,
+          "end": 3,
+          "role": "destination"
+        },
+        {
+          "type": "时间",
+          "text": "下午三点十分",
+          "start": 23,
+          "end": 29,
+          "role": "departure_time"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_a340d01d06a1",
+      "local_key": "g12_t2",
+      "text": "返程时在北站和同行的林总监拼网约车回公司，车费六十八元。",
+      "entities": [
+        {
+          "type": "地点",
+          "text": "北站",
+          "start": 4,
+          "end": 6,
+          "role": "origin"
+        },
+        {
+          "type": "人物",
+          "text": "林总监",
+          "start": 10,
+          "end": 13,
+          "role": "companion"
+        },
+        {
+          "type": "金额",
+          "text": "六十八元",
+          "start": 23,
+          "end": 27,
+          "role": "taxi_fee"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_3cd779167b18",
+      "local_key": "g13_t2",
+      "text": "买了一个桌面小三脚架用来拍开箱视频，花了六十五元。",
+      "entities": [
+        {
+          "type": "金额",
+          "text": "六十五元",
+          "start": 20,
+          "end": 24,
+          "role": "paid"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_6a90264cd29d",
+      "local_key": "g15_t2",
+      "text": "上个月公司团建在川菜馆聚餐花了六百八十元，行政统一报销。",
+      "entities": [
+        {
+          "type": "地点",
+          "text": "川菜馆",
+          "start": 8,
+          "end": 11,
+          "role": "event_loc"
+        },
+        {
+          "type": "金额",
+          "text": "六百八十元",
+          "start": 15,
+          "end": 20,
+          "role": "paid"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_eaa751f5fb03",
+      "local_key": "g16_t1",
+      "text": "五月十日在东湖绿道夜跑五公里，半路碰到高中同学老周，顺便聊了半小时近况。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "五月十日",
+          "start": 0,
+          "end": 4,
+          "role": "event_time"
+        },
+        {
+          "type": "地点",
+          "text": "东湖绿道",
+          "start": 5,
+          "end": 9,
+          "role": "event_loc"
+        },
+        {
+          "type": "人物",
+          "text": "老周",
+          "start": 23,
+          "end": 25,
+          "role": "companion"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_4dc75e2e7225",
+      "local_key": "g16_t2",
+      "text": "五月十八日在体育公园塑胶跑道夜跑五公里，跑完拉伸时和发小阿铭去喝了绿豆汤。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "五月十八日",
+          "start": 0,
+          "end": 5,
+          "role": "event_time"
+        },
+        {
+          "type": "地点",
+          "text": "体育公园塑胶跑道",
+          "start": 6,
+          "end": 14,
+          "role": "event_loc"
+        },
+        {
+          "type": "人物",
+          "text": "阿铭",
+          "start": 28,
+          "end": 30,
+          "role": "companion"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_ad8941f34903",
+      "local_key": "g17_t1",
+      "text": "四月六日在老城区茶馆听评弹，点了碧螺春，还买了一盒桂花糕带走。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "四月六日",
+          "start": 0,
+          "end": 4,
+          "role": "event_time"
+        },
+        {
+          "type": "地点",
+          "text": "老城区茶馆",
+          "start": 5,
+          "end": 10,
+          "role": "event_loc"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_d36c6a7f78e2",
+      "local_key": "g17_t2",
+      "text": "四月十九日在运河边茶社听评弹，点了一壶龙井，散场时老板送了两枚书签。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "四月十九日",
+          "start": 0,
+          "end": 5,
+          "role": "event_time"
+        },
+        {
+          "type": "地点",
+          "text": "运河边茶社",
+          "start": 6,
+          "end": 11,
+          "role": "event_loc"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_a81b2026bb68",
+      "local_key": "g20_t1",
+      "text": "四月二日在西站地下停车场停车，离场扫码付了二十四元。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "四月二日",
+          "start": 0,
+          "end": 4,
+          "role": "event_time"
+        },
+        {
+          "type": "地点",
+          "text": "西站地下停车场",
+          "start": 5,
+          "end": 12,
+          "role": "event_loc"
+        },
+        {
+          "type": "金额",
+          "text": "二十四元",
+          "start": 21,
+          "end": 25,
+          "role": "paid"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_d99df699e2a9",
+      "local_key": "g20_t2",
+      "text": "四月十四日在会展中心地面停车场停车，离场扫码付了三十六元。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "四月十四日",
+          "start": 0,
+          "end": 5,
+          "role": "event_time"
+        },
+        {
+          "type": "地点",
+          "text": "会展中心地面停车场",
+          "start": 6,
+          "end": 15,
+          "role": "event_loc"
+        },
+        {
+          "type": "金额",
+          "text": "三十六元",
+          "start": 24,
+          "end": 28,
+          "role": "paid"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_a323abbe9350",
+      "local_key": "g20_t3",
+      "text": "四月二十六日在博物馆露天停车场停车，离场扫码付了十二元。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "四月二十六日",
+          "start": 0,
+          "end": 6,
+          "role": "event_time"
+        },
+        {
+          "type": "地点",
+          "text": "博物馆露天停车场",
+          "start": 7,
+          "end": 15,
+          "role": "event_loc"
+        },
+        {
+          "type": "金额",
+          "text": "十二元",
+          "start": 24,
+          "end": 27,
+          "role": "paid"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_33edb129edf4",
+      "local_key": "g24_t1",
+      "text": "五月三日在蓝鲸桌游吧玩剧本杀，和同事小郑抽到了同一阵营。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "五月三日",
+          "start": 0,
+          "end": 4,
+          "role": "event_time"
+        },
+        {
+          "type": "地点",
+          "text": "蓝鲸桌游吧",
+          "start": 5,
+          "end": 10,
+          "role": "event_loc"
+        },
+        {
+          "type": "人物",
+          "text": "小郑",
+          "start": 18,
+          "end": 20,
+          "role": "teammate"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_278164fcfba2",
+      "local_key": "g24_t2",
+      "text": "五月十七日在木屋桌游吧玩剧本杀，和表妹小雅抽到了侦探角色。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "五月十七日",
+          "start": 0,
+          "end": 5,
+          "role": "event_time"
+        },
+        {
+          "type": "地点",
+          "text": "木屋桌游吧",
+          "start": 6,
+          "end": 11,
+          "role": "event_loc"
+        },
+        {
+          "type": "人物",
+          "text": "小雅",
+          "start": 19,
+          "end": 21,
+          "role": "companion"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_a1ab49893d79",
+      "local_key": "g26_t2",
+      "text": "五月九日在文创市集买了一条手工丝巾，花了九十五元。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "五月九日",
+          "start": 0,
+          "end": 4,
+          "role": "event_time"
+        },
+        {
+          "type": "地点",
+          "text": "文创市集",
+          "start": 5,
+          "end": 9,
+          "role": "event_loc"
+        },
+        {
+          "type": "金额",
+          "text": "九十五元",
+          "start": 20,
+          "end": 24,
+          "role": "paid"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_b328d2d79872",
+      "local_key": "g27_t2",
+      "text": "三月二十八日帮同学阿凯搬宿舍，四个人从五楼抬到一楼累坏了。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "三月二十八日",
+          "start": 0,
+          "end": 6,
+          "role": "event_time"
+        },
+        {
+          "type": "人物",
+          "text": "阿凯",
+          "start": 9,
+          "end": 11,
+          "role": "beneficiary"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_e07e2005c8e6",
+      "local_key": "g28_t2",
+      "text": "四月十日部门技术沙龙在三楼青松会议室举行，主持人是架构师老陈。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "四月十日",
+          "start": 0,
+          "end": 4,
+          "role": "event_time"
+        },
+        {
+          "type": "地点",
+          "text": "三楼青松会议室",
+          "start": 11,
+          "end": 18,
+          "role": "event_loc"
+        },
+        {
+          "type": "人物",
+          "text": "老陈",
+          "start": 28,
+          "end": 30,
+          "role": "host"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_fca6887ee51d",
+      "local_key": "g31_t1",
+      "text": "五月六日实验室仪器报警，师兄周明拆开后盖换了保险丝，实习生小许一直在旁边递工具，我拿手机照明。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "五月六日",
+          "start": 0,
+          "end": 4,
+          "role": "event_time"
+        },
+        {
+          "type": "地点",
+          "text": "实验室",
+          "start": 4,
+          "end": 7,
+          "role": "event_loc"
+        },
+        {
+          "type": "人物",
+          "text": "周明",
+          "start": 14,
+          "end": 16,
+          "role": "executor"
+        },
+        {
+          "type": "人物",
+          "text": "小许",
+          "start": 29,
+          "end": 31,
+          "role": "assistant"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_b6f138b54951",
+      "local_key": "g31_t2",
+      "text": "五月十二日设备科派王工来做年度校准并贴了合格签。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "五月十二日",
+          "start": 0,
+          "end": 5,
+          "role": "event_time"
+        },
+        {
+          "type": "人物",
+          "text": "王工",
+          "start": 9,
+          "end": 11,
+          "role": "calibrator"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_bbe36c5481c2",
+      "local_key": "g32_t1",
+      "text": "四月十六日在精品店买了一盏台灯，结账实付一百八十元，后来因为灯罩有划痕，商家退了我三十元差价。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "四月十六日",
+          "start": 0,
+          "end": 5,
+          "role": "event_time"
+        },
+        {
+          "type": "地点",
+          "text": "精品店",
+          "start": 6,
+          "end": 9,
+          "role": "event_loc"
+        },
+        {
+          "type": "金额",
+          "text": "一百八十元",
+          "start": 20,
+          "end": 25,
+          "role": "paid"
+        },
+        {
+          "type": "金额",
+          "text": "三十元",
+          "start": 41,
+          "end": 44,
+          "role": "refund"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_187096342632",
+      "local_key": "g32_t2",
+      "text": "四月二十日在网上看到同款台灯挂牌原价二百四十元。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "四月二十日",
+          "start": 0,
+          "end": 5,
+          "role": "event_time"
+        },
+        {
+          "type": "金额",
+          "text": "二百四十元",
+          "start": 18,
+          "end": 23,
+          "role": "online_list_price"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_144e264ed53c",
+      "local_key": "g34_t1",
+      "text": "五月二十日早晨七点我从南京南站出发，坐动车去杭州东站参加产品评审会。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "五月二十日早晨七点",
+          "start": 0,
+          "end": 9,
+          "role": "departure_time"
+        },
+        {
+          "type": "地点",
+          "text": "南京南站",
+          "start": 11,
+          "end": 15,
+          "role": "origin"
+        },
+        {
+          "type": "地点",
+          "text": "杭州东站",
+          "start": 22,
+          "end": 26,
+          "role": "destination"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_c95b90097d00",
+      "local_key": "g34_t2",
+      "text": "五月二十五日同事老孙从上海虹桥站出发去南京北站出差。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "五月二十五日",
+          "start": 0,
+          "end": 6,
+          "role": "event_time"
+        },
+        {
+          "type": "人物",
+          "text": "老孙",
+          "start": 8,
+          "end": 10,
+          "role": "traveler"
+        },
+        {
+          "type": "地点",
+          "text": "上海虹桥站",
+          "start": 11,
+          "end": 16,
+          "role": "origin"
+        },
+        {
+          "type": "地点",
+          "text": "南京北站",
+          "start": 19,
+          "end": 23,
+          "role": "destination"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_c12a1d7c732f",
+      "local_key": "g35_t2",
+      "text": "昨天阳台绿萝冒出白斑叶那件事，我今天午休又讲给同事小陆听了。",
+      "entities": [
+        {
+          "type": "时间",
+          "text": "今天午休",
+          "start": 16,
+          "end": 20,
+          "role": "retell_time"
+        },
+        {
+          "type": "人物",
+          "text": "小陆",
+          "start": 25,
+          "end": 27,
+          "role": "listener"
+        }
+      ],
+      "is_negative_control": false
+    },
+    {
+      "turn_id": "ct_cd437c42ef97",
+      "local_key": "g03_t4",
+      "text": "意式机蒸汽棒堵塞，拿细钢针捅通了。",
+      "entities": [],
+      "is_negative_control": true
+    },
+    {
+      "turn_id": "ct_bbccf51f2552",
+      "local_key": "g04_t4",
+      "text": "帐篷外账拉链进沙子卡住，涂了点白蜡才拉顺。",
+      "entities": [],
+      "is_negative_control": true
+    },
+    {
+      "turn_id": "ct_e9630e19c2cc",
+      "local_key": "g09_t4",
+      "text": "测评视频里介绍红轴手感线性安静，适合办公室用。",
+      "entities": [],
+      "is_negative_control": true
+    },
+    {
+      "turn_id": "ct_e34ba3d1d4bb",
+      "local_key": "g13_t4",
+      "text": "朋友推荐了一款免费修图滤镜包。",
+      "entities": [],
+      "is_negative_control": true
+    },
+    {
+      "turn_id": "ct_33bfbb17c2ff",
+      "local_key": "g16_t4",
+      "text": "买了一双新的缓震跑鞋，前掌偏宽穿着舒服。",
+      "entities": [],
+      "is_negative_control": true
+    },
+    {
+      "turn_id": "ct_42b4c0fbd828",
+      "local_key": "g20_t4",
+      "text": "把车载ETC卡片插牢了，免得进高速识别不了。",
+      "entities": [],
+      "is_negative_control": true
+    },
+    {
+      "turn_id": "ct_419ce02c6053",
+      "local_key": "g29_t3",
+      "text": "把台式机电源线单独用气泡膜裹了两层。",
+      "entities": [],
+      "is_negative_control": true
+    },
+    {
+      "turn_id": "ct_4c08c633e264",
+      "local_key": "g32_t4",
+      "text": "书桌插排多留了两个USB口方便充电。",
+      "entities": [],
+      "is_negative_control": true
+    },
+    {
+      "turn_id": "ct_3124d145c245",
+      "local_key": "g36_t3",
+      "text": "把磨豆机刻度调细了一格，苦味稍微重了点。",
+      "entities": [],
+      "is_negative_control": true
+    },
+    {
+      "turn_id": "ct_1fa69d492ed1",
+      "local_key": "g36_t4",
+      "text": "咖啡豆罐密封圈老化，换了一个新的硅胶圈。",
+      "entities": [],
+      "is_negative_control": true
+    }
+  ]
+}

@@ -1,0 +1,726 @@
+{
+  "seed": 42,
+  "unique_count": 100,
+  "queries": [
+    {
+      "query_id": "sq_exp_00",
+      "bucket": "explicit",
+      "history": [],
+      "query": "我在青峰书店买《设计心理学》实付多少元？",
+      "target": "st_tgt_01"
+    },
+    {
+      "query_id": "sq_exp_01",
+      "bucket": "explicit",
+      "history": [],
+      "query": "在白鹭公园南门修山地车前刹车线收了多少元？",
+      "target": "st_tgt_02"
+    },
+    {
+      "query_id": "sq_exp_02",
+      "bucket": "explicit",
+      "history": [],
+      "query": "去云栖烘焙教室做海盐卷烤箱设置多少度？",
+      "target": "st_tgt_03"
+    },
+    {
+      "query_id": "sq_exp_03",
+      "bucket": "explicit",
+      "history": [],
+      "query": "在银杏社区诊所打乙肝加强针护士叮嘱什么？",
+      "target": "st_tgt_04"
+    },
+    {
+      "query_id": "sq_exp_04",
+      "bucket": "explicit",
+      "history": [],
+      "query": "我的项目文档同步脚本叫什么名字？",
+      "target": "st_tgt_05"
+    },
+    {
+      "query_id": "sq_exp_05",
+      "bucket": "explicit",
+      "history": [],
+      "query": "在东站北广场和宋扬喝美式聊了什么？",
+      "target": "st_tgt_06"
+    },
+    {
+      "query_id": "sq_exp_06",
+      "bucket": "explicit",
+      "history": [],
+      "query": "在兰亭文具城买两支中性笔共花了多少元？",
+      "target": "st_tgt_07"
+    },
+    {
+      "query_id": "sq_exp_07",
+      "bucket": "explicit",
+      "history": [],
+      "query": "家里次卧空调更换电容花了多少元？",
+      "target": "st_tgt_08"
+    },
+    {
+      "query_id": "sq_exp_08",
+      "bucket": "explicit",
+      "history": [],
+      "query": "去梅林露营基地搭的自动帐篷防雨指数多少？",
+      "target": "st_tgt_09"
+    },
+    {
+      "query_id": "sq_exp_09",
+      "bucket": "explicit",
+      "history": [],
+      "query": "二手平台卖闲置降噪头戴耳机卖了多少元？",
+      "target": "st_tgt_10"
+    },
+    {
+      "query_id": "sq_exp_10",
+      "bucket": "explicit",
+      "history": [],
+      "query": "在青峰书店买那本精装《设计心理学》花了多少钱？",
+      "target": "st_tgt_01"
+    },
+    {
+      "query_id": "sq_exp_11",
+      "bucket": "explicit",
+      "history": [],
+      "query": "白鹭公园南门修车刹车线师傅收了多少钱？",
+      "target": "st_tgt_02"
+    },
+    {
+      "query_id": "sq_exp_12",
+      "bucket": "explicit",
+      "history": [],
+      "query": "云栖烘焙教室烤海盐卷时炉温调了几度？",
+      "target": "st_tgt_03"
+    },
+    {
+      "query_id": "sq_exp_13",
+      "bucket": "explicit",
+      "history": [],
+      "query": "银杏社区诊所接种乙肝加强针时护士提醒了啥？",
+      "target": "st_tgt_04"
+    },
+    {
+      "query_id": "sq_exp_14",
+      "bucket": "explicit",
+      "history": [],
+      "query": "部署在内网构建机的文档同步脚本叫啥名？",
+      "target": "st_tgt_05"
+    },
+    {
+      "query_id": "sq_exp_15",
+      "bucket": "explicit",
+      "history": [],
+      "query": "东站北广场和老同学宋扬喝咖啡聊的啥计划？",
+      "target": "st_tgt_06"
+    },
+    {
+      "query_id": "sq_exp_16",
+      "bucket": "explicit",
+      "history": [],
+      "query": "兰亭文具城买蓝黑中性笔一共付了多少钱？",
+      "target": "st_tgt_07"
+    },
+    {
+      "query_id": "sq_exp_17",
+      "bucket": "explicit",
+      "history": [],
+      "query": "次卧空调换电容那次维修费是多少钱？",
+      "target": "st_tgt_08"
+    },
+    {
+      "query_id": "sq_exp_18",
+      "bucket": "explicit",
+      "history": [],
+      "query": "梅林露营基地试搭的新自动帐篷防水指数几毫米？",
+      "target": "st_tgt_09"
+    },
+    {
+      "query_id": "sq_exp_19",
+      "bucket": "explicit",
+      "history": [],
+      "query": "我出掉那副降噪头戴耳机收了多少钱？",
+      "target": "st_tgt_10"
+    },
+    {
+      "query_id": "sq_exp_20",
+      "bucket": "explicit",
+      "history": [],
+      "query": "青峰书店买《设计心理学》结账付了多少？",
+      "target": "st_tgt_01"
+    },
+    {
+      "query_id": "sq_exp_21",
+      "bucket": "explicit",
+      "history": [],
+      "query": "去白鹭公园南门修山地车前闸花了多少？",
+      "target": "st_tgt_02"
+    },
+    {
+      "query_id": "sq_exp_22",
+      "bucket": "explicit",
+      "history": [],
+      "query": "在云栖烘焙教室学做海盐卷用了多少度烤？",
+      "target": "st_tgt_03"
+    },
+    {
+      "query_id": "sq_exp_23",
+      "bucket": "explicit",
+      "history": [],
+      "query": "去银杏社区诊所打乙肝加强针后注意什么？",
+      "target": "st_tgt_04"
+    },
+    {
+      "query_id": "sq_exp_24",
+      "bucket": "explicit",
+      "history": [],
+      "query": "那个项目文档同步脚本我取了什么名？",
+      "target": "st_tgt_05"
+    },
+    {
+      "query_id": "sq_exp_25",
+      "bucket": "explicit",
+      "history": [],
+      "query": "在东站北广场跟宋扬喝手冲美式讨论了什么？",
+      "target": "st_tgt_06"
+    },
+    {
+      "query_id": "sq_exp_26",
+      "bucket": "explicit",
+      "history": [],
+      "query": "在兰亭文具城买那两支零点五毫米笔花了多少？",
+      "target": "st_tgt_07"
+    },
+    {
+      "query_id": "sq_exp_27",
+      "bucket": "explicit",
+      "history": [],
+      "query": "给次卧空调换电容一共掏了多少元？",
+      "target": "st_tgt_08"
+    },
+    {
+      "query_id": "sq_exp_28",
+      "bucket": "explicit",
+      "history": [],
+      "query": "在梅林露营基地试的自动帐篷防雨参数是多少？",
+      "target": "st_tgt_09"
+    },
+    {
+      "query_id": "sq_exp_29",
+      "bucket": "explicit",
+      "history": [],
+      "query": "在二手平台卖降噪耳机成交价是多少？",
+      "target": "st_tgt_10"
+    },
+    {
+      "query_id": "sq_para_00",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "买那本精装设计书结账掏了多少钱？",
+      "target": "st_tgt_01"
+    },
+    {
+      "query_id": "sq_para_01",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "书店送书签那本心理学书卖多少？",
+      "target": "st_tgt_01"
+    },
+    {
+      "query_id": "sq_para_02",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "买设计类精装书花了多少银子？",
+      "target": "st_tgt_01"
+    },
+    {
+      "query_id": "sq_para_03",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "买精装版设计书实际付款多少？",
+      "target": "st_tgt_01"
+    },
+    {
+      "query_id": "sq_para_04",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "挑书店那本心理学书一共花了几十元？",
+      "target": "st_tgt_01"
+    },
+    {
+      "query_id": "sq_para_05",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "公园门口调车闸线那回花了多少修理费？",
+      "target": "st_tgt_02"
+    },
+    {
+      "query_id": "sq_para_06",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "修自行车前刹车线师傅要了多少钱？",
+      "target": "st_tgt_02"
+    },
+    {
+      "query_id": "sq_para_07",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "山地车换修前闸线掏了多少维修费？",
+      "target": "st_tgt_02"
+    },
+    {
+      "query_id": "sq_para_08",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "在公园南门调车线一共付了多少？",
+      "target": "st_tgt_02"
+    },
+    {
+      "query_id": "sq_para_09",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "自行车刹车线修好花了几十块？",
+      "target": "st_tgt_02"
+    },
+    {
+      "query_id": "sq_para_10",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "学烤咸味小面包时炉温开了几度？",
+      "target": "st_tgt_03"
+    },
+    {
+      "query_id": "sq_para_11",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "烘焙课烤十八分钟那款面包用了几度？",
+      "target": "st_tgt_03"
+    },
+    {
+      "query_id": "sq_para_12",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "做海盐面包时烤箱温度设成多少？",
+      "target": "st_tgt_03"
+    },
+    {
+      "query_id": "sq_para_13",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "教室学烤海盐卷的炉温参数是几度？",
+      "target": "st_tgt_03"
+    },
+    {
+      "query_id": "sq_para_14",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "烤咸味卷面包设定的温度是多少？",
+      "target": "st_tgt_03"
+    },
+    {
+      "query_id": "sq_para_15",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "去社区卫生站打疫苗时医护提醒注意啥？",
+      "target": "st_tgt_04"
+    },
+    {
+      "query_id": "sq_para_16",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "接种乙肝针那天护士让我别干嘛？",
+      "target": "st_tgt_04"
+    },
+    {
+      "query_id": "sq_para_17",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "打完加强针医护叮嘱当天注意什么？",
+      "target": "st_tgt_04"
+    },
+    {
+      "query_id": "sq_para_18",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "诊所打疫苗后护士交代了哪句忌讳？",
+      "target": "st_tgt_04"
+    },
+    {
+      "query_id": "sq_para_19",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "去社区打加强针那回护士提醒的啥？",
+      "target": "st_tgt_04"
+    },
+    {
+      "query_id": "sq_para_20",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "自动同步文档那个小脚本起了啥代号？",
+      "target": "st_tgt_05"
+    },
+    {
+      "query_id": "sq_para_21",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "内网构建机上跑的同步程序叫什么？",
+      "target": "st_tgt_05"
+    },
+    {
+      "query_id": "sq_para_22",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "我给文档同步工具起的名字是啥？",
+      "target": "st_tgt_05"
+    },
+    {
+      "query_id": "sq_para_23",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "构建机部署的那个同步脚本叫啥？",
+      "target": "st_tgt_05"
+    },
+    {
+      "query_id": "sq_para_24",
+      "bucket": "paraphrase",
+      "history": [],
+      "query": "同步项目文档的脚本名称是什么？",
+      "target": "st_tgt_05"
+    },
+    {
+      "query_id": "sq_hist_00",
+      "bucket": "history_or_ambig",
+      "history": [
+        "说到在青峰书店送书签那回。"
+      ],
+      "query": "那次买书花了多少钱？",
+      "target": "st_tgt_01"
+    },
+    {
+      "query_id": "sq_hist_01",
+      "bucket": "history_or_ambig",
+      "history": [
+        "说到在白鹭公园修前刹车线那回。"
+      ],
+      "query": "那次修车师傅收了多少？",
+      "target": "st_tgt_02"
+    },
+    {
+      "query_id": "sq_hist_02",
+      "bucket": "history_or_ambig",
+      "history": [
+        "说到在云栖学烤十八分钟那回。"
+      ],
+      "query": "那次烤面包设的多少度？",
+      "target": "st_tgt_03"
+    },
+    {
+      "query_id": "sq_hist_03",
+      "bucket": "history_or_ambig",
+      "history": [
+        "说到在银杏诊所打完针那回。"
+      ],
+      "query": "那次护士叮嘱我别干嘛？",
+      "target": "st_tgt_04"
+    },
+    {
+      "query_id": "sq_hist_04",
+      "bucket": "history_or_ambig",
+      "history": [
+        "说到在东站广场聊了两小时那回。"
+      ],
+      "query": "那次和谁一起喝的美式？",
+      "target": "st_tgt_06"
+    },
+    {
+      "query_id": "sq_hist_05",
+      "bucket": "history_or_ambig",
+      "history": [
+        "说到在兰亭买蓝黑笔那回。"
+      ],
+      "query": "那次买文具一共花了几块？",
+      "target": "st_tgt_07"
+    },
+    {
+      "query_id": "sq_hist_06",
+      "bucket": "history_or_ambig",
+      "history": [
+        "说到次卧制冷恢复那回。"
+      ],
+      "query": "那次修空调花了多少钱？",
+      "target": "st_tgt_08"
+    },
+    {
+      "query_id": "sq_hist_07",
+      "bucket": "history_or_ambig",
+      "history": [
+        "说到去梅林试搭新帐篷那回。"
+      ],
+      "query": "那次帐篷防雨指数多少？",
+      "target": "st_tgt_09"
+    },
+    {
+      "query_id": "sq_hist_08",
+      "bucket": "history_or_ambig",
+      "history": [
+        "说到顺丰保价寄出耳机那回。"
+      ],
+      "query": "那次闲置耳机卖了多少钱？",
+      "target": "st_tgt_10"
+    },
+    {
+      "query_id": "sq_hist_09",
+      "bucket": "history_or_ambig",
+      "history": [
+        "说到部署在内网构建机那回。"
+      ],
+      "query": "那次同步脚本起名叫什么？",
+      "target": "st_tgt_05"
+    },
+    {
+      "query_id": "sq_amb_00",
+      "bucket": "history_or_ambig",
+      "history": [],
+      "query": "那次在城东园区买数据线花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_amb_01",
+      "bucket": "history_or_ambig",
+      "history": [],
+      "query": "那次在西区超市买打印纸花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_amb_02",
+      "bucket": "history_or_ambig",
+      "history": [],
+      "query": "那次在北门咖啡厅买咖啡滤纸花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_amb_03",
+      "bucket": "history_or_ambig",
+      "history": [],
+      "query": "那次在南岸驿站买收纳盒花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_amb_04",
+      "bucket": "history_or_ambig",
+      "history": [],
+      "query": "那次在高新图书馆买电池花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_amb_05",
+      "bucket": "history_or_ambig",
+      "history": [],
+      "query": "那次在湖畔广场买鼠标垫花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_amb_06",
+      "bucket": "history_or_ambig",
+      "history": [],
+      "query": "那次在老街菜场买笔记本花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_amb_07",
+      "bucket": "history_or_ambig",
+      "history": [],
+      "query": "那次在中庭休息区买文件夹花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_amb_08",
+      "bucket": "history_or_ambig",
+      "history": [],
+      "query": "那次在城东园区买保温杯花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_amb_09",
+      "bucket": "history_or_ambig",
+      "history": [],
+      "query": "那次在西区超市买润滑油花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_00",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去冰岛看极光机票花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_01",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去北海道滑雪租雪板花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_02",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去拉萨布达拉宫门票花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_03",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去新疆租越野车押金花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_04",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去三亚潜水教练费花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_05",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去巴黎卢浮宫语音导览花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_06",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去伦敦音乐剧前排票花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_07",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去东京筑地市场寿司花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_08",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去青海湖环湖包车花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_09",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去厦门鼓浪屿轮渡票花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_10",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去丽江束河古镇客栈花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_11",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去大理环海电动车花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_12",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去敦煌莫高窟应急票花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_13",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去桂林漓江竹筏船票花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_miss_14",
+      "bucket": "missing",
+      "history": [],
+      "query": "我上次去长白山天池倒站车花了多少钱？",
+      "target": null
+    },
+    {
+      "query_id": "sq_nomem_00",
+      "bucket": "no_memory",
+      "history": [],
+      "query": "你好",
+      "target": null
+    },
+    {
+      "query_id": "sq_nomem_01",
+      "bucket": "no_memory",
+      "history": [],
+      "query": "谢谢",
+      "target": null
+    },
+    {
+      "query_id": "sq_nomem_02",
+      "bucket": "no_memory",
+      "history": [],
+      "query": "早安",
+      "target": null
+    },
+    {
+      "query_id": "sq_nomem_03",
+      "bucket": "no_memory",
+      "history": [],
+      "query": "晚上好",
+      "target": null
+    },
+    {
+      "query_id": "sq_nomem_04",
+      "bucket": "no_memory",
+      "history": [],
+      "query": "太阳系有几颗行星？",
+      "target": null
+    },
+    {
+      "query_id": "sq_nomem_05",
+      "bucket": "no_memory",
+      "history": [],
+      "query": "水的沸点是多少度？",
+      "target": null
+    },
+    {
+      "query_id": "sq_nomem_06",
+      "bucket": "no_memory",
+      "history": [],
+      "query": "光速大概是多少？",
+      "target": null
+    },
+    {
+      "query_id": "sq_nomem_07",
+      "bucket": "no_memory",
+      "history": [],
+      "query": "书店",
+      "target": null
+    },
+    {
+      "query_id": "sq_nomem_08",
+      "bucket": "no_memory",
+      "history": [],
+      "query": "咖啡",
+      "target": null
+    },
+    {
+      "query_id": "sq_nomem_09",
+      "bucket": "no_memory",
+      "history": [],
+      "query": "帐篷",
+      "target": null
+    }
+  ]
+}

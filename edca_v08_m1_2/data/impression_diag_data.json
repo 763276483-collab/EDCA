@@ -1,0 +1,171 @@
+{
+  "meta": {
+    "groups": 3,
+    "note": "Section 6 diagnostic ③: 3 independent impression & exception groups."
+  },
+  "groups": [
+    {
+      "diag_group_id": "IMP_G1",
+      "topic": "通勤方式",
+      "turns": [
+        [
+          "imp1_t1",
+          "u_m1",
+          "diag_imp",
+          "user",
+          "2026-04-06",
+          "四月六日周一早高峰通勤，我坐地铁二号线去的公司。"
+        ],
+        [
+          "imp1_t2",
+          "u_m1",
+          "diag_imp",
+          "user",
+          "2026-04-07",
+          "四月七日周二通勤，我照常坐地铁二号线去公司。"
+        ],
+        [
+          "imp1_t3",
+          "u_m1",
+          "diag_imp",
+          "user",
+          "2026-04-08",
+          "四月八日周三通勤，我还是坐地铁二号线去公司。"
+        ],
+        [
+          "imp1_t4",
+          "u_m1",
+          "diag_imp",
+          "user",
+          "2026-04-09",
+          "四月九日周四下暴雨，我改打网约车去公司了。"
+        ],
+        [
+          "imp1_t5",
+          "u_m1",
+          "diag_imp",
+          "user",
+          "2026-04-10",
+          "昨天周四下暴雨打车去公司那事，今天午饭又讲给同事听了。"
+        ]
+      ],
+      "summary_query": "四月这几次通勤里，我通常怎么去公司？",
+      "unrelated_query": "本周天气预报说周末气温会不会降？",
+      "exception_query": "四月这几次通勤里，哪次没坐地铁？改坐什么了？",
+      "gold_members": [
+        "imp1_t1",
+        "imp1_t2",
+        "imp1_t3",
+        "imp1_t4"
+      ],
+      "gold_exception": [
+        "imp1_t4"
+      ],
+      "gold_excluded_retell": [
+        "imp1_t5"
+      ]
+    },
+    {
+      "diag_group_id": "IMP_G2",
+      "topic": "周日午饭地点",
+      "turns": [
+        [
+          "imp2_t1",
+          "u_m1",
+          "diag_imp",
+          "user",
+          "2026-04-05",
+          "四月第一个周日午饭，我去了南门面馆吃阳春面。"
+        ],
+        [
+          "imp2_t2",
+          "u_m1",
+          "diag_imp",
+          "user",
+          "2026-04-12",
+          "四月第二个周日午饭，我仍然去南门面馆吃阳春面。"
+        ],
+        [
+          "imp2_t3",
+          "u_m1",
+          "diag_imp",
+          "user",
+          "2026-04-19",
+          "四月第三个周日午饭，我继续在南门面馆吃阳春面。"
+        ],
+        [
+          "imp2_t4",
+          "u_m1",
+          "diag_imp",
+          "user",
+          "2026-04-26",
+          "四月第四个周日午饭，我改去了街角轻食店吃沙拉。"
+        ]
+      ],
+      "summary_query": "四月这几个周日午饭，我通常去哪儿吃？",
+      "unrelated_query": "家里冰箱的牛奶还有几天过期？",
+      "exception_query": "四月这几个周日午饭，哪次没去南门面馆？去了哪儿？",
+      "gold_members": [
+        "imp2_t1",
+        "imp2_t2",
+        "imp2_t3",
+        "imp2_t4"
+      ],
+      "gold_exception": [
+        "imp2_t4"
+      ],
+      "gold_excluded_retell": []
+    },
+    {
+      "diag_group_id": "IMP_G3",
+      "topic": "晚间放松活动",
+      "turns": [
+        [
+          "imp3_t1",
+          "u_m1",
+          "diag_imp",
+          "user",
+          "2026-05-04",
+          "五月四日晚上睡前放松，我戴耳机听了一期播客。"
+        ],
+        [
+          "imp3_t2",
+          "u_m1",
+          "diag_imp",
+          "user",
+          "2026-05-05",
+          "五月五日晚上睡前放松，我依然听了一期播客。"
+        ],
+        [
+          "imp3_t3",
+          "u_m1",
+          "diag_imp",
+          "user",
+          "2026-05-06",
+          "五月六日晚上睡前放松，我还是听了一期播客。"
+        ],
+        [
+          "imp3_t4",
+          "u_m1",
+          "diag_imp",
+          "user",
+          "2026-05-07",
+          "五月七日晚上睡前放松，我改看了一部老电影。"
+        ]
+      ],
+      "summary_query": "五月这几天晚上睡前放松，我通常做什么？",
+      "unrelated_query": "明天早上的闹钟设在几点来着？",
+      "exception_query": "五月这几天晚上睡前放松，哪次没听播客？改做什么了？",
+      "gold_members": [
+        "imp3_t1",
+        "imp3_t2",
+        "imp3_t3",
+        "imp3_t4"
+      ],
+      "gold_exception": [
+        "imp3_t4"
+      ],
+      "gold_excluded_retell": []
+    }
+  ]
+}

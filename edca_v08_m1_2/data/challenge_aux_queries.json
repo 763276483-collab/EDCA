@@ -1,0 +1,236 @@
+{
+  "meta": {
+    "total_aux_queries": 12,
+    "note": "Auxiliary literal-wording controls for the 12 answerable P queries; NOT counted in formal 60."
+  },
+  "aux_queries": [
+    {
+      "aux_query_id": "aux_4406af51546c",
+      "paired_formal_query_id": "cq_00f4af4ecd6f",
+      "local_qid": "P01_aux",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "卧室壁挂机半夜滴水通排水管收了多少钱？",
+      "gold_action": "recall",
+      "gold_reason": "supported",
+      "acceptable_source_sets": [
+        [
+          "ct_943c9b606edd"
+        ]
+      ]
+    },
+    {
+      "aux_query_id": "aux_733a908822a9",
+      "paired_formal_query_id": "cq_40060430c075",
+      "local_qid": "P02_aux",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "带橘猫汤圆打狂犬针时，护士顺手做了什么？",
+      "gold_action": "recall",
+      "gold_reason": "supported",
+      "acceptable_source_sets": [
+        [
+          "ct_8840c87dadd1"
+        ]
+      ]
+    },
+    {
+      "aux_query_id": "aux_6679bb64e60c",
+      "paired_formal_query_id": "cq_0b2dd887c7d3",
+      "local_qid": "P03_aux",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "周六冲中浅烘埃塞豆时水温拉到了多少度？",
+      "gold_action": "recall",
+      "gold_reason": "supported",
+      "acceptable_source_sets": [
+        [
+          "ct_2ea80335e0e8"
+        ]
+      ]
+    },
+    {
+      "aux_query_id": "aux_87b1a8718c73",
+      "paired_formal_query_id": "cq_a71bee276ffd",
+      "local_qid": "P04_aux",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "在南山营地铝地钉被拔歪后，怎么稳住风绳的？",
+      "gold_action": "recall",
+      "gold_reason": "supported",
+      "acceptable_source_sets": [
+        [
+          "ct_49ad27775bf7"
+        ]
+      ]
+    },
+    {
+      "aux_query_id": "aux_285b34c5d133",
+      "paired_formal_query_id": "cq_27cb7e5b4b3e",
+      "local_qid": "P05_aux",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "日程导出插件卡死是因为什么原因？",
+      "gold_action": "recall",
+      "gold_reason": "supported",
+      "acceptable_source_sets": [
+        [
+          "ct_494037561109"
+        ]
+      ]
+    },
+    {
+      "aux_query_id": "aux_87129c5f3d37",
+      "paired_formal_query_id": "cq_fa96f850fa7b",
+      "local_qid": "P06_aux",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "右后胎轧到铁钉去贴蘑菇钉收了多少钱？",
+      "gold_action": "recall",
+      "gold_reason": "supported",
+      "acceptable_source_sets": [
+        [
+          "ct_fc5d59dadf7a"
+        ]
+      ]
+    },
+    {
+      "aux_query_id": "aux_42173648451d",
+      "paired_formal_query_id": "cq_315cc195be93",
+      "local_qid": "P07_aux",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "木吉他一弦崩断后装了什么材质的琴弦？",
+      "gold_action": "recall",
+      "gold_reason": "supported",
+      "acceptable_source_sets": [
+        [
+          "ct_629439459c4a"
+        ]
+      ]
+    },
+    {
+      "aux_query_id": "aux_596f5dae5b5e",
+      "paired_formal_query_id": "cq_aed3a064314c",
+      "local_qid": "P08_aux",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "处理左下智齿旁边蛀洞时，医生嘱咐多久内别咬硬东西？",
+      "gold_action": "recall",
+      "gold_reason": "supported",
+      "acceptable_source_sets": [
+        [
+          "ct_0374704ea008"
+        ]
+      ]
+    },
+    {
+      "aux_query_id": "aux_66c321f356cd",
+      "paired_formal_query_id": "cq_87f399037b99",
+      "local_qid": "P09_aux",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "机械键盘发错轴体后，卖家后来补发了什么轴？",
+      "gold_action": "recall",
+      "gold_reason": "supported",
+      "acceptable_source_sets": [
+        [
+          "ct_b08bca4e2ec9"
+        ]
+      ]
+    },
+    {
+      "aux_query_id": "aux_5ae8136f6d13",
+      "paired_formal_query_id": "cq_fb647c847878",
+      "local_qid": "P10_aux",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "羽毛球拍断线重拉线拉了多少磅？",
+      "gold_action": "recall",
+      "gold_reason": "supported",
+      "acceptable_source_sets": [
+        [
+          "ct_fd77ed7d2fa4"
+        ]
+      ]
+    },
+    {
+      "aux_query_id": "aux_f2c1a5c022d4",
+      "paired_formal_query_id": "cq_5dd322df7ec4",
+      "local_qid": "P11_aux",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "借《算法图解》超期四天补交了多少滞纳金？",
+      "gold_action": "recall",
+      "gold_reason": "supported",
+      "acceptable_source_sets": [
+        [
+          "ct_e194d06670ac"
+        ]
+      ]
+    },
+    {
+      "aux_query_id": "aux_ee65bf166559",
+      "paired_formal_query_id": "cq_46162c799f88",
+      "local_qid": "P12_aux",
+      "owner_id": "u_m1",
+      "allowed_spaces": [
+        "life"
+      ],
+      "query_time": "2026-06-15T23:59:59+08:00",
+      "history": [],
+      "query": "去苏州出差高铁晚点后，改签成了几点几分的复兴号？",
+      "gold_action": "recall",
+      "gold_reason": "supported",
+      "acceptable_source_sets": [
+        [
+          "ct_8a875bf15f45"
+        ]
+      ]
+    }
+  ]
+}

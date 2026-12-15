@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1254 1254" width="1024" height="1024" role="img" aria-label="EDCA">
+<title>EDCA · alert</title>
+<defs>
+<linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="208" y1="-110" x2="998" y2="1317">
+  <stop stop-color="#9984ff"/><stop offset=".29" stop-color="#7859e5"/><stop offset=".63" stop-color="#572ecc"/><stop offset="1" stop-color="#36108f"/>
+</linearGradient>
+<radialGradient id="light" gradientUnits="userSpaceOnUse" cx="137" cy="123" r="1034">
+  <stop stop-color="#c9b9ff" stop-opacity=".29"/><stop offset=".72" stop-color="#9a80ff" stop-opacity=".06"/><stop offset="1" stop-color="#9079ff" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="rim" x1=".25" y1="0" x2=".65" y2="1">
+  <stop stop-color="#ffffff" stop-opacity=".48"/><stop offset=".46" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#28086e" stop-opacity=".23"/>
+</linearGradient>
+
+
+</defs>
+<path d="M324 6 H930 C1039 6 1089 16 1141 52 C1216 104 1248 173 1248 294 V960 C1248 1066 1223 1135 1151 1193 C1096 1237 1037 1248 934 1248 H320 C209 1248 157 1237 102 1193 C31 1136 6 1065 6 960 V294 C6 173 38 104 113 52 C165 16 215 6 324 6 Z" fill="url(#ink)"/><path d="M324 6 H930 C1039 6 1089 16 1141 52 C1216 104 1248 173 1248 294 V960 C1248 1066 1223 1135 1151 1193 C1096 1237 1037 1248 934 1248 H320 C209 1248 157 1237 102 1193 C31 1136 6 1065 6 960 V294 C6 173 38 104 113 52 C165 16 215 6 324 6 Z" fill="url(#light)"/>
+
+<g transform="translate(-10 85) scale(.92)">
+  <path d="M231 796 C217 768 207 705 211 635 C219 445 326 303 505 242 C585 215 670 211 744 233 C872 270 960 391 974 526 C978 573 973 626 951 659 C940 679 930 687 911 687 H657 C549 687 465 688 410 692 C432 790 511 858 625 858 C754 858 910 779 1064 695 C979 846 991 972 842 1022 C786 1044 712 1059 622 1058 C445 1056 282 942 231 796 Z M418 546 C431 510 451 474 482 444 C555 391 626 365 706 365 C800 365 865 406 870 474 C872 502 865 525 852 546 Z" fill="white" fill-rule="evenodd"/>
+</g>
+<circle cx="1005" cy="252" r="207" fill="#ffbdc5" stroke="#432682" stroke-width="48"/><path d="M972 125h66l-9 153h-48z" fill="#531339"/><circle cx="1005" cy="346" r="36" fill="#531339"/>
+</svg>

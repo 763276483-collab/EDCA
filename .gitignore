@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node / Tauri build caches
+node_modules/
+src-tauri/target/
+
+# Local runtime databases, backups & logs
+work/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite3
+*.log
+.cache_info
+
+# Large model weights (download via scripts/download_models.py or GitHub Releases)
+edca_desktop/models/bge-small-zh-v1.5/*.safetensors
+edca_desktop/models/bge-small-zh-v1.5/*.bin
+edca_desktop/models/uie-nano/*.pdparams
+edca_desktop/models/uie-nano/static/
