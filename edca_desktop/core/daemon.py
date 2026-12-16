@@ -136,6 +136,230 @@ class EDCACoreApp:
         self.main_db.close()
         self.demo_db.close()
 
+    def _build_memory_graph(self, space_filter: str, q_str: str) -> Dict[str, Any]:
+        from edca.tokenizer import tokenize_terms
+        visible = self.active_db.list_memories(space_id=space_filter or "all", include_superseded=False)
+        q_clean = (q_str or "").strip()
+        q_terms = tokenize_terms(q_clean) if q_clean else set()
+        q_lower = q_clean.lower()
+
+        term_sets: Dict[str, set] = {}
+        kw_sets: Dict[str, set] = {}
+        nodes = []
+        for m in visible:
+            m.pop("_vector", None)
+            fus = m.get("fusion") or {}
+            cur = m.get("curation") or {}
+            hay = f"{m['summary']} {m['verbatim_quote']} {' '.join(m.get('keywords', []))} {fus.get('topic', '')} {cur.get('topic', '')}"
+            t_set = tokenize_terms(hay)
+            term_sets[m["memory_id"]] = t_set
+            kw_sets[m["memory_id"]] = {k.lower() for k in m.get("keywords", []) if isinstance(k, str) and k.strip()}
+
+            match_score = 0.0
+            match_clues = []
+            if q_clean:
+                match_clues = sorted(qt for qt in q_terms if qt in t_set)
+                match_score = (len(match_clues) / len(q_terms)) if q_terms else 0.0
+                if q_lower in hay.lower():
+                    match_score = max(match_score, 0.9)
+                    if not match_clues:
+                        match_clues = [q_clean]
+
+            nodes.append({
+                **m,
+                "is_fused": bool(m.get("is_fused")),
+                "match_score": round(match_score, 4),
+                "match_clues": match_clues[:8],
+            })
+
+        node_ids = {n["memory_id"] for n in nodes}
+        edges = []
+        edge_keys = set()
+
+        for n in nodes:
+            fus = n.get("fusion")
+            if isinstance(fus, dict) and fus.get("source_ids"):
+                for src_id in fus["source_ids"]:
+                    if src_id in node_ids:
+                        key = f"fusion:{src_id}->{n['memory_id']}"
+                        edge_keys.add(key)
+                        edges.append({
+                            "id": key,
+                            "source": src_id,
+                            "target": n["memory_id"],
+                            "kind": "fusion",
+                            "weight": 1.0,
+                            "shared_terms": list(fus.get("shared_clues") or []),
+                        })
+
+        for i in range(len(nodes)):
+            for j in range(i + 1, len(nodes)):
+                a, b = nodes[i], nodes[j]
+                aid, bid = a["memory_id"], b["memory_id"]
+                if f"fusion:{aid}->{bid}" in edge_keys or f"fusion:{bid}->{aid}" in edge_keys:
+                    continue
+                shared_kw = sorted(kw_sets[aid] & kw_sets[bid])
+                t_a, t_b = term_sets[aid], term_sets[bid]
+                inter = len(t_a & t_b)
+                union = len(t_a | t_b)
+                jaccard = (inter / union) if union > 0 else 0.0
+                if len(shared_kw) >= 1 or jaccard >= 0.14:
+                    is_cross = a.get("source_agent") != b.get("source_agent")
+                    w = min(0.92, 0.32 + len(shared_kw) * 0.22 + jaccard * 0.8)
+                    edges.append({
+                        "id": f"sem:{aid}-{bid}",
+                        "source": aid,
+                        "target": bid,
+                        "kind": "cross_agent" if (is_cross and len(shared_kw) >= 2) else "semantic",
+                        "weight": round(w, 3),
+                        "shared_terms": shared_kw[:5],
+                    })
+                elif a["space_id"] == b["space_id"] and a["kind"] == b["kind"] and inter >= 2:
+                    edges.append({
+                        "id": f"sp:{aid}-{bid}",
+                        "source": aid,
+                        "target": bid,
+                        "kind": "space",
+                        "weight": 0.24,
+                        "shared_terms": [],
+                    })
+
+        existing_fused_sets = [set(n["fusion"]["source_ids"]) for n in nodes if isinstance(n.get("fusion"), dict) and n["fusion"].get("source_ids")]
+        suggestions = []
+        non_fused = [n for n in nodes if not n["is_fused"]]
+        visited = set()
+        for i, seed in enumerate(non_fused):
+            if seed["memory_id"] in visited:
+                continue
+            group = [seed]
+            shared_pool: set = set()
+            for j in range(i + 1, len(non_fused)):
+                cand = non_fused[j]
+                if cand["memory_id"] in visited or cand["space_id"] != seed["space_id"]:
+                    continue
+                skw = kw_sets[seed["memory_id"]] & kw_sets[cand["memory_id"]]
+                if len(skw) >= 1:
+                    group.append(cand)
+                    shared_pool.update(skw)
+                if len(group) >= 4:
+                    break
+            if len(group) >= 2:
+                mids = [g["memory_id"] for g in group]
+                if any(set(mids).issubset(fs) for fs in existing_fused_sets):
+                    continue
+                for g in group:
+                    visited.add(g["memory_id"])
+                terms = sorted(shared_pool)[:5]
+                topic = terms[0] if terms else "主题记忆融合"
+                proposed = f"【融合】{topic}：" + "；".join(g["summary"].rstrip("。！!") for g in group) + "。"
+                suggestions.append({
+                    "id": f"sug_{i}_{len(mids)}",
+                    "topic": topic,
+                    "space_id": seed["space_id"],
+                    "reason": f"检测到 {len(mids)} 条同空间记忆共享关键词（{'、'.join(terms[:3]) or '语义相近'}），建议融合为一条精简记忆以节省 Token。",
+                    "shared_terms": terms,
+                    "memory_ids": mids,
+                    "proposed_summary": proposed,
+                })
+                if len(suggestions) >= 6:
+                    break
+
+        return {
+            "nodes": nodes,
+            "edges": edges,
+            "suggestions": suggestions,
+            "spaces": self.active_db.list_spaces(),
+            "stats": {
+                "memory_count": len(nodes),
+                "fused_count": sum(1 for n in nodes if n["is_fused"]),
+                "edge_count": len(edges),
+                "fusion_edge_count": sum(1 for e in edges if e["kind"] == "fusion"),
+                "suggestion_count": len(suggestions),
+            },
+        }
+
+    def _fuse_memories(self, body: Dict[str, Any]) -> Any:
+        raw_ids = body.get("source_ids") or []
+        source_ids = list(dict.fromkeys(str(x) for x in raw_ids if x))
+        if len(source_ids) < 2:
+            return (400, {"error": "至少需要选择 2 条记忆才能执行融合。"})
+        sources = [m for sid in source_ids if (m := self.active_db.get_memory(sid)) is not None and m.get("status") != "deleted"]
+        if len(sources) < 2:
+            return (404, {"error": "所选源记忆不足 2 条或已被删除。"})
+
+        kw_counts: Dict[str, int] = {}
+        all_kws = []
+        for s in sources:
+            for k in s.get("keywords", []):
+                if k not in all_kws:
+                    all_kws.append(k)
+                kw_counts[k] = kw_counts.get(k, 0) + 1
+        shared_clues = [k for k, c in kw_counts.items() if c >= 2][:6]
+        topic = str(body.get("topic") or (shared_clues[0] if shared_clues else "多源记忆融合")).strip()
+        strategy = "supersede_sources" if body.get("strategy") == "supersede_sources" else "merge_keep_sources"
+        target_space = str(body.get("space_id") or sources[0]["space_id"] or "personal")
+        default_summary = f"【融合】{topic}：" + "；".join(s["summary"].replace("【融合】", "").rstrip("。！!") for s in sources) + "。"
+        summary = str(body.get("summary") or default_summary).strip()
+        ts = now_iso()
+        combined_quote = " / ".join(f"({idx + 1}) [{s['source_agent']}] {s['verbatim_quote']}" for idx, s in enumerate(sources))
+        source_refs = [
+            {
+                "memory_id": s["memory_id"],
+                "summary": s["summary"],
+                "verbatim_quote": s["verbatim_quote"],
+                "source_agent": s["source_agent"],
+                "recorded_at": s["recorded_at"],
+                "kind": s["kind"],
+                "space_id": s["space_id"],
+            }
+            for s in sources
+        ]
+        if strategy == "supersede_sources":
+            for s in sources:
+                self.active_db.conn.execute(
+                    "UPDATE memories SET status = 'superseded', valid_to = ? WHERE memory_id = ? AND deleted_at IS NULL",
+                    (ts, s["memory_id"]),
+                )
+            self.active_db.conn.commit()
+
+        vec, v_model = None, None
+        if self.bge_holder.status == "ready" and self.bge_holder.adapter is not None:
+            try:
+                vecs, _ = self.bge_holder.adapter.encode_memories([summary])
+                vec, v_model = vecs[0], self.bge_holder.adapter.model_path
+            except Exception:
+                pass
+
+        fusion_meta = {
+            "topic": topic,
+            "strategy": strategy,
+            "fused_at": ts,
+            "source_ids": [s["memory_id"] for s in sources],
+            "sources": source_refs,
+            "shared_clues": shared_clues,
+        }
+        fused = self.active_db.create_memory(
+            space_id=target_space,
+            summary=summary,
+            verbatim_quote=combined_quote,
+            source_agent="edca_fusion",
+            speaker="user",
+            kind="fused",
+            modality="actual",
+            source_message_id=sources[0].get("source_message_id"),
+            keywords=list(dict.fromkeys([*all_kws[:10], "融合记忆"])),
+            recorded_at=ts,
+            effective_at=ts,
+            status="active",
+            pinned=bool(body.get("pinned", True)),
+            vector=vec,
+            vector_model=v_model,
+            fusion=fusion_meta,
+        )
+        if fused:
+            fused.pop("_vector", None)
+        return (201, {"memory": fused})
+
     def handle_request(self, method: str, path: str, query: Dict[str, Any], body: Dict[str, Any]) -> Any:
         if method == "POST" and path.startswith("/api/curation/"):
             try:
@@ -173,6 +397,14 @@ class EDCACoreApp:
         if method == "POST" and path == "/api/spaces":
             return (201, {"space": self.active_db.create_space(body.get("name", "未命名项目"), body.get("kind", "project"), body.get("description", ""), body.get("space_id"))})
 
+        if method == "GET" and path == "/api/memories/graph":
+            space = query.get("space", ["all"])[0]
+            q_str = query.get("q", [""])[0].strip()
+            return (200, self._build_memory_graph(space, q_str))
+
+        if method == "POST" and path == "/api/memories/fuse":
+            return self._fuse_memories(body)
+
         if method == "GET" and path == "/api/memories":
             space, tab, agent, q_str = query.get("space", ["all"])[0], query.get("tab", ["all"])[0], query.get("agent", ["all"])[0], query.get("q", [""])[0].strip()
             if q_str:
@@ -189,7 +421,14 @@ class EDCACoreApp:
             return (200, {"memories": mems, "retrieval_mode": self.bge_holder.info()["retrieval_mode"]})
 
         if method == "POST" and path == "/api/memories":
-            m = self.active_db.create_memory(body.get("space_id", "personal"), body.get("summary") or body.get("text", "")[:80], body.get("text") or body.get("verbatim_quote", ""), "manual", "user", body.get("kind", "fact"), pinned=bool(body.get("pinned", False)))
+            m = self.active_db.create_memory(
+                body.get("space_id", "personal"),
+                body.get("summary") or body.get("text", "")[:80],
+                body.get("text") or body.get("verbatim_quote", ""),
+                "manual", "user", body.get("kind", "fact"),
+                keywords=body.get("keywords"),
+                pinned=bool(body.get("pinned", False)),
+            )
             if m:
                 m.pop("_vector", None)
             return (201, {"memory": m})

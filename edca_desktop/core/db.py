@@ -113,8 +113,11 @@ class DesktopDB:
             CREATE INDEX IF NOT EXISTS idx_cur_source ON curation_sources(message_id);
             """
         )
-        if "curation_json" not in {row["name"] for row in self.conn.execute("PRAGMA table_info(memories)")}:
+        mem_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(memories)")}
+        if "curation_json" not in mem_cols:
             self.conn.execute("ALTER TABLE memories ADD COLUMN curation_json TEXT")
+        if "fusion_json" not in mem_cols:
+            self.conn.execute("ALTER TABLE memories ADD COLUMN fusion_json TEXT")
         if "source_file_path" not in {row["name"] for row in self.conn.execute("PRAGMA table_info(sessions)")}:
             self.conn.execute("ALTER TABLE sessions ADD COLUMN source_file_path TEXT")
         msg_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(messages)")}
@@ -406,7 +409,8 @@ class DesktopDB:
         effective_at: Optional[str] = None, supersedes_id: Optional[str] = None,
         status: str = "active", pinned: bool = False,
         vector: Optional[List[float]] = None, vector_model: Optional[str] = None,
-        curation: Optional[Dict[str, Any]] = None, commit: bool = True,
+        curation: Optional[Dict[str, Any]] = None, fusion: Optional[Dict[str, Any]] = None,
+        commit: bool = True,
     ) -> Optional[Dict[str, Any]]:
         if source_message_id:
             mrow = self.conn.execute("SELECT tombstoned_no_regen, deleted_at FROM messages WHERE message_id = ?", (source_message_id,)).fetchone()
@@ -438,6 +442,9 @@ class DesktopDB:
                 "INSERT OR IGNORE INTO curation_sources(memory_id, message_id) VALUES (?, ?)",
                 [(mid, e["message_id"]) for e in curation["evidence"] if e.get("session_id")],
             )
+        if fusion:
+            self.conn.execute("UPDATE memories SET fusion_json = ? WHERE memory_id = ?",
+                              (json.dumps(fusion, ensure_ascii=False), mid))
         if commit:
             self.conn.commit()
         return self.get_memory(mid)
@@ -449,9 +456,12 @@ class DesktopDB:
     def _row_to_memory(self, r: sqlite3.Row) -> Dict[str, Any]:
         d = dict(r)
         d["keywords"] = json.loads(d.pop("keywords_json"))
-        raw = d.pop("curation_json")
+        raw = d.pop("curation_json", None)
         if raw:
             d["curation"] = json.loads(raw)
+        raw_fusion = d.pop("fusion_json", None)
+        d["fusion"] = json.loads(raw_fusion) if raw_fusion else None
+        d["is_fused"] = bool(d["fusion"] and d["fusion"].get("source_ids")) or d.get("kind") == "fused"
         d["pinned"] = bool(d["pinned"])
         vj = d.pop("vector_json")
         d["has_vector"] = vj is not None
