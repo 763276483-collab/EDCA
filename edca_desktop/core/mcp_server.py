@@ -22,7 +22,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "edca_read_fragment",
-        "description": "按 memory_id 读取一条当前连接已授权的完整原文片段及其修订历史（当 edca_search_memory 返回的精简片段被截断或需核对历史版本时调用）。",
+        "description": "按 memory_id 读取一条已授权记忆的完整原文、同会话前后上下文及本机原始聊天文件路径（source_file_path / source_line_no）。【调用时机】仅在以下两种情况调用：1）edca_search_memory 返回的简介和记忆片段里不包含用户追问的内容或细节；2）用户明确要求查找/核对原文或原始对话记录。平时精简记忆已足够回答时，请勿主动调用以节省 Token。",
         "inputSchema": {"type": "object", "properties": {"memory_id": {"type": "string"}}, "required": ["memory_id"]},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },

@@ -115,6 +115,13 @@ class DesktopDB:
         )
         if "curation_json" not in {row["name"] for row in self.conn.execute("PRAGMA table_info(memories)")}:
             self.conn.execute("ALTER TABLE memories ADD COLUMN curation_json TEXT")
+        if "source_file_path" not in {row["name"] for row in self.conn.execute("PRAGMA table_info(sessions)")}:
+            self.conn.execute("ALTER TABLE sessions ADD COLUMN source_file_path TEXT")
+        msg_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(messages)")}
+        if "source_file_path" not in msg_cols:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN source_file_path TEXT")
+        if "source_line_no" not in msg_cols:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN source_line_no INTEGER")
         self.conn.commit()
 
     def _ensure_defaults(self) -> None:
@@ -267,14 +274,17 @@ class DesktopDB:
             self.conn.execute("UPDATE connections SET status = ?, authorized = ?, updated_at = ? WHERE connection_id = ?", (status, 1 if authorized else 0, ts, connection_id))
         self.conn.commit()
 
-    def upsert_session(self, session_id: str, connection_id: str, agent_type: str, space_id: str, title: str = "") -> Dict[str, Any]:
+    def upsert_session(self, session_id: str, connection_id: str, agent_type: str, space_id: str, title: str = "", source_file_path: Optional[str] = None) -> Dict[str, Any]:
         ts = now_iso()
         ex = self.conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
         if ex:
-            self.conn.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (ts, session_id))
+            if source_file_path and not ex["source_file_path"]:
+                self.conn.execute("UPDATE sessions SET updated_at = ?, source_file_path = ? WHERE session_id = ?", (ts, source_file_path, session_id))
+            else:
+                self.conn.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (ts, session_id))
             self.conn.commit()
             return dict(self.conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone())
-        self.conn.execute("INSERT INTO sessions (session_id, connection_id, agent_type, space_id, title, excluded, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)", (session_id, connection_id, agent_type, space_id, title or f"{agent_type} 会话", ts, ts))
+        self.conn.execute("INSERT INTO sessions (session_id, connection_id, agent_type, space_id, title, excluded, source_file_path, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)", (session_id, connection_id, agent_type, space_id, title or f"{agent_type} 会话", source_file_path, ts, ts))
         self.conn.commit()
         return dict(self.conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone())
 
@@ -314,6 +324,7 @@ class DesktopDB:
         self, connection_id: str, agent_type: str, session_id: str, space_id: str,
         turn_key: str, role: str, text: str, msg_version: int = 1,
         source_channel: str = "hook", recorded_at: Optional[str] = None,
+        source_file_path: Optional[str] = None, source_line_no: Optional[int] = None,
     ) -> Tuple[Optional[Dict[str, Any]], bool, Optional[str]]:
         st = self.get_settings()
         if st.get("is_paused") or st.get("private_mode"):
@@ -333,26 +344,59 @@ class DesktopDB:
             (connection_id, session_id, turn_key, role, msg_version),
         ).fetchone()
         if dup is not None:
+            if source_file_path and not dup["source_file_path"]:
+                self.conn.execute("UPDATE messages SET source_file_path = ?, source_line_no = COALESCE(source_line_no, ?) WHERE message_id = ?", (source_file_path, source_line_no, dup["message_id"]))
+                self.conn.commit()
+                dup = self.conn.execute("SELECT * FROM messages WHERE message_id = ?", (dup["message_id"],)).fetchone()
             d = dict(dup)
             d["redacted_types"] = json.loads(d.pop("redacted_types_json"))
             return (d, False, "idempotent_duplicate")
 
-        self.upsert_session(session_id, connection_id, agent_type, space_id, title=redacted_text[:28] if role == "user" else "")
+        self.upsert_session(session_id, connection_id, agent_type, space_id, title=redacted_text[:28] if role == "user" else "", source_file_path=source_file_path)
         mid = new_id("msg")
         self.conn.execute(
             """
             INSERT INTO messages (
                 message_id, owner_id, connection_id, session_id, space_id, turn_key,
                 role, msg_version, text, redacted_types_json, source_channel, recorded_at,
-                tombstoned_no_regen, deleted_at
-            ) VALUES (?, 'local_user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)
+                source_file_path, source_line_no, tombstoned_no_regen, deleted_at
+            ) VALUES (?, 'local_user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)
             """,
-            (mid, connection_id, session_id, space_id, turn_key, role, msg_version, redacted_text, json.dumps(red_types, ensure_ascii=False), source_channel, ts),
+            (mid, connection_id, session_id, space_id, turn_key, role, msg_version, redacted_text, json.dumps(red_types, ensure_ascii=False), source_channel, ts, source_file_path, source_line_no),
         )
         self.conn.commit()
         row = dict(self.conn.execute("SELECT * FROM messages WHERE message_id = ?", (mid,)).fetchone())
         row["redacted_types"] = json.loads(row.pop("redacted_types_json"))
         return (row, True, None)
+
+    def get_message_source_and_context(self, message_id: str, window: int = 2) -> Dict[str, Any]:
+        row = self.conn.execute("SELECT * FROM messages WHERE message_id = ? AND deleted_at IS NULL", (message_id,)).fetchone()
+        if not row:
+            return {}
+        sess = self.conn.execute("SELECT source_file_path FROM sessions WHERE session_id = ?", (row["session_id"],)).fetchone()
+        src_path = row["source_file_path"] or (sess["source_file_path"] if sess else None)
+        msgs = self.get_session_messages(row["session_id"])
+        idx = next((i for i, m in enumerate(msgs) if m["message_id"] == message_id), -1)
+        ctx = []
+        if idx >= 0 and window > 0:
+            lo = max(0, idx - window)
+            hi = min(len(msgs), idx + window + 1)
+            ctx = [
+                {
+                    "message_id": m["message_id"],
+                    "role": m["role"],
+                    "recorded_at": m["recorded_at"],
+                    "text": m["text"],
+                    "is_target": m["message_id"] == message_id,
+                }
+                for m in msgs[lo:hi]
+            ]
+        return {
+            "session_id": row["session_id"],
+            "source_file_path": src_path,
+            "source_line_no": row["source_line_no"],
+            "session_context": ctx,
+        }
 
     def create_memory(
         self, space_id: str, summary: str, verbatim_quote: str,

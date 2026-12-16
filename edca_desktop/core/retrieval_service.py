@@ -292,6 +292,8 @@ class RetrievalAndMemoryService:
         source_channel: str = "hook", recorded_at: Optional[str] = None,
         force_extract: bool = False,
         archive_only: bool = False,
+        source_file_path: Optional[str] = None,
+        source_line_no: Optional[int] = None,
     ) -> Dict[str, Any]:
         if is_curation_exchange(text):
             return {"accepted": False, "reason": "curation_exchange"}
@@ -307,7 +309,8 @@ class RetrievalAndMemoryService:
             return {"accepted": False, "reason": "save_assistant_disabled"}
 
         msg, created, blocked = self.db.insert_message_idempotent(
-            connection_id, agent_type, session_id, space_id, turn_key, role, text, msg_version, source_channel, recorded_at
+            connection_id, agent_type, session_id, space_id, turn_key, role, text, msg_version, source_channel, recorded_at,
+            source_file_path=source_file_path, source_line_no=source_line_no,
         )
         if msg is None:
             return {"accepted": False, "reason": blocked}
@@ -381,6 +384,17 @@ class RetrievalAndMemoryService:
             pq = sanitize_for_agent_boundary(prev.get("verbatim_quote", ""))
             ps = sanitize_for_agent_boundary(prev.get("summary", ""))
             prev = {**prev, "verbatim_quote": pq, "summary": ps}
+        src_msg_id = mem.get("source_message_id")
+        if not src_msg_id:
+            crow = self.db.conn.execute("SELECT message_id FROM curation_sources WHERE memory_id = ? LIMIT 1", (mem["memory_id"],)).fetchone()
+            if crow:
+                src_msg_id = crow["message_id"]
+        src_info = self.db.get_message_source_and_context(src_msg_id, window=2) if src_msg_id else {}
+        safe_ctx = [
+            {**c, "text": sanitize_for_agent_boundary(c.get("text", ""))}
+            for c in src_info.get("session_context", [])
+        ]
+        is_remote = conn.get("agent_type") == "chatgpt_web"
         return (200, {
             "ok": True,
             "boundary_notice": AGENT_DATA_BOUNDARY_NOTICE,
@@ -399,6 +413,10 @@ class RetrievalAndMemoryService:
                 "status": mem.get("status"),
                 "keywords": mem.get("keywords", []),
                 "previous_version": prev,
+                "session_id": src_info.get("session_id"),
+                "source_file_path": None if is_remote else src_info.get("source_file_path"),
+                "source_line_no": None if is_remote else src_info.get("source_line_no"),
+                "session_context": safe_ctx,
             },
         })
 

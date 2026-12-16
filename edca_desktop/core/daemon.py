@@ -355,7 +355,14 @@ class EDCACoreApp:
         if method == "POST" and path == "/api/agent/fragment":
             return self.service().read_authorized_fragment(body.get("connection_id", ""), body.get("memory_id", ""))
         if method == "POST" and path == "/api/agent/ingest":
-            return (200, self.service().ingest_turn_event(body["connection_id"], body.get("agent_type", "unknown"), body.get("session_id", "default"), body.get("space_id", "personal"), body.get("turn_key", f"t_{int(time.time()*1000)}"), body.get("role", "user"), body.get("text", ""), int(body.get("msg_version", 1)), body.get("source_channel", "hook"), body.get("recorded_at")))
+            return (200, self.service().ingest_turn_event(
+                body["connection_id"], body.get("agent_type", "unknown"), body.get("session_id", "default"),
+                body.get("space_id", "personal"), body.get("turn_key", f"t_{int(time.time()*1000)}"),
+                body.get("role", "user"), body.get("text", ""), int(body.get("msg_version", 1)),
+                body.get("source_channel", "hook"), body.get("recorded_at"),
+                source_file_path=body.get("source_file_path"),
+                source_line_no=body.get("source_line_no"),
+            ))
 
         if method == "GET" and path == "/api/settings":
             return (200, {"settings": self.main_db.get_settings(), "bge": self.bge_holder.info(), "uie": self.uie_holder.info()})

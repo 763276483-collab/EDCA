@@ -191,6 +191,7 @@ def _make_record(
     text: str,
     recorded_at: str,
     is_explicit_memory: bool = False,
+    source_line_no: Optional[int] = None,
 ) -> Optional[Dict[str, Any]]:
     if is_curation_exchange(text):
         return None
@@ -209,6 +210,7 @@ def _make_record(
         "session_id": f"hist_{agent_type}_{hashlib.sha1(session_hint.encode('utf-8')).hexdigest()[:10]}",
         "session_title": f"{agent_type} 历史导入 · {source_file.name}",
         "source_file": str(source_file),
+        "source_line_no": source_line_no,
         "source_name": source_file.name,
         "role": role,
         "text": redacted,
@@ -226,7 +228,7 @@ def _parse_jsonl(path: Path, agent_type: str, max_items: int) -> List[Dict[str, 
     session_hint = str(path.resolve())
     try:
         with path.open("r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
+            for line_no, line in enumerate(f, start=1):
                 if len(out) >= max_items:
                     break
                 line = line.strip()
@@ -280,7 +282,7 @@ def _parse_jsonl(path: Path, agent_type: str, max_items: int) -> List[Dict[str, 
                     text = obj["text"]
 
                 if role and text:
-                    rec = _make_record(agent_type, path, session_hint, role, text, _epoch_or_str_to_iso(ts, mtime))
+                    rec = _make_record(agent_type, path, session_hint, role, text, _epoch_or_str_to_iso(ts, mtime), source_line_no=line_no)
                     if rec:
                         out.append(rec)
     except Exception:
@@ -608,6 +610,8 @@ def import_agent_history(
             recorded_at=rec["recorded_at"],
             force_extract=bool(rec.get("is_explicit_memory")),
             archive_only=archive_only,
+            source_file_path=rec.get("source_file"),
+            source_line_no=rec.get("source_line_no"),
         )
         if not res.get("accepted"):
             blocked_count += 1

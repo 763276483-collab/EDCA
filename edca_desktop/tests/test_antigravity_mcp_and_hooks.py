@@ -152,12 +152,14 @@ class TestAntigravityMCPAndHooks(unittest.TestCase):
         self.assertNotIn("sk-proj-11223344556677889900abcd", frag_payload["memory"]["verbatim_quote"])
 
     def test_02_antigravity_hooks_camelcase_dedup_and_no_thinking_leak(self) -> None:
-        # 1. PreInvocation with camelCase fields & --agent-type backward compat
+        transcript = Path(self._tmp.name) / "transcript.jsonl"
+        # 1. PreInvocation with camelCase fields & --agent-type backward compat + transcriptPath
         out1 = self._run_hook(
             "PreInvocation",
             {
                 "conversationId": "conv-agy-001",
                 "invocationNum": 1,
+                "transcriptPath": str(transcript),
                 "lastUserInput": "<USER_REQUEST>\n我们决定把离线下载目录统一放到 D 盘。\n</USER_REQUEST>",
             },
             inject_mode="on_demand",
@@ -179,7 +181,6 @@ class TestAntigravityMCPAndHooks(unittest.TestCase):
         self.assertEqual(out2, {})
 
         # 2. Stop hook reading transcriptPath: MUST save only final public content, NEVER thinking!
-        transcript = Path(self._tmp.name) / "transcript.jsonl"
         transcript.write_text(
             "\n".join([
                 json.dumps({"type": "USER_INPUT", "content": "<USER_REQUEST>\n我们决定把离线下载目录统一放到 D 盘。\n</USER_REQUEST>"}, ensure_ascii=False),
@@ -215,6 +216,16 @@ class TestAntigravityMCPAndHooks(unittest.TestCase):
         self.assertIn("已经把所有下载目录统一改到 D 盘", all_text)
         self.assertNotIn("SECRET_THINKING", all_text)
         self.assertNotIn("这段取消的回复绝对不能保存", all_text)
+
+        # Verify source_file_path and session_context are returned via edca_read_fragment for local client
+        mems = self.client.call("GET", "/api/memories?space=personal")["memories"]
+        target_mem = next(m for m in mems if "统一放到 D 盘" in m["verbatim_quote"])
+        frag_resp = self._run_mcp_batch([
+            json.dumps({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "edca_read_fragment", "arguments": {"memory_id": target_mem["memory_id"]}}}).encode("utf-8")
+        ])[0]
+        frag_data = json.loads(frag_resp["result"]["content"][0]["text"])["memory"]
+        self.assertEqual(frag_data["source_file_path"], str(transcript))
+        self.assertGreaterEqual(len(frag_data["session_context"]), 2)
 
         # 3. Private mode blocks both MCP search and hook recording
         self.client.call("POST", "/api/pause", {"mode": "private"})

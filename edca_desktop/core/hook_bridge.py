@@ -144,6 +144,7 @@ def process_hook_event(
                 context_block = f"{ret['boundary_notice']}\n<edca_memory_candidates>\n{ret['records_text']}\n</edca_memory_candidates>"
 
         # STEP 2: Archive current user prompt idempotently AFTER retrieval
+        src_path = str(hook_payload.get("transcriptPath") or hook_payload.get("transcript_path") or hook_payload.get("source_file_path") or "").strip() or None
         client.call("POST", "/api/agent/ingest", {
             "connection_id": connection_id,
             "agent_type": agent,
@@ -153,6 +154,7 @@ def process_hook_event(
             "role": "user",
             "text": user_text,
             "source_channel": "hook",
+            "source_file_path": src_path,
         })
         if not context_block:
             return {}
@@ -183,6 +185,7 @@ def process_hook_event(
             or hook_payload.get("user_turn_id")
             or hashlib.sha256(f"{session_id}|assistant|{final_reply[:128]}".encode("utf-8")).hexdigest()[:16]
         )
+        src_path = str(hook_payload.get("transcriptPath") or hook_payload.get("transcript_path") or hook_payload.get("source_file_path") or "").strip() or None
         client.call("POST", "/api/agent/ingest", {
             "connection_id": connection_id,
             "agent_type": agent,
@@ -192,6 +195,7 @@ def process_hook_event(
             "role": "assistant",
             "text": final_reply,
             "source_channel": "hook",
+            "source_file_path": src_path,
         })
         return {}
     return {}
