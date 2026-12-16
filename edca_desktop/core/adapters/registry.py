@@ -31,7 +31,7 @@ EDCA_AGENT_RULE_SNIPPET = (
 )
 
 _RULE_TARGET_HINT: Dict[str, str] = {
-    "antigravity": "~/.gemini/config/rules/edca_memory_gate.md",
+    "antigravity": "~/.gemini/config/rules/edca_memory_gate.md（文件顶部必须带 YAML frontmatter：`trigger: always_on`）",
     "gemini_cli": "~/.gemini/GEMINI.md",
     "codex_cli": "~/.codex/AGENTS.md",
     "codex_desktop": "~/.codex/AGENTS.md",
