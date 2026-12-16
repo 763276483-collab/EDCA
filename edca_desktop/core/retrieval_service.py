@@ -25,6 +25,13 @@ from edca_m13.packer import evaluate_common_trigger, pack_candidates_shared_pref
 
 from .db import DesktopDB, now_iso
 from .privacy import AGENT_DATA_BOUNDARY_NOTICE, is_curation_exchange, sanitize_for_agent_boundary
+from .semantic import (
+    CURATION_STATUS_LABELS,
+    extract_local_fallback_entities_and_tags,
+    infer_category_from_kind,
+    sanitize_semantic_tags,
+    token_overlap_ratio,
+)
 
 
 _DURABLE_CUE_RE = re.compile(
@@ -294,6 +301,12 @@ class RetrievalAndMemoryService:
         archive_only: bool = False,
         source_file_path: Optional[str] = None,
         source_line_no: Optional[int] = None,
+        keywords: Optional[Sequence[str]] = None,
+        category: Optional[str] = None,
+        importance: Optional[float] = None,
+        confidence: Optional[float] = None,
+        entities: Optional[Sequence[str]] = None,
+        curation_status: Optional[str] = None,
     ) -> Dict[str, Any]:
         if is_curation_exchange(text):
             return {"accepted": False, "reason": "curation_exchange"}
@@ -318,45 +331,169 @@ class RetrievalAndMemoryService:
             self.db.mark_connection_auto_recorded(connection_id, role)
 
         created_mem = None
+        updated_mem = None
         existing_mem_id: Optional[str] = None
+        merged_from_hook = False
+        skipped_duplicate_hook = False
         uie_entities: List[Dict[str, Any]] = []
+
+        has_llm_structured = source_channel == "mcp" and any(
+            x is not None for x in (keywords, category, importance, confidence, entities)
+        )
+
         if created and not archive_only and (source_channel == "mcp" or perms.get("auto_extract", True)):
             cand = classify_auto_memory_candidate(msg["text"], role)
             if not cand.get("extract") and source_channel == "mcp" and role == "user":
                 cand = {"extract": True, "kind": "fact", "modality": "actual", "status": "active"}
             elif not cand.get("extract") and force_extract and source_channel == "history_import" and role == "user" and not _INTERROGATIVE_RE.search(msg["text"]):
                 cand = {"extract": True, "kind": "fact", "modality": "actual", "status": "active"}
+
             if cand.get("extract"):
-                kw_set = set(tokenize_terms(msg["text"]))
-                if self.uie.status == "ready":
-                    uie_entities = self.uie.extract_write_entities(msg["text"])
-                    for ent in uie_entities:
-                        kw_set.add(ent["text"])
-                kw = sorted(kw_set)[:24]
-                vec, v_model = None, None
-                if self.bge.status == "ready" and self.bge.adapter is not None:
-                    vecs, _ = self.bge.adapter.encode_memories([msg["text"]])
-                    vec, v_model = vecs[0], self.bge.adapter.model_path
-                created_mem = self.db.create_memory(
-                    space_id=space_id, summary=msg["text"][:80], verbatim_quote=msg["text"],
-                    source_agent=agent_type, speaker=role, kind=cand["kind"], modality=cand["modality"],
-                    source_message_id=msg["message_id"], keywords=kw,
-                    recorded_at=msg["recorded_at"], effective_at=msg["recorded_at"],
-                    status=cand["status"], vector=vec, vector_model=v_model,
+                # Prepare semantic fields (NEVER mix raw Bigram slices into user-facing keywords!)
+                if has_llm_structured:
+                    clean_kw = sanitize_semantic_tags(keywords or [], max_count=8, max_len=40, drop_noise=True)
+                    clean_ent = sanitize_semantic_tags(entities or [], max_count=16, max_len=60, drop_noise=True)
+                    eff_category = (category or "").strip()[:40] or infer_category_from_kind(cand["kind"], msg["text"])
+                    eff_status = curation_status or "llm_curated"
+                    eff_imp = importance
+                    eff_conf = confidence
+                else:
+                    if self.uie.status == "ready":
+                        uie_entities = self.uie.extract_write_entities(msg["text"])
+                    clean_kw, clean_ent, fallback_status = extract_local_fallback_entities_and_tags(msg["text"], uie_entities)
+                    eff_category = (category or "").strip()[:40] or infer_category_from_kind(cand["kind"], msg["text"])
+                    eff_status = curation_status or fallback_status
+                    eff_imp = importance
+                    eff_conf = confidence
+
+                # Hook <-> MCP same-turn coordination (merge/link instead of duplicating!)
+                recent_turn_mems = self.db.find_turn_memory(
+                    space_id=space_id,
+                    turn_key=turn_key,
+                    source_agent=agent_type,
+                    session_id=session_id if source_channel == "hook" else None,
+                    window_seconds=180,
                 )
+
+                def _is_same_turn_match(m: Dict[str, Any]) -> bool:
+                    if m.get("turn_key") and turn_key and m["turn_key"] == turn_key:
+                        return True
+                    sim = token_overlap_ratio(msg["text"], m.get("verbatim_quote", "") or m.get("summary", ""))
+                    if sim >= 0.30:
+                        return True
+                    m_ents = {e.lower() for e in (m.get("entities") or [])}
+                    c_ents = {e.lower() for e in clean_ent}
+                    if m_ents and c_ents and (m_ents & c_ents) and sim >= 0.14:
+                        return True
+                    return False
+
+                if source_channel == "mcp":
+                    hook_match = next(
+                        (m for m in recent_turn_mems if m.get("curation_status") in ("local_auto", "pending_semantic") and _is_same_turn_match(m)),
+                        None,
+                    )
+                    if hook_match is not None:
+                        vec, v_model = None, None
+                        summary_changed = msg["text"][:200] != hook_match.get("summary")
+                        if summary_changed and self.bge.status == "ready" and self.bge.adapter is not None:
+                            vecs, _ = self.bge.adapter.encode_memories([msg["text"]])
+                            vec, v_model = vecs[0], self.bge.adapter.model_path
+                        updated_mem = self.db.update_memory_metadata(
+                            hook_match["memory_id"],
+                            summary=msg["text"][:200],
+                            keywords=clean_kw if (clean_kw or has_llm_structured) else hook_match.get("keywords"),
+                            category=eff_category,
+                            importance=eff_imp if eff_imp is not None else hook_match.get("importance"),
+                            confidence=eff_conf if eff_conf is not None else hook_match.get("confidence"),
+                            entities=clean_ent if (clean_ent or has_llm_structured) else hook_match.get("entities"),
+                            curation_status="llm_curated" if has_llm_structured else eff_status,
+                            vector=vec,
+                            vector_model=v_model,
+                        )
+                        existing_mem_id = hook_match["memory_id"]
+                        merged_from_hook = True
+                elif source_channel == "hook":
+                    mcp_match = next(
+                        (m for m in recent_turn_mems if m.get("curation_status") == "llm_curated" and _is_same_turn_match(m)),
+                        None,
+                    )
+                    if mcp_match is not None:
+                        existing_mem_id = mcp_match["memory_id"]
+                        skipped_duplicate_hook = True
+
+                if not merged_from_hook and not skipped_duplicate_hook:
+                    vec, v_model = None, None
+                    if self.bge.status == "ready" and self.bge.adapter is not None:
+                        vecs, _ = self.bge.adapter.encode_memories([msg["text"]])
+                        vec, v_model = vecs[0], self.bge.adapter.model_path
+                    summary_val = msg["text"][:200] if has_llm_structured else msg["text"][:80]
+                    created_mem = self.db.create_memory(
+                        space_id=space_id, summary=summary_val, verbatim_quote=msg["text"],
+                        source_agent=agent_type, speaker=role, kind=cand["kind"], modality=cand["modality"],
+                        source_message_id=msg["message_id"], keywords=clean_kw,
+                        recorded_at=msg["recorded_at"], effective_at=msg["recorded_at"],
+                        status=cand["status"], vector=vec, vector_model=v_model,
+                        category=eff_category, importance=eff_imp, confidence=eff_conf,
+                        entities=clean_ent, curation_status=eff_status,
+                        turn_key=turn_key, session_id=session_id,
+                    )
         elif not created:
             row = self.db.conn.execute(
                 "SELECT memory_id FROM memories WHERE source_message_id = ? AND status != 'deleted' ORDER BY recorded_at DESC LIMIT 1",
                 (msg["message_id"],),
             ).fetchone()
-            if row:
-                existing_mem_id = str(row["memory_id"])
+            cand_mem = self.db.get_memory(str(row["memory_id"])) if row else None
+            if cand_mem is None:
+                turn_matches = self.db.find_turn_memory(
+                    space_id=space_id, turn_key=turn_key, source_agent=agent_type, session_id=session_id, window_seconds=300
+                )
+                if turn_matches:
+                    cand_mem = turn_matches[0]
 
+            if cand_mem is not None:
+                existing_mem_id = cand_mem["memory_id"]
+                if source_channel == "mcp" and has_llm_structured and cand_mem.get("curation_status") in ("local_auto", "pending_semantic"):
+                    from .privacy import redact_sensitive_text as _redact
+                    redacted_text, _ = _redact(text)
+                    clean_kw = sanitize_semantic_tags(keywords or [], max_count=8, max_len=40, drop_noise=True)
+                    clean_ent = sanitize_semantic_tags(entities or [], max_count=16, max_len=60, drop_noise=True)
+                    eff_category = (category or "").strip()[:40] or cand_mem.get("category") or infer_category_from_kind(cand_mem.get("kind", "fact"), redacted_text)
+                    vec, v_model = None, None
+                    summary_changed = redacted_text[:200] != cand_mem.get("summary")
+                    if summary_changed and self.bge.status == "ready" and self.bge.adapter is not None:
+                        vecs, _ = self.bge.adapter.encode_memories([redacted_text])
+                        vec, v_model = vecs[0], self.bge.adapter.model_path
+                    updated_mem = self.db.update_memory_metadata(
+                        cand_mem["memory_id"],
+                        summary=redacted_text[:200],
+                        keywords=clean_kw,
+                        category=eff_category,
+                        importance=importance if importance is not None else cand_mem.get("importance"),
+                        confidence=confidence if confidence is not None else cand_mem.get("confidence"),
+                        entities=clean_ent,
+                        curation_status=curation_status or "llm_curated",
+                        vector=vec,
+                        vector_model=v_model,
+                    )
+                    merged_from_hook = True
+                elif source_channel == "hook" and cand_mem.get("curation_status") == "llm_curated":
+                    skipped_duplicate_hook = True
+
+        target_mem = created_mem or updated_mem
         return {
-            "accepted": True, "duplicate": not created, "message_id": msg["message_id"],
+            "accepted": True,
+            "duplicate": (not created) and (not merged_from_hook),
+            "message_id": msg["message_id"],
             "redacted_types": msg["redacted_types"],
             "memory_created": created_mem["memory_id"] if created_mem else None,
+            "memory_updated": updated_mem["memory_id"] if updated_mem else None,
             "existing_memory_id": existing_mem_id,
+            "merged_from_hook": merged_from_hook,
+            "skipped_duplicate_hook": skipped_duplicate_hook,
+            "curation_status": target_mem["curation_status"] if target_mem else None,
+            "curation_status_label": CURATION_STATUS_LABELS.get(target_mem["curation_status"], "") if target_mem else None,
+            "keywords": target_mem["keywords"] if target_mem else [],
+            "category": target_mem["category"] if target_mem else "",
             "uie_entities": uie_entities,
         }
 
@@ -412,6 +549,12 @@ class RetrievalAndMemoryService:
                 "valid_to": mem.get("valid_to"),
                 "status": mem.get("status"),
                 "keywords": mem.get("keywords", []),
+                "category": mem.get("category", ""),
+                "importance": mem.get("importance"),
+                "confidence": mem.get("confidence"),
+                "entities": mem.get("entities", []),
+                "curation_status": mem.get("curation_status", "pending_semantic"),
+                "curation_status_label": mem.get("curation_status_label", ""),
                 "previous_version": prev,
                 "session_id": src_info.get("session_id"),
                 "source_file_path": None if is_remote else src_info.get("source_file_path"),
@@ -472,9 +615,12 @@ class RetrievalAndMemoryService:
         h_terms = [tokenize_terms(h) for h in reversed(recent_history[-6:])]
         lex_scores: List[Tuple[float, List[str]]] = []
         for m in visible_mems:
-            extra = ""
+            extra_parts: List[str] = [*m.get("keywords", []), *m.get("entities", [])]
+            if m.get("category"):
+                extra_parts.append(str(m["category"]))
             if "curation" in m:
-                extra = " ".join([m["curation"]["topic"], m["curation"]["use_when"], *m["keywords"]])
+                extra_parts.extend([m["curation"]["topic"], m["curation"]["use_when"]])
+            extra = " ".join(extra_parts)
             d_terms = tokenize_terms(f"{m['summary']} {m['verbatim_quote']} {extra}")
             lq = lexical_coverage(q_terms, d_terms)
             lh = max(((0.80 ** (j - 1)) * lexical_coverage(ht, d_terms) for j, ht in enumerate(h_terms, start=1)), default=0.0)

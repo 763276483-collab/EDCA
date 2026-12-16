@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  Check,
+  Edit3,
   GitMerge,
   Layers,
   Pin,
@@ -7,13 +9,16 @@ import {
   Search,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import {
+  CURATION_STATUS_LABELS,
   edcaApi,
   FusionSuggestion,
   GraphEdge,
   initEndpoint,
   MemoryItem,
+  RECOMMENDED_CATEGORIES,
 } from "./api/edcaClient";
 import { MemoryStarfield, getKindLabel } from "./components/MemoryStarfield";
 import { FusionModal } from "./components/FusionModal";
@@ -22,6 +27,7 @@ import { ConnectionsPage } from "./pages/ConnectionsPage";
 import { SessionsPage } from "./pages/SessionsPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { CuratorPage } from "./pages/CuratorPage";
+import { ReCuratePage } from "./pages/ReCuratePage";
 
 const TOP_NAV = [
   ["starfield", "星海图谱"],
@@ -35,7 +41,7 @@ type NavKey = (typeof TOP_NAV)[number][0];
 
 export const App: React.FC = () => {
   const [nav, setNav] = useState<NavKey>("starfield");
-  const [sessionSubTab, setSessionSubTab] = useState<"sessions" | "curate">("sessions");
+  const [sessionSubTab, setSessionSubTab] = useState<"sessions" | "curate" | "recurate">("sessions");
   const [initialSession, setInitialSession] = useState<string | undefined>(undefined);
 
   const [health, setHealth] = useState<any>(null);
@@ -53,11 +59,21 @@ export const App: React.FC = () => {
 
   // Inspector panel state
   const [inspectorTab, setInspectorTab] = useState<"detail" | "list" | "suggestions">("detail");
-  const [listFilter, setListFilter] = useState<"all" | "fused" | "pinned" | "pending_confirm">("all");
+  const [listFilter, setListFilter] = useState<"all" | "fused" | "pinned" | "pending_semantic" | "pending_confirm">("all");
   const [showWhy, setShowWhy] = useState(false);
   const [revising, setRevising] = useState(false);
   const [reviseText, setReviseText] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<MemoryItem | null>(null);
+
+  // Inline semantic tags & metadata editor
+  const [editingMeta, setEditingMeta] = useState(false);
+  const [editKeywords, setEditKeywords] = useState<string[]>([]);
+  const [newTagInput, setNewTagInput] = useState("");
+  const [editCategory, setEditCategory] = useState("其他事实");
+  const [editImportance, setEditImportance] = useState("0.7");
+  const [editEntitiesText, setEditEntitiesText] = useState("");
+  const [metaSaving, setMetaSaving] = useState(false);
+  const [metaError, setMetaError] = useState("");
 
   // Memory Fusion interactive state
   const [fusionPickMode, setFusionPickMode] = useState(false);
@@ -74,6 +90,8 @@ export const App: React.FC = () => {
   const [newMemText, setNewMemText] = useState("");
   const [newMemSpace, setNewMemSpace] = useState("personal");
   const [newMemKind, setNewMemKind] = useState("fact");
+  const [newMemCategory, setNewMemCategory] = useState("其他事实");
+  const [newMemTags, setNewMemTags] = useState("");
 
   const applyTheme = useCallback((t: string) => {
     const resolved = t === "light" ? "light" : "dark";
@@ -134,10 +152,67 @@ export const App: React.FC = () => {
     return nodes.filter((n) => {
       if (listFilter === "fused") return Boolean(n.is_fused || n.kind === "fused" || n.fusion);
       if (listFilter === "pinned") return n.pinned;
+      if (listFilter === "pending_semantic") {
+        return n.curation_status === "pending_semantic" || n.curation_status === "local_auto";
+      }
       if (listFilter === "pending_confirm") return n.status === "pending_confirm";
       return true;
     });
   }, [nodes, listFilter]);
+
+  const startEditMeta = (mem: MemoryItem) => {
+    setEditKeywords([...(mem.keywords || [])]);
+    setNewTagInput("");
+    setEditCategory(mem.category || getKindLabel(mem));
+    setEditImportance(mem.importance != null ? String(mem.importance) : "0.7");
+    setEditEntitiesText((mem.entities || []).join(", "));
+    setMetaError("");
+    setEditingMeta(true);
+  };
+
+  const handleAddEditTag = () => {
+    const clean = newTagInput.trim();
+    if (!clean) return;
+    if (editKeywords.length >= 8) {
+      setMetaError("语义标签最多保留 8 个，请先移除不需要的标签。");
+      return;
+    }
+    if (editKeywords.some((k) => k.toLowerCase() === clean.toLowerCase())) {
+      setNewTagInput("");
+      return;
+    }
+    setEditKeywords((prev) => [...prev, clean]);
+    setNewTagInput("");
+    setMetaError("");
+  };
+
+  const handleSaveEditMeta = async () => {
+    if (!selected) return;
+    setMetaSaving(true);
+    setMetaError("");
+    try {
+      const imp = Number.parseFloat(editImportance);
+      const entities = editEntitiesText
+        .split(/[,，、;；]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 8);
+      const res = await edcaApi.updateMemoryMetadata(selected.memory_id, {
+        keywords: editKeywords,
+        category: editCategory,
+        importance: Number.isFinite(imp) ? Math.max(0, Math.min(1, imp)) : null,
+        entities,
+        curation_status: "user_confirmed",
+      });
+      setEditingMeta(false);
+      await refreshGraph();
+      if (res.memory) setSelected(res.memory);
+    } catch (err) {
+      setMetaError(err instanceof Error ? err.message : "保存语义标签失败");
+    } finally {
+      setMetaSaving(false);
+    }
+  };
 
   const toggleFusionPick = (id: string) => {
     setFusionDraftIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -182,8 +257,20 @@ export const App: React.FC = () => {
 
   const handleSaveNewMemory = async () => {
     if (!newMemText.trim()) return;
-    const res = await edcaApi.addMemory(newMemSpace, newMemText.trim(), newMemKind);
+    const parsedTags = newMemTags
+      .split(/[,，、;；]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 8);
+    const res = await edcaApi.addMemory(
+      newMemSpace,
+      newMemText.trim(),
+      newMemKind,
+      parsedTags.length > 0 ? parsedTags : undefined,
+      { category: newMemCategory }
+    );
     setNewMemText("");
+    setNewMemTags("");
     setShowAddModal(false);
     await refreshGraph();
     if (res.memory) {
@@ -261,6 +348,7 @@ export const App: React.FC = () => {
                 setInspectorTab("detail");
                 setShowWhy(false);
                 setRevising(false);
+                setEditingMeta(false);
                 setDeleteTarget(null);
               }}
               onToggleFusionPick={toggleFusionPick}
@@ -349,9 +437,9 @@ export const App: React.FC = () => {
                   (selected ? (
                     <>
                       <div>
-                        <div className="meta-line" style={{ marginBottom: 8 }}>
+                        <div className="meta-line" style={{ marginBottom: 6 }}>
                           <span style={{ color: selected.is_fused ? "var(--accent)" : "var(--ink-secondary)", fontWeight: 600 }}>
-                            {getKindLabel(selected)}
+                            {selected.category || getKindLabel(selected)}
                           </span>
                           <span className="meta-sep">·</span>
                           <span>{spaceNameMap.get(selected.space_id) || selected.space_id}</span>
@@ -359,6 +447,25 @@ export const App: React.FC = () => {
                           <span>{selected.source_agent}</span>
                           <span className="meta-sep">·</span>
                           <span className="mono">{selected.recorded_at.slice(0, 10)}</span>
+                        </div>
+                        <div className="meta-line" style={{ marginBottom: 8, fontSize: 11.5 }}>
+                          <span>
+                            {selected.curation_status_label ||
+                              (selected.curation_status && CURATION_STATUS_LABELS[selected.curation_status]) ||
+                              "待语义整理"}
+                          </span>
+                          {selected.importance != null && (
+                            <>
+                              <span className="meta-sep">·</span>
+                              <span className="mono">重要度 {Math.round(selected.importance * 100)}%</span>
+                            </>
+                          )}
+                          {selected.confidence != null && (
+                            <>
+                              <span className="meta-sep">·</span>
+                              <span className="mono">置信度 {Math.round(selected.confidence * 100)}%</span>
+                            </>
+                          )}
                         </div>
                         <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, lineHeight: 1.5 }}>
                           {selected.pinned ? "★ " : ""}
@@ -374,12 +481,143 @@ export const App: React.FC = () => {
                         <div>{selected.verbatim_quote}</div>
                       </div>
 
-                      {selected.keywords.length > 0 && (
+                      {selected.entities && selected.entities.length > 0 && (
                         <div className="meta-line">
-                          <span style={{ color: "var(--ink-secondary)" }}>语义线索：</span>
-                          <span>{selected.keywords.join(" · ")}</span>
+                          <span style={{ color: "var(--ink-secondary)" }}>核心实体：</span>
+                          <span style={{ color: "var(--ink-primary)" }}>{selected.entities.join(" · ")}</span>
                         </div>
                       )}
+
+                      {/* Semantic Tags Display & Inline Editor */}
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        <div className="obs-section-title">
+                          <span>语义标签</span>
+                          {!editingMeta && (
+                            <button
+                              className="btn btn-ghost"
+                              style={{ height: 24, padding: "0 6px", fontSize: 11.5 }}
+                              onClick={() => startEditMeta(selected)}
+                            >
+                              <Edit3 size={12} />
+                              编辑标签
+                            </button>
+                          )}
+                        </div>
+                        {!editingMeta ? (
+                          selected.keywords.length > 0 ? (
+                            <div className="meta-line" style={{ color: "var(--ink-primary)" }}>
+                              <span>{selected.keywords.join(" · ")}</span>
+                            </div>
+                          ) : (
+                            <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                              暂未生成语义标签，可点击右上角「编辑标签」或前往「会话整理 → 历史重整」。
+                            </div>
+                          )
+                        ) : (
+                          <div className="quote-box" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                              {editKeywords.map((tag) => (
+                                <span
+                                  key={tag}
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    padding: "2px 7px",
+                                    borderRadius: 5,
+                                    border: "1px solid var(--border-strong)",
+                                    fontSize: 12,
+                                    color: "var(--ink-primary)",
+                                  }}
+                                >
+                                  {tag}
+                                  <button
+                                    type="button"
+                                    aria-label={`移除标签 ${tag}`}
+                                    onClick={() => setEditKeywords((prev) => prev.filter((k) => k !== tag))}
+                                    style={{
+                                      border: "none",
+                                      background: "transparent",
+                                      color: "var(--ink-muted)",
+                                      cursor: "pointer",
+                                      padding: 0,
+                                      display: "inline-flex",
+                                    }}
+                                  >
+                                    <X size={12} />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                            <div style={{ display: "flex", gap: 6 }}>
+                              <input
+                                className="search-input"
+                                style={{ flex: 1, height: 30, fontSize: 12 }}
+                                value={newTagInput}
+                                onChange={(e) => setNewTagInput(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    handleAddEditTag();
+                                  }
+                                }}
+                                placeholder="输入新语义标签后回车（最多 8 个）"
+                              />
+                              <button className="btn" style={{ height: 30, fontSize: 12 }} onClick={handleAddEditTag}>
+                                添加
+                              </button>
+                            </div>
+                            <div style={{ display: "grid", gridTemplateColumns: "1fr 90px", gap: 8 }}>
+                              <select
+                                className="space-select"
+                                style={{ height: 30, fontSize: 12 }}
+                                value={editCategory}
+                                onChange={(e) => setEditCategory(e.target.value)}
+                              >
+                                {RECOMMENDED_CATEGORIES.map((c) => (
+                                  <option key={c} value={c}>
+                                    {c}
+                                  </option>
+                                ))}
+                              </select>
+                              <input
+                                className="search-input mono"
+                                style={{ height: 30, fontSize: 12 }}
+                                value={editImportance}
+                                onChange={(e) => setEditImportance(e.target.value)}
+                                title="重要度 (0~1)"
+                                placeholder="0.7"
+                              />
+                            </div>
+                            <input
+                              className="search-input"
+                              style={{ height: 30, fontSize: 12 }}
+                              value={editEntitiesText}
+                              onChange={(e) => setEditEntitiesText(e.target.value)}
+                              placeholder="核心实体（逗号分隔，如 EDCA v0.9, Gemini Decision 2）"
+                            />
+                            {metaError && <div style={{ fontSize: 12, color: "var(--status-err)" }}>{metaError}</div>}
+                            <div style={{ display: "flex", gap: 8 }}>
+                              <button
+                                className="btn btn-primary"
+                                style={{ height: 28, fontSize: 12 }}
+                                disabled={metaSaving}
+                                onClick={handleSaveEditMeta}
+                              >
+                                <Check size={12} />
+                                {metaSaving ? "保存中..." : "保存标签"}
+                              </button>
+                              <button
+                                className="btn"
+                                style={{ height: 28, fontSize: 12 }}
+                                onClick={() => setEditingMeta(false)}
+                              >
+                                取消
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
 
                       {/* Fusion Lineage Section (if fused memory) */}
                       {selected.fusion && selected.fusion.sources.length > 0 && (
@@ -611,6 +849,7 @@ export const App: React.FC = () => {
                           ["all", "全部"],
                           ["fused", "已融合"],
                           ["pinned", "已固定"],
+                          ["pending_semantic", "待整理"],
                           ["pending_confirm", "待确认"],
                         ] as const
                       ).map(([k, lbl]) => (
@@ -743,13 +982,19 @@ export const App: React.FC = () => {
                 >
                   大模型整理
                 </button>
+                <button
+                  className={`tab-btn ${sessionSubTab === "recurate" ? "active" : ""}`}
+                  onClick={() => setSessionSubTab("recurate")}
+                >
+                  历史重整
+                </button>
               </div>
               <select
                 className="space-select"
                 style={{ width: 180, height: 32 }}
                 value={activeSpace}
                 onChange={(e) => setActiveSpace(e.target.value)}
-                disabled={sessionSubTab === "curate"}
+                disabled={sessionSubTab !== "sessions"}
               >
                 <option value="all">全部空间</option>
                 {spaces.map((s) => (
@@ -769,7 +1014,7 @@ export const App: React.FC = () => {
                   setSessionSubTab("curate");
                 }}
               />
-            ) : (
+            ) : sessionSubTab === "curate" ? (
               <CuratorPage
                 key={health?.active_db_mode}
                 initialSession={initialSession}
@@ -784,6 +1029,13 @@ export const App: React.FC = () => {
                   setNav("starfield");
                   void refreshGraph();
                 }}
+              />
+            ) : (
+              <ReCuratePage
+                spaces={spaces}
+                activeSpace={activeSpace}
+                paused={!!(health?.is_paused || health?.private_mode)}
+                onApplied={() => void refreshGraph()}
               />
             )}
           </div>
@@ -851,6 +1103,28 @@ export const App: React.FC = () => {
                     <option value="preference">偏好态度</option>
                     <option value="plan">计划目标</option>
                   </select>
+                </label>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5, color: "var(--ink-secondary)" }}>
+                  记忆分类
+                  <select className="space-select" value={newMemCategory} onChange={(e) => setNewMemCategory(e.target.value)}>
+                    {RECOMMENDED_CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5, color: "var(--ink-secondary)" }}>
+                  语义标签（可选，逗号分隔）
+                  <input
+                    className="search-input"
+                    style={{ height: 36, fontSize: 12.5 }}
+                    value={newMemTags}
+                    onChange={(e) => setNewMemTags(e.target.value)}
+                    placeholder="例如：EDCA, 版本测试, 暂缓升级"
+                  />
                 </label>
               </div>
               <textarea

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .privacy import redact_sensitive_text
+from .semantic import CURATION_STATUS_LABELS, sanitize_semantic_tags
 
 TZ8 = timezone(timedelta(hours=8))
 
@@ -27,6 +29,7 @@ def new_id(prefix: str) -> str:
 class DesktopDB:
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = str(db_path)
+        self.last_migration_backup_path: Optional[str] = None
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode = WAL;")
@@ -51,7 +54,41 @@ class DesktopDB:
         finally:
             tx.close()
 
+    def _backup_before_migration_if_needed(self, required_mem_cols: Sequence[str]) -> Optional[str]:
+        if self.db_path == ":memory:":
+            return None
+        p = Path(self.db_path)
+        if not p.exists() or p.stat().st_size == 0:
+            return None
+        has_memories = self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+        ).fetchone()
+        if not has_memories:
+            return None
+        existing_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(memories)")}
+        if all(c in existing_cols for c in required_mem_cols):
+            return None
+        try:
+            self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except Exception:
+            pass
+        stamp = datetime.now(TZ8).strftime("%Y%m%d_%H%M%S")
+        backup_path = p.with_name(f"{p.name}.bak.{stamp}")
+        idx = 1
+        while backup_path.exists():
+            backup_path = p.with_name(f"{p.name}.bak.{stamp}_{idx}")
+            idx += 1
+        shutil.copy2(p, backup_path)
+        self.last_migration_backup_path = str(backup_path)
+        return self.last_migration_backup_path
+
     def _init_schema(self) -> None:
+        required_semantic_cols = (
+            "curation_json", "category", "importance", "confidence",
+            "entities_json", "curation_status", "turn_key", "session_id",
+        )
+        self._backup_before_migration_if_needed(required_semantic_cols)
+
         self.conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -90,7 +127,15 @@ class DesktopDB:
                 keywords_json TEXT NOT NULL DEFAULT '[]', recorded_at TEXT NOT NULL,
                 effective_at TEXT NOT NULL, valid_to TEXT, supersedes_id TEXT,
                 status TEXT NOT NULL DEFAULT 'active', pinned INTEGER NOT NULL DEFAULT 0,
-                vector_json TEXT, vector_model TEXT, deleted_at TEXT
+                vector_json TEXT, vector_model TEXT, deleted_at TEXT,
+                curation_json TEXT,
+                category TEXT NOT NULL DEFAULT '',
+                importance REAL,
+                confidence REAL,
+                entities_json TEXT NOT NULL DEFAULT '[]',
+                curation_status TEXT NOT NULL DEFAULT 'pending_semantic',
+                turn_key TEXT,
+                session_id TEXT
             );
             CREATE TABLE IF NOT EXISTS memory_deliveries (
                 delivery_id TEXT PRIMARY KEY, memory_id TEXT NOT NULL, connection_id TEXT NOT NULL,
@@ -103,7 +148,6 @@ class DesktopDB:
                 log_id INTEGER PRIMARY KEY AUTOINCREMENT, level TEXT NOT NULL, component TEXT NOT NULL,
                 event TEXT NOT NULL, meta_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_mem_space_status ON memories(space_id, status, deleted_at);
             CREATE INDEX IF NOT EXISTS idx_msg_session ON messages(session_id, deleted_at);
             CREATE INDEX IF NOT EXISTS idx_deliv_mem ON memory_deliveries(memory_id, delivered_at);
             CREATE TABLE IF NOT EXISTS curation_sources (
@@ -111,13 +155,67 @@ class DesktopDB:
                 PRIMARY KEY(memory_id, message_id)
             );
             CREATE INDEX IF NOT EXISTS idx_cur_source ON curation_sources(message_id);
+            CREATE TABLE IF NOT EXISTS re_curation_jobs (
+                job_id TEXT PRIMARY KEY,
+                space_id TEXT NOT NULL DEFAULT 'all',
+                filter_status TEXT NOT NULL DEFAULT 'all',
+                batch_size INTEGER NOT NULL DEFAULT 20,
+                status TEXT NOT NULL DEFAULT 'running',
+                cursor_offset INTEGER NOT NULL DEFAULT 0,
+                total_candidates INTEGER NOT NULL DEFAULT 0,
+                processed_count INTEGER NOT NULL DEFAULT 0,
+                applied_count INTEGER NOT NULL DEFAULT 0,
+                memory_ids_json TEXT NOT NULL DEFAULT '[]',
+                authorized_external INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS re_curation_snapshots (
+                snapshot_id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                batch_index INTEGER NOT NULL,
+                memory_id TEXT NOT NULL,
+                prev_summary TEXT NOT NULL,
+                prev_verbatim_quote TEXT NOT NULL,
+                prev_keywords_json TEXT NOT NULL DEFAULT '[]',
+                prev_category TEXT NOT NULL DEFAULT '',
+                prev_importance REAL,
+                prev_confidence REAL,
+                prev_entities_json TEXT NOT NULL DEFAULT '[]',
+                prev_curation_status TEXT NOT NULL DEFAULT 'pending_semantic',
+                prev_vector_json TEXT,
+                prev_vector_model TEXT,
+                prev_status TEXT NOT NULL DEFAULT 'active',
+                prev_supersedes_id TEXT,
+                created_at TEXT NOT NULL,
+                rolled_back_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_recur_snap_job ON re_curation_snapshots(job_id, batch_index);
             """
         )
         mem_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(memories)")}
-        if "curation_json" not in mem_cols:
-            self.conn.execute("ALTER TABLE memories ADD COLUMN curation_json TEXT")
-        if "fusion_json" not in mem_cols:
-            self.conn.execute("ALTER TABLE memories ADD COLUMN fusion_json TEXT")
+        additive_mem_cols = [
+            ("owner_id", "TEXT NOT NULL DEFAULT 'local_user'"),
+            ("span_start", "INTEGER NOT NULL DEFAULT 0"),
+            ("span_end", "INTEGER NOT NULL DEFAULT 0"),
+            ("vector_model", "TEXT"),
+            ("deleted_at", "TEXT"),
+            ("curation_json", "TEXT"),
+            ("category", "TEXT NOT NULL DEFAULT ''"),
+            ("importance", "REAL"),
+            ("confidence", "REAL"),
+            ("entities_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("curation_status", "TEXT NOT NULL DEFAULT 'pending_semantic'"),
+            ("turn_key", "TEXT"),
+            ("session_id", "TEXT"),
+        ]
+        for col_name, col_def in additive_mem_cols:
+            if col_name not in mem_cols:
+                self.conn.execute(f"ALTER TABLE memories ADD COLUMN {col_name} {col_def}")
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_mem_space_status ON memories(space_id, status, deleted_at)"
+        )
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_mem_turn_key ON memories(space_id, turn_key, deleted_at)")
         if "source_file_path" not in {row["name"] for row in self.conn.execute("PRAGMA table_info(sessions)")}:
             self.conn.execute("ALTER TABLE sessions ADD COLUMN source_file_path TEXT")
         msg_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(messages)")}
@@ -409,8 +507,11 @@ class DesktopDB:
         effective_at: Optional[str] = None, supersedes_id: Optional[str] = None,
         status: str = "active", pinned: bool = False,
         vector: Optional[List[float]] = None, vector_model: Optional[str] = None,
-        curation: Optional[Dict[str, Any]] = None, fusion: Optional[Dict[str, Any]] = None,
-        commit: bool = True,
+        curation: Optional[Dict[str, Any]] = None, commit: bool = True,
+        category: str = "", importance: Optional[float] = None,
+        confidence: Optional[float] = None, entities: Optional[Sequence[str]] = None,
+        curation_status: str = "pending_semantic",
+        turn_key: Optional[str] = None, session_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         if source_message_id:
             mrow = self.conn.execute("SELECT tombstoned_no_regen, deleted_at FROM messages WHERE message_id = ?", (source_message_id,)).fetchone()
@@ -422,6 +523,11 @@ class DesktopDB:
         eff = effective_at or ts
         mid = new_id("mem")
         s_end = span_end if span_end is not None else len(red_quote)
+        eff_curation_status = curation_status
+        if curation and eff_curation_status == "pending_semantic":
+            eff_curation_status = "llm_curated"
+        elif source_agent in ("manual", "user_revision") and eff_curation_status == "pending_semantic":
+            eff_curation_status = "user_confirmed"
         if supersedes_id:
             self.conn.execute("UPDATE memories SET valid_to = ?, status = 'superseded' WHERE memory_id = ? AND deleted_at IS NULL", (eff, supersedes_id))
         self.conn.execute(
@@ -430,10 +536,19 @@ class DesktopDB:
                 memory_id, owner_id, space_id, source_message_id, source_agent, speaker,
                 kind, modality, summary, verbatim_quote, span_start, span_end, keywords_json,
                 recorded_at, effective_at, valid_to, supersedes_id, status, pinned,
-                vector_json, vector_model, deleted_at
-            ) VALUES (?, 'local_user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL)
+                vector_json, vector_model, deleted_at,
+                category, importance, confidence, entities_json, curation_status, turn_key, session_id
+            ) VALUES (?, 'local_user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (mid, space_id, source_message_id, source_agent, speaker, kind, modality, red_sum, red_quote, span_start, s_end, json.dumps(list(keywords or []), ensure_ascii=False), ts, eff, supersedes_id, status, 1 if pinned else 0, json.dumps(vector) if vector is not None else None, vector_model),
+            (
+                mid, space_id, source_message_id, source_agent, speaker, kind, modality,
+                red_sum, red_quote, span_start, s_end, json.dumps(list(keywords or []), ensure_ascii=False),
+                ts, eff, supersedes_id, status, 1 if pinned else 0,
+                json.dumps(vector) if vector is not None else None, vector_model,
+                category or "", importance, confidence,
+                json.dumps(list(entities or []), ensure_ascii=False),
+                eff_curation_status, turn_key, session_id,
+            ),
         )
         if curation:
             self.conn.execute("UPDATE memories SET curation_json = ? WHERE memory_id = ?",
@@ -442,9 +557,6 @@ class DesktopDB:
                 "INSERT OR IGNORE INTO curation_sources(memory_id, message_id) VALUES (?, ?)",
                 [(mid, e["message_id"]) for e in curation["evidence"] if e.get("session_id")],
             )
-        if fusion:
-            self.conn.execute("UPDATE memories SET fusion_json = ? WHERE memory_id = ?",
-                              (json.dumps(fusion, ensure_ascii=False), mid))
         if commit:
             self.conn.commit()
         return self.get_memory(mid)
@@ -455,13 +567,15 @@ class DesktopDB:
 
     def _row_to_memory(self, r: sqlite3.Row) -> Dict[str, Any]:
         d = dict(r)
-        d["keywords"] = json.loads(d.pop("keywords_json"))
+        d["keywords"] = json.loads(d.pop("keywords_json") or "[]")
+        d["entities"] = json.loads(d.pop("entities_json", "[]") or "[]")
+        d["category"] = d.get("category") or ""
+        cs = d.get("curation_status") or "pending_semantic"
+        d["curation_status"] = cs
+        d["curation_status_label"] = CURATION_STATUS_LABELS.get(cs, CURATION_STATUS_LABELS["pending_semantic"])
         raw = d.pop("curation_json", None)
         if raw:
             d["curation"] = json.loads(raw)
-        raw_fusion = d.pop("fusion_json", None)
-        d["fusion"] = json.loads(raw_fusion) if raw_fusion else None
-        d["is_fused"] = bool(d["fusion"] and d["fusion"].get("source_ids")) or d.get("kind") == "fused"
         d["pinned"] = bool(d["pinned"])
         vj = d.pop("vector_json")
         d["has_vector"] = vj is not None
@@ -486,10 +600,101 @@ class DesktopDB:
             sql += " AND pinned = 1"
         elif tab == "pending_confirm":
             sql += " AND status = 'pending_confirm'"
+        elif tab in ("llm_curated", "local_auto", "pending_semantic", "user_confirmed"):
+            sql += " AND curation_status = ?"
+            params.append(tab)
         if source_agent and source_agent != "all":
             sql += " AND source_agent = ?"
             params.append(source_agent)
         return [self._row_to_memory(r) for r in self.conn.execute(sql + " ORDER BY recorded_at DESC", params).fetchall()]
+
+    def find_turn_memory(
+        self,
+        space_id: str,
+        turn_key: Optional[str] = None,
+        source_agent: Optional[str] = None,
+        session_id: Optional[str] = None,
+        window_seconds: int = 180,
+    ) -> List[Dict[str, Any]]:
+        """Locate recent active memories for same-turn Hook + MCP coordination."""
+        if turn_key:
+            rows = self.conn.execute(
+                "SELECT * FROM memories WHERE deleted_at IS NULL AND status != 'superseded' AND space_id = ? AND turn_key = ? ORDER BY recorded_at DESC",
+                (space_id, turn_key),
+            ).fetchall()
+            if rows:
+                return [self._row_to_memory(r) for r in rows]
+        if source_agent:
+            cutoff = (datetime.now(TZ8) - timedelta(seconds=window_seconds)).isoformat(timespec="seconds")
+            sql = "SELECT * FROM memories WHERE deleted_at IS NULL AND status != 'superseded' AND space_id = ? AND source_agent = ? AND recorded_at >= ?"
+            params: List[Any] = [space_id, source_agent, cutoff]
+            if session_id:
+                sql += " AND (session_id = ? OR session_id IS NULL)"
+                params.append(session_id)
+            rows = self.conn.execute(sql + " ORDER BY recorded_at DESC LIMIT 10", params).fetchall()
+            return [self._row_to_memory(r) for r in rows]
+        return []
+
+    def update_memory_metadata(
+        self,
+        memory_id: str,
+        *,
+        summary: Optional[str] = None,
+        keywords: Optional[Sequence[str]] = None,
+        category: Optional[str] = None,
+        importance: Optional[float] = None,
+        confidence: Optional[float] = None,
+        entities: Optional[Sequence[str]] = None,
+        curation_status: Optional[str] = None,
+        vector: Optional[List[float]] = None,
+        vector_model: Optional[str] = None,
+        commit: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """Update memory tags/metadata in place while preserving memory_id, origin, and vector unless summary changes."""
+        existing = self.get_memory(memory_id)
+        if not existing:
+            return None
+        sets: List[str] = []
+        params: List[Any] = []
+        if summary is not None:
+            red_sum, _ = redact_sensitive_text(summary.strip())
+            sets.append("summary = ?")
+            params.append(red_sum)
+        if keywords is not None:
+            clean_kw = sanitize_semantic_tags(keywords, max_count=8, max_len=40, drop_noise=False)
+            sets.append("keywords_json = ?")
+            params.append(json.dumps(clean_kw, ensure_ascii=False))
+        if category is not None:
+            sets.append("category = ?")
+            params.append(category.strip()[:40])
+        if importance is not None:
+            sets.append("importance = ?")
+            params.append(round(max(0.0, min(1.0, float(importance))), 4))
+        if confidence is not None:
+            sets.append("confidence = ?")
+            params.append(round(max(0.0, min(1.0, float(confidence))), 4))
+        if entities is not None:
+            clean_ent = sanitize_semantic_tags(entities, max_count=16, max_len=60, drop_noise=False)
+            sets.append("entities_json = ?")
+            params.append(json.dumps(clean_ent, ensure_ascii=False))
+        if curation_status is not None:
+            sets.append("curation_status = ?")
+            params.append(curation_status)
+        if vector is not None:
+            sets.append("vector_json = ?")
+            params.append(json.dumps(vector))
+            sets.append("vector_model = ?")
+            params.append(vector_model)
+        if not sets:
+            return existing
+        params.append(memory_id)
+        self.conn.execute(
+            f"UPDATE memories SET {', '.join(sets)} WHERE memory_id = ? AND deleted_at IS NULL",
+            params,
+        )
+        if commit:
+            self.conn.commit()
+        return self.get_memory(memory_id)
 
     def revise_memory(self, memory_id: str, new_summary: str, new_quote: Optional[str] = None, effective_at: Optional[str] = None) -> Optional[Dict[str, Any]]:
         old = self.get_memory(memory_id)
@@ -500,13 +705,16 @@ class DesktopDB:
             source_agent="user_revision", speaker="user", kind=old["kind"], modality="actual",
             source_message_id=old.get("source_message_id"), keywords=old["keywords"],
             effective_at=effective_at or now_iso(), supersedes_id=memory_id, status="active", pinned=old["pinned"],
+            category=old.get("category", ""), importance=old.get("importance"),
+            confidence=old.get("confidence"), entities=old.get("entities", []),
+            curation_status="user_confirmed", turn_key=old.get("turn_key"), session_id=old.get("session_id"),
         )
 
     def confirm_or_pin_memory(self, memory_id: str, pinned: Optional[bool] = None, confirm: bool = False) -> Optional[Dict[str, Any]]:
         if pinned is not None:
             self.conn.execute("UPDATE memories SET pinned = ? WHERE memory_id = ? AND deleted_at IS NULL", (1 if pinned else 0, memory_id))
         if confirm:
-            self.conn.execute("UPDATE memories SET status = 'active' WHERE memory_id = ? AND deleted_at IS NULL", (memory_id,))
+            self.conn.execute("UPDATE memories SET status = 'active', curation_status = 'user_confirmed' WHERE memory_id = ? AND deleted_at IS NULL", (memory_id,))
         self.conn.commit()
         return self.get_memory(memory_id)
 

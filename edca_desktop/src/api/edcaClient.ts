@@ -69,6 +69,25 @@ export interface FusionMetadata {
   shared_clues: string[];
 }
 
+export const RECOMMENDED_CATEGORIES = [
+  "个人信息",
+  "长期偏好",
+  "项目约定",
+  "项目决策",
+  "项目进展",
+  "重要经历",
+  "人际关系",
+  "学习目标",
+  "其他事实",
+] as const;
+
+export const CURATION_STATUS_LABELS: Record<string, string> = {
+  llm_curated: "已由大模型整理",
+  local_auto: "本地自动提取",
+  pending_semantic: "待语义整理",
+  user_confirmed: "用户手动确认",
+};
+
 export interface MemoryItem {
   curation?: Pick<Candidate, "topic" | "kind" | "status" | "use_when" | "tags" | "effective_at" | "action" | "evidence">;
   fusion?: FusionMetadata | null;
@@ -84,6 +103,12 @@ export interface MemoryItem {
   summary: string;
   verbatim_quote: string;
   keywords: string[];
+  category?: string;
+  importance?: number | null;
+  confidence?: number | null;
+  entities?: string[];
+  curation_status?: "llm_curated" | "local_auto" | "pending_semantic" | "user_confirmed";
+  curation_status_label?: string;
   recorded_at: string;
   effective_at: string;
   valid_to?: string | null;
@@ -108,6 +133,79 @@ export interface MemoryItem {
     effective_at: string;
     valid_to?: string;
   } | null;
+}
+
+export interface RecurationJob {
+  job_id: string;
+  space_id: string;
+  filter_status: string;
+  batch_size: number;
+  status: "running" | "paused" | "completed";
+  cursor_offset: number;
+  total_candidates: number;
+  processed_count: number;
+  applied_count: number;
+  authorized_external: boolean;
+  created_at: string;
+  updated_at: string;
+  batches: Array<{
+    batch_index: number;
+    count: number;
+    applied_at: string;
+    rolled_back_at: string | null;
+  }>;
+}
+
+export interface RecurationBatchItem {
+  memory_id: string;
+  space_id: string;
+  recorded_at: string;
+  source_agent: string;
+  summary: string;
+  verbatim_quote: string;
+  keywords: string[];
+  entities: string[];
+  category: string;
+  importance: number | null;
+  confidence: number | null;
+  curation_status: string;
+  curation_status_label: string;
+  local_suggestion: {
+    summary: string;
+    keywords: string[];
+    entities: string[];
+    category: string;
+    importance: number;
+    confidence: number;
+  };
+  duplicates: Array<{ memory_id: string; summary: string; similarity: number }>;
+  conflicts: Array<{ memory_id: string; summary: string; shared_entities: string[]; shared_keywords: string[]; reason: string }>;
+}
+
+export interface RecurationPreviewItem {
+  memory_id: string;
+  before: {
+    summary: string;
+    keywords: string[];
+    entities: string[];
+    category: string;
+    importance: number | null;
+    confidence: number | null;
+    curation_status: string;
+  };
+  after: {
+    summary: string;
+    keywords: string[];
+    entities: string[];
+    category: string;
+    importance: number | null;
+    confidence: number | null;
+    curation_status: string;
+  };
+  summary_changed: boolean;
+  vector_action: "preserve_existing" | "recompute_on_apply";
+  duplicates: Array<{ memory_id: string; summary: string; similarity: number }>;
+  conflicts: Array<{ memory_id: string; summary: string; reason: string }>;
 }
 
 export interface GraphEdge {
@@ -176,16 +274,7 @@ let _baseUrl = "";
 let _token = "";
 
 export async function initEndpoint(): Promise<void> {
-  const w = window as unknown as { __TAURI_INTERNALS__?: unknown; __EDCA_TOKEN__?: string };
-  if (w.__TAURI_INTERNALS__) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const ep = await invoke<{ url: string; token: string }>("get_core_endpoint");
-      _baseUrl = ep.url;
-      _token = ep.token;
-      return;
-    } catch {}
-  }
+  const w = window as unknown as { __EDCA_TOKEN__?: string };
   if (typeof window !== "undefined" && window.location) {
     _baseUrl = "";
     if (w.__EDCA_TOKEN__) {
@@ -260,14 +349,69 @@ export const edcaApi = {
       `/api/memories?${qs.toString()}`
     );
   },
-  addMemory: (space_id: string, text: string, kind = "fact", keywords?: string[]) =>
-    req<{ memory: MemoryItem }>("POST", "/api/memories", { space_id, text, kind, keywords }),
+  addMemory: (
+    space_id: string,
+    text: string,
+    kind = "fact",
+    keywords?: string[],
+    extra?: { category?: string; importance?: number; entities?: string[] }
+  ) => req<{ memory: MemoryItem }>("POST", "/api/memories", { space_id, text, kind, keywords, ...extra }),
+  updateMemoryMetadata: (
+    memory_id: string,
+    patch: {
+      summary?: string;
+      keywords?: string[];
+      category?: string;
+      importance?: number | null;
+      confidence?: number | null;
+      entities?: string[];
+      curation_status?: string;
+    }
+  ) => req<{ memory: MemoryItem }>("PATCH", `/api/memories/${memory_id}/metadata`, patch),
   reviseMemory: (memory_id: string, summary: string) =>
     req<{ memory: MemoryItem }>("POST", `/api/memories/${memory_id}/revise`, { summary, verbatim_quote: summary }),
   pinMemory: (memory_id: string, pinned: boolean, confirm = false) =>
     req<{ memory: MemoryItem }>("POST", `/api/memories/${memory_id}/pin`, { pinned, confirm }),
   deleteMemory: (memory_id: string, mode: "memory_only" | "memory_and_source") =>
     req<any>("DELETE", `/api/memories/${memory_id}?mode=${mode}`, { mode }),
+  listRecurationJobs: () => req<{ jobs: RecurationJob[] }>("GET", "/api/recuration/jobs"),
+  createRecurationJob: (payload: {
+    space_id?: string;
+    filter_status?: string;
+    batch_size?: number;
+    authorized_external?: boolean;
+  }) => req<{ job: RecurationJob }>("POST", "/api/recuration/jobs", payload),
+  pauseRecurationJob: (job_id: string) => req<{ job: RecurationJob }>("POST", `/api/recuration/jobs/${job_id}/pause`, {}),
+  resumeRecurationJob: (job_id: string) => req<{ job: RecurationJob }>("POST", `/api/recuration/jobs/${job_id}/resume`, {}),
+  nextRecurationBatch: (job_id: string, authorized_external?: boolean) =>
+    req<{
+      job: RecurationJob;
+      batch_index: number;
+      offset: number;
+      count: number;
+      remaining: number;
+      items: RecurationBatchItem[];
+      authorization_required: boolean;
+      export_prompt: string | null;
+    }>("POST", `/api/recuration/jobs/${job_id}/next-batch`, authorized_external !== undefined ? { authorized_external } : {}),
+  previewRecurationBatch: (job_id: string, proposals: Array<Record<string, unknown>>) =>
+    req<{ job_id: string; count: number; previews: RecurationPreviewItem[] }>("POST", `/api/recuration/jobs/${job_id}/preview`, { proposals }),
+  applyRecurationBatch: (job_id: string, proposals: Array<Record<string, unknown>>, confirmed = true) =>
+    req<{
+      ok: boolean;
+      job: RecurationJob;
+      batch_index: number;
+      applied_count: number;
+      applied_ids: string[];
+      vectors_preserved: number;
+      vectors_recomputed: number;
+    }>("POST", `/api/recuration/jobs/${job_id}/apply`, { proposals, confirmed }),
+  rollbackRecurationBatch: (job_id: string, batch_index?: number) =>
+    req<{ ok: boolean; job: RecurationJob; batch_index: number; restored_count: number; restored_ids: string[] }>(
+      "POST",
+      `/api/recuration/jobs/${job_id}/rollback`,
+      batch_index !== undefined ? { batch_index } : {}
+    ),
   listSessions: (q = "", space = "all") =>
     req<{ sessions: any[] }>(
       "GET",

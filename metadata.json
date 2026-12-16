@@ -1,0 +1,5 @@
+{
+  "name": "EDCA — 本地长期记忆笔记本",
+  "description": "Local-first, privacy-preserving, cross-agent long-term memory notebook for managing decisions, preferences, sessions, and agent connections.",
+  "requestFramePermissions": []
+}

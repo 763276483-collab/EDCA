@@ -94,17 +94,19 @@ export function getClusterKey(item: MemoryItem): Exclude<KindFilter, "all"> {
 }
 
 export function getKindLabel(item: MemoryItem): string {
+  if (item.is_fused || item.kind === "fused") return "融合记忆";
+  if (item.category) return item.category;
   const map: Record<string, string> = {
     fused: "融合记忆",
-    decision: "项目决定",
+    decision: "项目决策",
     fact: "事实知识",
-    experience: "经历片段",
-    preference: "偏好态度",
-    plan: "计划目标",
-    goal: "目标",
+    experience: "重要经历",
+    preference: "长期偏好",
+    plan: "项目约定",
+    goal: "学习目标",
     hypothesis: "待验证",
   };
-  return map[item.kind] || (item.is_fused ? "融合记忆" : "记忆");
+  return map[item.kind] || "其他事实";
 }
 
 function seededRand(seedStr: string): () => number {
@@ -691,6 +693,7 @@ export const MemoryStarfield: React.FC<MemoryStarfieldProps> = ({
         if (showLabel && nodeAlpha > 0.3) {
           const shortLabel =
             n.item.fusion?.topic ||
+            (n.item.entities && n.item.entities[0]) ||
             n.item.keywords[0] ||
             n.item.summary.replace(/^【融合】/, "").slice(0, 12);
           ctx.font = `${n.clusterKey === "fused" || isSelected ? 600 : 500} 11.5px "Plus Jakarta Sans", "Noto Sans SC", sans-serif`;
@@ -905,12 +908,29 @@ export const MemoryStarfield: React.FC<MemoryStarfieldProps> = ({
             <span>{getKindLabel(hovered.item)}</span>
             <span>·</span>
             <span>{spaceNameMap.get(hovered.item.space_id) || hovered.item.space_id}</span>
-            <span>·</span>
-            <span>{hovered.item.source_agent}</span>
+            {hovered.item.curation_status_label && (
+              <>
+                <span>·</span>
+                <span style={{ color: hovered.item.curation_status === "pending_semantic" ? "#F5B041" : "#9BA8BF" }}>
+                  {hovered.item.curation_status_label}
+                </span>
+              </>
+            )}
           </div>
-          <div className="starfield-tooltip-body">{hovered.item.verbatim_quote || hovered.item.summary}</div>
+          <div className="starfield-tooltip-body">{hovered.item.summary || hovered.item.verbatim_quote}</div>
+          {hovered.item.keywords.length > 0 && (
+            <div className="starfield-tooltip-meta" style={{ marginTop: 8, marginBottom: 0 }}>
+              <span>{hovered.item.keywords.slice(0, 4).join(" · ")}</span>
+              {hovered.item.importance !== undefined && hovered.item.importance !== null && (
+                <>
+                  <span>·</span>
+                  <span className="mono">重要度 {Math.round(hovered.item.importance * 100)}%</span>
+                </>
+              )}
+            </div>
+          )}
           {hovered.item.fusion && hovered.item.fusion.sources.length > 0 && (
-            <div className="starfield-tooltip-meta" style={{ marginTop: 8, marginBottom: 0, color: "#5EEAD4" }}>
+            <div className="starfield-tooltip-meta" style={{ marginTop: 6, marginBottom: 0, color: "#5EEAD4" }}>
               <GitMerge size={12} />
               <span>融合自 {hovered.item.fusion.sources.length} 条原话记忆 · 点击查看完整谱系</span>
             </div>

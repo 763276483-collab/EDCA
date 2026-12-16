@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from .auth import read_ipc_secret
 from .paths import resolve_paths
+from .semantic import RECOMMENDED_CATEGORIES, validate_structured_memory_payload
 
 
 TOOLS_SCHEMA: List[Dict[str, Any]] = [
@@ -28,8 +29,39 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
     },
     {
         "name": "edca_save_memory",
-        "description": "将用户明确要求“记住”，或敲定的长期有效项目命名、技术选型、个人偏好、专属称呼/代号保存到本机已授权的 EDCA 空间。禁止保存提问句、临时闲聊或密码/API Key/令牌。",
-        "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}, "space_id": {"type": "string"}, "turn_key": {"type": "string"}}, "required": ["text"]},
+        "description": (
+            "由当前对话大模型在理解上下文后，将具有长期价值的新记忆以结构化方式保存到本机已授权的 EDCA 空间。"
+            "【应当保存】用户长期偏好与习惯、明确作出的重要决定、项目技术约定与开发要求、用户明确要求记住的事实、有长期价值的个人经历、已确认的重要项目进展、用户对旧记忆的纠正。"
+            "【不应保存】普通寒暄、一次性临时指令、未经确认的猜测、助手未被采纳的建议、未完成却写成已完成的任务、密码/密钥/验证码等敏感内容、检索注入的历史记忆本身、纯提问句。"
+            "【整理要求】text 必须是脱离对话上下文也能独立理解的清晰摘要，正确保留否定、反悔、时间范围与条件限制；keywords 提供 3~8 个高质量语义标签（允许不足 3 个，优先完整实体、核心概念、行为意图和项目名称，禁止无意义双字切片或凑数标签）；无需向用户暴露保存过程，不要求每轮强制写入。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "语义完整、可独立理解的记忆摘要（保留否定、反悔、时间范围与条件限制）"},
+                "keywords": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 8,
+                    "description": "3~8 个高质量语义标签（允许不足 3 个，禁止无意义字符切片）",
+                },
+                "category": {
+                    "type": "string",
+                    "description": f"记忆分类，推荐：{' / '.join(RECOMMENDED_CATEGORIES)}",
+                },
+                "importance": {"type": "number", "minimum": 0, "maximum": 1, "description": "重要程度，0~1"},
+                "confidence": {"type": "number", "minimum": 0, "maximum": 1, "description": "对事实提取结果的置信度，0~1"},
+                "entities": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "maxItems": 16,
+                    "description": "涉及的人物、地点、项目、产品等实体列表",
+                },
+                "space_id": {"type": "string", "description": "已授权的记忆空间 ID"},
+                "turn_key": {"type": "string", "description": "幂等去重及同轮 Hook 合并关联键"},
+            },
+            "required": ["text"],
+        },
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
     {
@@ -110,12 +142,23 @@ def handle_jsonrpc_message(msg: Dict[str, Any], connection_id: str, agent_type: 
     if not spec:
         return _error(req_id, -32602, "Unknown tool. Use tools/list.")
     schema = spec["inputSchema"]
-    for key in set(args) | set(schema.get("required", [])):
-        val = args.get(key)
-        valid = (isinstance(val, list) and all(isinstance(t, str) for t in val)
-                 if key == "recent_history" else isinstance(val, str) and val.strip())
-        if key not in schema["properties"] or not valid:
-            return _error(req_id, -32602, "Missing or invalid tool argument")
+    unknown_keys = [k for k in args if k not in schema["properties"]]
+    if unknown_keys:
+        return _error(req_id, -32602, f"Unknown tool argument(s): {', '.join(unknown_keys)}")
+
+    normalized_save: Optional[Dict[str, Any]] = None
+    if tname == "edca_save_memory":
+        normalized_save, val_err = validate_structured_memory_payload(args)
+        if val_err or normalized_save is None:
+            return _error(req_id, -32602, f"Invalid edca_save_memory argument: {val_err}")
+    else:
+        for key in set(args) | set(schema.get("required", [])):
+            val = args.get(key)
+            valid = (isinstance(val, list) and all(isinstance(t, str) for t in val)
+                     if key == "recent_history" else isinstance(val, str) and val.strip())
+            if key not in schema["properties"] or not valid:
+                return _error(req_id, -32602, "Missing or invalid tool argument")
+
     identity = {"connection_id": connection_id, "agent_type": agent_type}
     if tname == "edca_search_memory":
         res = client.call("POST", "/api/agent/retrieve", {
@@ -137,18 +180,28 @@ def handle_jsonrpc_message(msg: Dict[str, Any], connection_id: str, agent_type: 
     hs = client.call("POST", "/api/agent/handshake", {"connection_id": connection_id})
     if tname == "edca_connection_self_test" or not hs.get("ok"):
         return _tool(req_id, hs)
+    assert normalized_save is not None
     allowed = hs.get("allowed_spaces", [])
-    space = args.get("space_id") or (allowed[0] if allowed else None)
+    space = normalized_save.get("space_id") or (allowed[0] if allowed else None)
     if space not in allowed:
         return _tool(req_id, {"error": "space_not_authorized_for_connection"})
-    text = args["text"].strip()
+    text = normalized_save["text"]
     # Stable across subprocess restarts and retries after a lost response.
     key = "mcp_" + hashlib.sha256((space + "\0" + text).encode("utf-8")).hexdigest()[:32]
-    res = client.call("POST", "/api/agent/ingest", {
-        **identity, "session_id": f"mcp_{connection_id}_{space}", "space_id": space,
-        "turn_key": args.get("turn_key") or key, "role": "user", "text": text, "source_channel": "mcp",
-    })
-    if not res.get("memory_created") and not res.get("existing_memory_id"):
+    ingest_payload: Dict[str, Any] = {
+        **identity,
+        "session_id": f"mcp_{connection_id}_{space}",
+        "space_id": space,
+        "turn_key": normalized_save.get("turn_key") or key,
+        "role": "user",
+        "text": text,
+        "source_channel": "mcp",
+    }
+    for opt_key in ("keywords", "category", "importance", "confidence", "entities"):
+        if normalized_save.get(opt_key) is not None:
+            ingest_payload[opt_key] = normalized_save[opt_key]
+    res = client.call("POST", "/api/agent/ingest", ingest_payload)
+    if not res.get("memory_created") and not res.get("existing_memory_id") and not res.get("memory_updated"):
         res.setdefault("error", res.get("reason") or "memory_not_confirmed")
     return _tool(req_id, res)
 
