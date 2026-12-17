@@ -10,6 +10,7 @@ src-tauri/target/
 
 # Local runtime databases, backups & logs
 work/
+edca_recorder/private/
 *.db
 *.db-shm
 *.db-wal

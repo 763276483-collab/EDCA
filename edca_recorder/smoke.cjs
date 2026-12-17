@@ -1,0 +1,10 @@
+const f=require('fs'),p=require('path'),c=require('child_process'),a=require('assert/strict')
+const d=f.mkdtempSync(p.join(require('os').tmpdir(),'edca-test-')),r=p.join(d,'recorder.cjs'),dir=p.join(d,'.codex/sessions/2026/12/18'),file=p.join(dir,'rollout-test.jsonl')
+f.copyFileSync('trace.cjs',p.join(d,'trace.cjs'));f.copyFileSync('recorder.cjs',r);f.copyFileSync('core.cjs',p.join(d,'core.cjs'));f.mkdirSync(dir,{recursive:true})
+const msg=(role,text)=>JSON.stringify({timestamp:text,payload:{type:'message',role,phase:'final_answer',content:[{type:'input_text',text}]}})+'\n'
+f.writeFileSync(file,msg('user','old')+msg('assistant','old'))
+let child=c.spawn(process.execPath,[r,'watch'],{env:{...process.env,USERPROFILE:d,HOME:d},windowsHide:true})
+child.stderr.pipe(process.stderr)
+child.stdout.once('data',()=>{f.appendFileSync(file,msg('user','new')+msg('assistant','ok'))})
+setTimeout(()=>f.appendFileSync(file,msg('user','unfinished')),4200)
+setTimeout(()=>{child.kill();let db=p.join(d,'private'),rows=f.readFileSync(p.join(db,'events.jsonl'),'utf8').trim().split('\n');a.equal(rows.length,1);let t=JSON.parse(rows[0]);a.equal(t.query,'new');f.writeFileSync(p.join(db,'labels.jsonl'),JSON.stringify({id:t.id,should_save:0,should_search:1})+'\n');c.execFileSync(process.execPath,[r,'export']);let x=JSON.parse(f.readFileSync(p.join(db,'train.jsonl')));a.equal(x.should_search,1);a(!x.events);console.log('WATCH EXPORT PASS')},7200)

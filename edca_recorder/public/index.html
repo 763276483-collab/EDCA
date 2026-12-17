@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EDCA Recorder — 本地对话题目记录器</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">ER</div>
+        <div class="brand-text">
+          <h1>EDCA Recorder</h1>
+          <span class="subtitle">本地对话题目记录与标注工作台 · 127.0.0.1</span>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" role="tablist">
+        <button class="nav-tab active" data-tab="turns" id="tabBtnTurns">
+          已保存题目 <span class="badge-count" id="navTotalBadge">0</span>
+        </button>
+        <button class="nav-tab" data-tab="connect" id="tabBtnConnect">
+          接入其他 Agent（提示词）
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button class="status-pill" id="watcherToggleBtn" title="点击开启或暂停本机 Codex 日志自动监听">
+          <span class="dot" id="watcherDot"></span>
+          <span id="watcherText">Codex 监听中</span>
+        </button>
+        <button class="status-pill" id="autostartToggleBtn" title="开机静默后台启动（无黑框、不弹窗，随时打开前端查看）">
+          <span class="dot" id="autostartDot"></span>
+          <span id="autostartText">开机自启: 关</span>
+        </button>
+        <button class="btn btn-secondary" id="addTurnBtn">+ 手动录入</button>
+        <button class="btn btn-primary" id="exportBtn">导出训练集</button>
+        <button class="btn btn-icon" id="themeToggleBtn" title="切换浅色/深色主题">◐</button>
+      </div>
+    </header>
+
+    <!-- View 1: Saved Turns & Annotation -->
+    <main class="main-view" id="viewTurns">
+      <!-- Stats Strip -->
+      <section class="stats-bar">
+        <div class="stat-card">
+          <div class="stat-label">总题目数</div>
+          <div class="stat-value" id="statTotal">0</div>
+        </div>
+        <div class="stat-card stat-warn">
+          <div class="stat-label">待审核</div>
+          <div class="stat-value" id="statUnlabeled">0</div>
+        </div>
+        <div class="stat-card stat-ok">
+          <div class="stat-label">已标注</div>
+          <div class="stat-value" id="statLabeled">0</div>
+        </div>
+        <div class="stat-card stat-muted">
+          <div class="stat-label">已排除</div>
+          <div class="stat-value" id="statSkipped">0</div>
+        </div>
+        <div class="stat-card stat-accent">
+          <div class="stat-label">train.jsonl 条数</div>
+          <div class="stat-value" id="statExported">0</div>
+        </div>
+      </section>
+
+      <div id="traceStats"></div>
+      <section class="workspace">
+        <!-- Left: Filters & Turn List -->
+        <aside class="list-pane">
+          <div class="filter-bar">
+            <div class="pill-group" id="statusFilterGroup">
+              <button class="filter-pill active" data-filter="all">全部</button>
+              <button class="filter-pill" data-filter="unlabeled">待审核</button>
+              <button class="filter-pill" data-filter="labeled">已标注</button>
+              <button class="filter-pill" data-filter="skipped">已排除</button>
+            </div>
+            <div class="search-row">
+              <input type="text" id="searchInput" class="input" placeholder="搜索题目、前文、会话或候选..." />
+              <select id="agentFilter" class="select">
+                <option value="all">全部 Agent</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="turn-list" id="turnList">
+            <div class="empty-state">加载中...</div>
+          </div>
+        </aside>
+
+        <!-- Right: Detail & Labeling Panel -->
+        <section class="detail-pane" id="detailPane">
+          <div class="empty-detail" id="emptyDetail">
+            <div class="empty-icon">📝</div>
+            <h3>选择左侧题目查看详情与标注</h3>
+            <p>你可以查看每轮保存的用户提问、前文上下文、EDCA 调用记录，或前往「接入其他 Agent」复制提示词让其他 AI 自动把题目存进来。</p>
+            <div class="empty-actions">
+              <button class="btn btn-primary" id="emptyGoConnectBtn">去复制 Agent 接入提示词</button>
+              <button class="btn btn-secondary" id="emptyAddBtn">手动录入一条测试题目</button>
+            </div>
+          </div>
+
+          <div class="detail-content hidden" id="detailContent">
+            <div class="detail-header">
+              <div class="detail-meta-row">
+                <span class="agent-badge" id="detailAgent">codex</span>
+                <span class="meta-text" id="detailTime">-</span>
+                <span class="meta-code" id="detailId">-</span>
+                <span class="meta-text" id="detailSession">-</span>
+              </div>
+              <button class="btn btn-danger-ghost btn-sm" id="deleteTurnBtn">删除此题</button>
+            </div>
+
+            <div class="detail-scroll">
+              <!-- Context -->
+              <div class="card-block" id="contextBlock">
+                <div class="block-title" id="ctxTitle">最近上下文</div>
+                <div id="detailContext" class="context-list"></div>
+              </div>
+
+              <!-- User Query -->
+              <div class="card-block highlight-block">
+                <div class="block-title">当前题目（用户提问 Query）</div>
+                <div id="detailQuery" class="query-text"></div>
+              </div>
+
+              <!-- Assistant Reply -->
+              <div class="card-block hidden" id="assistantBlock">
+                <div class="block-title">Agent 最终回复摘要（仅供参考，不计入推理）</div>
+                <div id="detailAssistant" class="assistant-text"></div>
+              </div>
+
+              <!-- EDCA Events -->
+              <div class="card-block">
+                <div class="block-title">观测到的 EDCA 工具调用</div>
+                <div id="detailEvents" class="events-list"></div>
+              </div>
+
+              <!-- Annotation Workbench -->
+              <div class="card-block label-workbench">
+                <div class="block-title">人工标注 · 未填写的项目保持未知</div><div id="memoryLabel"></div>
+
+                <div class="label-row">
+                  <div class="label-name">
+                    <strong>应检索历史记忆</strong>
+                    <span>should_search</span>
+                  </div>
+                  <div class="tri-buttons" data-field="should_search">
+                    <button class="tri-btn" data-val="1">是 (1)</button>
+                    <button class="tri-btn" data-val="0">否 (0)</button>
+                    <button class="tri-btn" data-val="null">未知 (?)</button>
+                  </div>
+                </div>
+
+                <div class="label-row">
+                  <div class="label-name">
+                    <strong>应写入新记忆</strong>
+                    <span>should_save</span>
+                  </div>
+                  <div class="tri-buttons" data-field="should_save">
+                    <button class="tri-btn" data-val="1">是 (1)</button>
+                    <button class="tri-btn" data-val="0">否 (0)</button>
+                    <button class="tri-btn" data-val="null">未知 (?)</button>
+                  </div>
+                </div>
+
+                <div class="note-row">
+                  <input type="text" id="labelNoteInput" class="input" placeholder="可选备注（例如：低重合改写、属于闲聊、缺细节等）" />
+                </div>
+
+                <div class="label-actions">
+                  <button class="btn btn-primary" id="saveAndNextBtn">保存并下一题</button>
+                  <button class="btn btn-secondary" id="saveLabelBtn">仅保存</button>
+                  <button class="btn btn-warn-ghost" id="skipTurnBtn">排除此样本 (s)</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </section>
+    </main>
+
+    <!-- View 2: Connect Other Agents (Prompts) -->
+    <main class="main-view hidden" id="viewConnect">
+      <div class="connect-container">
+        <div class="connect-hero">
+          <div>
+            <h2>让其他 Agent 接入 EDCA Recorder</h2>
+            <p>把下面的提示词直接复制发给 Antigravity、Claude Code、Cursor、Codex、DeepSeek Harness、WorkBuddy 或任意本地 Agent，即可让它们自动把对话题目记录到这里。</p>
+          </div>
+          <button class="btn btn-primary" id="sendTestIngestBtn">发送一条测试题目验证连通</button>
+        </div>
+
+        <div class="env-info-grid">
+          <div class="env-item">
+            <span class="env-label">本地 HTTP 上报接口</span>
+            <code id="envApiUrl">http://127.0.0.1:47920/api/ingest</code>
+          </div>
+          <div class="env-item">
+            <span class="env-label">本地 MCP 脚本</span>
+            <code id="envMcpScript">-</code>
+          </div>
+          <div class="env-item">
+            <span class="env-label">本地数据目录（纯离线）</span>
+            <code id="envDataDir">-</code>
+          </div>
+        </div>
+
+        <div class="prompt-cards">
+          <article class="prompt-card">
+            <div class="prompt-card-header">
+              <div>
+                <span class="tag tag-primary">推荐</span>
+                <h3>方式一：MCP 自动接入提示词</h3>
+                <p>适合支持 MCP 的 Agent（Antigravity / Claude Code / Cursor / Codex / DeepSeek Harness / WorkBuddy）。复制发送给 Agent，它会自动配置并自检，即使关闭本窗口也能后台写入。</p>
+              </div>
+              <button class="btn btn-primary copy-btn" data-prompt="mcp">一键复制提示词</button>
+            </div>
+            <pre class="prompt-code" id="promptMcp">加载中...</pre>
+          </article>
+
+          <article class="prompt-card">
+            <div class="prompt-card-header">
+              <div>
+                <span class="tag tag-secondary">免配置</span>
+                <h3>方式二：本地 HTTP / 命令行上报提示词</h3>
+                <p>不想改 MCP 配置？直接把这段发给任意能运行命令或发 HTTP 请求的 Agent，立刻就能往本机 EDCA Recorder 推送题目。</p>
+              </div>
+              <button class="btn btn-secondary copy-btn" data-prompt="http">一键复制提示词</button>
+            </div>
+            <pre class="prompt-code" id="promptHttp">加载中...</pre>
+          </article>
+
+          <article class="prompt-card">
+            <div class="prompt-card-header">
+              <div>
+                <span class="tag tag-muted">全局规则</span>
+                <h3>方式三：一句话规则（粘贴到 Agent 的 Rules / System Prompt）</h3>
+                <p>接通后，把这句话放进 Agent 的长期规则文件里，它就会在每轮对话结束时顺手把题目存进来。</p>
+              </div>
+              <button class="btn btn-secondary copy-btn" data-prompt="rule">一键复制规则</button>
+            </div>
+            <pre class="prompt-code" id="promptRule">加载中...</pre>
+          </article>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Modal: Add Turn Manually -->
+  <div class="modal-backdrop hidden" id="addModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>手动录入一条题目</h3>
+        <button class="btn btn-icon" id="closeAddModalBtn">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span>来源 Agent</span>
+          <input type="text" id="newAgent" class="input" value="manual" placeholder="例如 antigravity / claude_code / manual" />
+        </label>
+        <label class="field">
+          <span>会话 ID（可选）</span>
+          <input type="text" id="newSession" class="input" placeholder="留空自动生成" />
+        </label>
+        <label class="field">
+          <span>用户提问（Query，必填）</span>
+          <textarea id="newQuery" class="textarea" rows="3" placeholder="输入这一轮的用户问题..."></textarea>
+        </label>
+        <label class="field">
+          <span>Agent 回复摘要（可选）</span>
+          <textarea id="newAssistant" class="textarea" rows="2" placeholder="可选，输入公开回复摘要..."></textarea>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="cancelAddModalBtn">取消</button>
+        <button class="btn btn-primary" id="submitAddTurnBtn">保存到题目库</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
