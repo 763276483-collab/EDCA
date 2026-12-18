@@ -54,7 +54,7 @@ export const FusionWorkbenchPage: React.FC<FusionWorkbenchPageProps> = ({
           <div>
             <h2 style={{ margin: 0, fontSize: 19, fontWeight: 600 }}>记忆融合工坊</h2>
             <div style={{ fontSize: 13, color: "var(--ink-secondary)", marginTop: 3 }}>
-              发现分散在不同 AI 客户端的同类线索，融合成可溯源的长期脉络，并随时回溯每一条原话依据。
+              把分散在不同 AI 客户端中关于同一主题的多条零散记忆，合并成一条带完整原话谱系的综合记忆，减少重复并提升检索准确度。
             </div>
           </div>
           <div className="tab-group" role="tablist">

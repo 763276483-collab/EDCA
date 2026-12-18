@@ -12,8 +12,8 @@ export const SessionsPage: React.FC<{ space: string; onCurate: (space: string, i
   return (
     <div className="edca-main">
       <div className="edca-topbar"><div className="search-row">
-        <input className="search-input" value={q} onChange={(e) => setQ(e.target.value)} placeholder="按原文关键词搜索已归档会话..." />
-        <button className="btn btn-primary" onClick={() => current && !current.excluded ? onCurate(current.space_id, activeSess!) : onCurate(space)}>大模型整理{current && !current.excluded ? "此会话" : "记忆"}</button>
+        <input className="search-input" value={q} onChange={(e) => setQ(e.target.value)} placeholder="按原话关键词搜索已归档的原始对话底稿..." />
+        <button className="btn btn-primary" onClick={() => current && !current.excluded ? onCurate(current.space_id, activeSess!) : onCurate(space)}>大模型离线整理{current && !current.excluded ? "此会话" : ""}</button>
       </div></div>
       <div style={{ display: "grid", gridTemplateColumns: "320px 1fr", flex: 1, overflow: "hidden" }}>
         <div style={{ borderRight: "1px solid var(--border-hairline)", overflowY: "auto", padding: 12 }}>

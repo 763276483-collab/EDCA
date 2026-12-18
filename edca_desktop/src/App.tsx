@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  ArrowLeft,
   Check,
   Edit3,
   GitMerge,
@@ -25,23 +26,40 @@ import { FusionModal } from "./components/FusionModal";
 import { FusionWorkbenchPage } from "./pages/FusionWorkbenchPage";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
 import { SessionsPage } from "./pages/SessionsPage";
-import { SettingsPage } from "./pages/SettingsPage";
+import { SettingsPage, SettingsToolKey } from "./pages/SettingsPage";
 import { CuratorPage } from "./pages/CuratorPage";
 import { ReCuratePage } from "./pages/ReCuratePage";
 
 const TOP_NAV = [
   ["starfield", "星海图谱"],
-  ["fusion", "融合工坊"],
-  ["sessions", "会话整理"],
   ["connections", "连接"],
   ["settings", "设置"],
 ] as const;
 
 type NavKey = (typeof TOP_NAV)[number][0];
 
+const SETTINGS_TOOL_META: Record<SettingsToolKey, { title: string; hint: string }> = {
+  fusion: {
+    title: "融合工坊",
+    hint: "把分散在不同 AI 中的同类记忆合并成一条带完整原话谱系的综合记忆。",
+  },
+  sessions: {
+    title: "已归档会话（原文底稿）",
+    hint: "查看已脱敏的原始对话全文，支持搜索原话、单句存记忆、排除或级联删除。",
+  },
+  curate: {
+    title: "大模型离线整理",
+    hint: "日常新对话已由 Agent 实时写入；此处用于将导入旧会话、漏记对话或外部粘贴内容交由大模型补提炼。",
+  },
+  recurate: {
+    title: "历史记忆批量重整",
+    hint: "批量重写旧记忆的语义关键词、九大分类与核心实体，支持差异预览与一键回滚。",
+  },
+};
+
 export const App: React.FC = () => {
   const [nav, setNav] = useState<NavKey>("starfield");
-  const [sessionSubTab, setSessionSubTab] = useState<"sessions" | "curate" | "recurate">("sessions");
+  const [settingsTool, setSettingsTool] = useState<SettingsToolKey | null>(null);
   const [initialSession, setInitialSession] = useState<string | undefined>(undefined);
 
   const [health, setHealth] = useState<any>(null);
@@ -303,8 +321,9 @@ export const App: React.FC = () => {
               className={`obs-nav-link ${nav === key ? "active" : ""}`}
               onClick={() => {
                 setNav(key);
+                if (key === "settings") setSettingsTool(null);
                 setDeleteTarget(null);
-                if (key === "starfield" || key === "fusion") {
+                if (key === "starfield") {
                   void refreshGraph();
                 }
               }}
@@ -314,7 +333,14 @@ export const App: React.FC = () => {
           ))}
         </nav>
 
-        <div className="obs-topbar-action">
+        <div className="obs-topbar-action" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <span
+            className="obs-status-badge"
+            title={health?.is_paused ? "已暂停写入新记忆，可随时恢复" : "本机 127.0.0.1 记忆服务正常运行中"}
+          >
+            <span className={`obs-status-dot ${health?.is_paused ? "paused" : ""}`} />
+            {health?.is_paused ? "已暂停记录" : "本机运行中"}
+          </span>
           <button
             className="btn btn-primary"
             style={{ height: 34, fontSize: 13 }}
@@ -378,7 +404,7 @@ export const App: React.FC = () => {
                       style={{ width: "100%", paddingLeft: 32, height: 36 }}
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
-                      placeholder="搜一句话、线索或人名..."
+                      placeholder="搜索记忆内容、关键词、人名或项目..."
                     />
                   </div>
                 </div>
@@ -510,7 +536,7 @@ export const App: React.FC = () => {
                             </div>
                           ) : (
                             <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                              暂未生成语义标签，可点击右上角「编辑标签」或前往「会话整理 → 历史重整」。
+                              暂未生成语义标签，可点击右上角「编辑标签」，或前往「设置 → 历史记忆批量重整」。
                             </div>
                           )
                         ) : (
@@ -944,108 +970,133 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {/* VIEW 2: Memory Fusion Workbench */}
-        {nav === "fusion" && (
-          <FusionWorkbenchPage
-            nodes={nodes}
-            suggestions={suggestions}
-            spaces={spaces}
-            onOpenFusionModal={openFusionModal}
-            onJumpToStar={handleJumpToStar}
-          />
-        )}
-
-        {/* VIEW 3: Sessions & LLM Curation */}
-        {nav === "sessions" && (
-          <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, overflow: "hidden" }}>
-            <div
-              style={{
-                padding: "10px 28px",
-                background: "var(--bg-panel)",
-                borderBottom: "1px solid var(--border-hairline)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 12,
-              }}
-            >
-              <div className="tab-group">
-                <button
-                  className={`tab-btn ${sessionSubTab === "sessions" ? "active" : ""}`}
-                  onClick={() => setSessionSubTab("sessions")}
-                >
-                  已归档会话
-                </button>
-                <button
-                  className={`tab-btn ${sessionSubTab === "curate" ? "active" : ""}`}
-                  onClick={() => setSessionSubTab("curate")}
-                >
-                  大模型整理
-                </button>
-                <button
-                  className={`tab-btn ${sessionSubTab === "recurate" ? "active" : ""}`}
-                  onClick={() => setSessionSubTab("recurate")}
-                >
-                  历史重整
-                </button>
-              </div>
-              <select
-                className="space-select"
-                style={{ width: 180, height: 32 }}
-                value={activeSpace}
-                onChange={(e) => setActiveSpace(e.target.value)}
-                disabled={sessionSubTab !== "sessions"}
-              >
-                <option value="all">全部空间</option>
-                {spaces.map((s) => (
-                  <option key={s.space_id} value={s.space_id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-            {sessionSubTab === "sessions" ? (
-              <SessionsPage
-                key={activeSpace}
-                space={activeSpace}
-                onCurate={(space, id) => {
-                  setActiveSpace(space);
-                  setInitialSession(id);
-                  setSessionSubTab("curate");
-                }}
-              />
-            ) : sessionSubTab === "curate" ? (
-              <CuratorPage
-                key={health?.active_db_mode}
-                initialSession={initialSession}
-                activeSpace={activeSpace}
-                paused={!!(health?.is_paused || health?.private_mode)}
-                spaces={spaces}
-                onSaved={(space) => {
-                  setActiveSpace(space);
-                  setInitialSession(undefined);
-                }}
-                onOpen={() => {
-                  setNav("starfield");
-                  void refreshGraph();
-                }}
-              />
-            ) : (
-              <ReCuratePage
-                spaces={spaces}
-                activeSpace={activeSpace}
-                paused={!!(health?.is_paused || health?.private_mode)}
-                onApplied={() => void refreshGraph()}
-              />
-            )}
-          </div>
-        )}
-
-        {/* VIEW 4: Connections */}
+        {/* VIEW 2: Connections */}
         {nav === "connections" && <ConnectionsPage />}
 
-        {/* VIEW 5: Settings */}
-        {nav === "settings" && <SettingsPage onThemeChange={applyTheme} />}
+        {/* VIEW 3: Settings Hub & Nested Maintenance Tools */}
+        {nav === "settings" &&
+          (settingsTool === null ? (
+            <SettingsPage
+              onThemeChange={applyTheme}
+              fusionSuggestionCount={suggestions.length}
+              totalMemoriesCount={nodes.length}
+              onOpenTool={(tool) => {
+                setSettingsTool(tool);
+                if (tool === "fusion") void refreshGraph();
+              }}
+            />
+          ) : (
+            <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, overflow: "hidden" }}>
+              <div className="settings-subview-bar">
+                <div className="settings-subview-left">
+                  <button
+                    className="btn"
+                    style={{ height: 32, padding: "0 11px", fontSize: 12.5 }}
+                    onClick={() => {
+                      setSettingsTool(null);
+                      setInitialSession(undefined);
+                    }}
+                  >
+                    <ArrowLeft size={14} />
+                    返回设置
+                  </button>
+                  <div className="settings-subview-meta">
+                    <span className="settings-subview-title">{SETTINGS_TOOL_META[settingsTool].title}</span>
+                    <span className="settings-subview-hint">{SETTINGS_TOOL_META[settingsTool].hint}</span>
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <div className="tab-group">
+                    {(
+                      [
+                        ["fusion", "融合工坊"],
+                        ["sessions", "已归档会话"],
+                        ["curate", "大模型离线整理"],
+                        ["recurate", "历史批量重整"],
+                      ] as const
+                    ).map(([k, lbl]) => (
+                      <button
+                        key={k}
+                        className={`tab-btn ${settingsTool === k ? "active" : ""}`}
+                        onClick={() => {
+                          setSettingsTool(k);
+                          if (k === "fusion") void refreshGraph();
+                        }}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                  {settingsTool === "sessions" && (
+                    <select
+                      className="space-select"
+                      style={{ width: 150, height: 32 }}
+                      value={activeSpace}
+                      onChange={(e) => setActiveSpace(e.target.value)}
+                    >
+                      <option value="all">全部空间</option>
+                      {spaces.map((s) => (
+                        <option key={s.space_id} value={s.space_id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              </div>
+
+              {settingsTool === "fusion" && (
+                <FusionWorkbenchPage
+                  nodes={nodes}
+                  suggestions={suggestions}
+                  spaces={spaces}
+                  onOpenFusionModal={openFusionModal}
+                  onJumpToStar={handleJumpToStar}
+                />
+              )}
+
+              {settingsTool === "sessions" && (
+                <SessionsPage
+                  key={activeSpace}
+                  space={activeSpace}
+                  onCurate={(space, id) => {
+                    setActiveSpace(space);
+                    setInitialSession(id);
+                    setSettingsTool("curate");
+                  }}
+                />
+              )}
+
+              {settingsTool === "curate" && (
+                <CuratorPage
+                  key={health?.active_db_mode}
+                  initialSession={initialSession}
+                  activeSpace={activeSpace}
+                  paused={!!(health?.is_paused || health?.private_mode)}
+                  spaces={spaces}
+                  onSaved={(space) => {
+                    setActiveSpace(space);
+                    setInitialSession(undefined);
+                  }}
+                  onOpen={() => {
+                    setSettingsTool(null);
+                    setNav("starfield");
+                    void refreshGraph();
+                  }}
+                />
+              )}
+
+              {settingsTool === "recurate" && (
+                <ReCuratePage
+                  spaces={spaces}
+                  activeSpace={activeSpace}
+                  paused={!!(health?.is_paused || health?.private_mode)}
+                  onApplied={() => void refreshGraph()}
+                />
+              )}
+            </div>
+          ))}
       </div>
 
       {/* Memory Fusion Modal */}
@@ -1075,7 +1126,7 @@ export const App: React.FC = () => {
               <div>
                 <strong style={{ fontSize: 16.5 }}>记录一条新记忆</strong>
                 <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 3 }}>
-                  保存后将自动提取语义线索，并点亮在星海图谱中建立关联。
+                  保存后将生成本机语义向量并在星海图谱中建立关联，可供所有已授权 AI 跨端检索。
                 </div>
               </div>
               <button className="modal-close-btn" aria-label="关闭" onClick={() => setShowAddModal(false)}>

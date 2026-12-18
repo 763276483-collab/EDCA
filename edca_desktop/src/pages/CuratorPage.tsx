@@ -116,7 +116,7 @@ export function CuratorPage({ spaces, activeSpace, initialSession, paused, onSav
 
   return <main className="edca-main curator">
     <header className="curator-head">
-      <div className="cr-row"><Sparkles size={19} /><h1>历史记忆整理</h1></div>
+      <div className="cr-row"><Sparkles size={19} /><h1>大模型离线整理</h1></div>
       <div className="cr-steps">{steps.map((step, i) => <React.Fragment key={step}>
         {i > 0 && <ChevronRight size={14} />}
         <span aria-current={i === stage ? "step" : undefined} className={i <= stage ? "reached" : ""}>
@@ -134,7 +134,7 @@ export function CuratorPage({ spaces, activeSpace, initialSession, paused, onSav
             <button className="btn btn-primary" onClick={onOpen}>查看记忆 <ArrowRight size={15}/></button></div>
         </div> : !packet ? <>
           <div className="cr-between">
-            <div><h2>这次整理哪些对话？</h2><p>每次只处理一个空间。选择同一话题的完整对话，方便核对前后变化。</p></div>
+            <div><h2>这次离线整理哪些对话？</h2><p>日常新对话会由当前 Agent 自动写入；这里用于补挖导入的旧会话、漏记长对话或外部粘贴文本（每次处理一个空间，未确认前绝不入库）。</p></div>
             <label className="cr-row">记忆空间
               <select aria-label="整理空间" value={space} onChange={e => { reset(); setSessions([]); setSpace(e.target.value); }}>
                 {options.map(s => <option key={s.space_id} value={s.space_id}>{s.name}</option>)}
