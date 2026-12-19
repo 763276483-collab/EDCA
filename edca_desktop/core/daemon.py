@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
+from .adapters.auto_connect import one_click_connect_agent, one_click_disconnect_agent, scan_local_agents
 from .adapters.config_patcher import apply_config_patch, preview_config_patch, rollback_config_patch
 from .adapters.registry import AGENT_CATALOG, generate_copy_prompt_for_agent, generate_minimal_mcp_snippet, get_agent_spec
 from .auth import PairingManager, load_or_create_ipc_secret, verify_token
@@ -499,6 +500,54 @@ class EDCACoreApp:
             return (200, preview_config_patch(Path(body["target_path"]).expanduser(), generate_minimal_mcp_snippet(body["agent_type"], body.get("bridge_path", "edca-bridge.exe"), body["connection_id"])))
         if method == "POST" and path == "/api/connections/config-apply":
             return (200, apply_config_patch(Path(body["target_path"]).expanduser(), generate_minimal_mcp_snippet(body["agent_type"], body.get("bridge_path", "edca-bridge.exe"), body["connection_id"]), self.paths.backups_dir))
+        if method in ("GET", "POST") and path == "/api/connections/scan-local":
+            return (200, scan_local_agents(self.active_db))
+        if method == "POST" and path == "/api/connections/one-click-connect":
+            import sys as _sys
+            at = str(body.get("agent_type") or "")
+            if not at:
+                return (400, {"ok": False, "error": "missing agent_type"})
+            spaces = list(body.get("allowed_spaces") or ["personal"])
+            write_rules = bool(body.get("write_rules", True))
+            return one_click_connect_agent(
+                agent_type=at,
+                active_db=self.active_db,
+                backups_dir=self.paths.backups_dir,
+                allowed_spaces=spaces,
+                app_root=str(_APP_ROOT.resolve()),
+                data_dir=str(self.paths.root_data_dir.resolve()),
+                python_exe=_sys.executable,
+                write_rules=write_rules,
+            )
+        if method == "POST" and path == "/api/connections/connect-all-detected":
+            import sys as _sys
+            scan = scan_local_agents(self.active_db)
+            spaces = list(body.get("allowed_spaces") or ["personal"])
+            write_rules = bool(body.get("write_rules", True))
+            targets = [a for a in scan["agents"] if a["detected"] and a["auto_connect_supported"] and not a["is_connected"]]
+            results = []
+            ok_count = 0
+            for item in targets:
+                code, res = one_click_connect_agent(
+                    agent_type=item["agent_type"],
+                    active_db=self.active_db,
+                    backups_dir=self.paths.backups_dir,
+                    allowed_spaces=spaces,
+                    app_root=str(_APP_ROOT.resolve()),
+                    data_dir=str(self.paths.root_data_dir.resolve()),
+                    python_exe=_sys.executable,
+                    write_rules=write_rules,
+                )
+                results.append({"agent_type": item["agent_type"], "display_name": item["display_name"], "status_code": code, **res})
+                if code == 200 and res.get("ok"):
+                    ok_count += 1
+            return (200, {"ok": True, "attempted": len(targets), "connected": ok_count, "results": results})
+        if method == "POST" and path == "/api/connections/one-click-disconnect":
+            cid = str(body.get("connection_id") or "")
+            at = str(body.get("agent_type") or "")
+            if cid == self.remote_mcp.status().get("connection_id"):
+                self.remote_mcp.revoke_all_credentials()
+            return (200, one_click_disconnect_agent(at, cid, self.active_db, remove_config=bool(body.get("remove_config", True))))
         if method == "POST" and path == "/api/connections/disconnect":
             if body.get("connection_id") == self.remote_mcp.status().get("connection_id"):
                 self.remote_mcp.revoke_all_credentials()

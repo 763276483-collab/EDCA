@@ -45,11 +45,47 @@ export const ConnectionsPage: React.FC = () => {
   const [bulkImporting, setBulkImporting] = useState(false);
   const [bulkMsg, setBulkMsg] = useState<string>("");
 
+  // Auto-scan & One-Click Connect state
+  const [scanMap, setScanMap] = useState<Record<string, any>>({});
+  const [scanningLocal, setScanningLocal] = useState(false);
+  const [connectingAgent, setConnectingAgent] = useState<string | null>(null);
+  const [connectingAll, setConnectingAll] = useState(false);
+  const [autoMsg, setAutoMsg] = useState<{ kind: "ok" | "warn" | "err"; text: string } | null>(null);
+  const [autoSummary, setAutoSummary] = useState<{ detected: number; ready: number; connected: number } | null>(null);
+
   // Remote Streamable HTTP MCP (ChatGPT) state
   const [remoteStatus, setRemoteStatus] = useState<any>(null);
   const [publicUrlInput, setPublicUrlInput] = useState<string>("");
   const [remoteBusy, setRemoteBusy] = useState(false);
   const [remoteNotice, setRemoteNotice] = useState<string>("");
+
+  const runLocalScan = async (silent = false) => {
+    setScanningLocal(true);
+    if (!silent) setAutoMsg(null);
+    try {
+      const res = await edcaApi.scanLocalAgents();
+      const map: Record<string, any> = {};
+      for (const a of res.agents || []) map[a.agent_type] = a;
+      setScanMap(map);
+      setAutoSummary({
+        detected: res.detected_count,
+        ready: res.auto_ready_count,
+        connected: res.connected_count,
+      });
+      if (!silent) {
+        setAutoMsg({
+          kind: "ok",
+          text: `扫描完成：本机检测到 ${res.detected_count} 个 Agent，其中 ${res.auto_ready_count} 个尚未接入，可点击「一键连接」。`,
+        });
+      }
+    } catch (err) {
+      if (!silent) {
+        setAutoMsg({ kind: "err", text: `扫描失败：${String(err)}` });
+      }
+    } finally {
+      setScanningLocal(false);
+    }
+  };
 
   const reload = async () => {
     const [catRes, spRes, rmRes] = await Promise.all([
@@ -65,6 +101,63 @@ export const ConnectionsPage: React.FC = () => {
       if (!publicUrlInput && rmRes.public_base_url) {
         setPublicUrlInput(rmRes.public_base_url);
       }
+    }
+    await runLocalScan(true);
+  };
+
+  const handleOneClickConnect = async (spec: AgentCatalogSpec) => {
+    setConnectingAgent(spec.agent_type);
+    setAutoMsg(null);
+    try {
+      const res = await edcaApi.oneClickConnect({
+        agent_type: spec.agent_type,
+        allowed_spaces: ["personal"],
+        write_rules: true,
+      });
+      if (res.ok) {
+        const cfgPath = res.config_patch?.target_path || "";
+        const ruleNote = res.rule_patch?.written
+          ? `，并已同步写入记忆规则`
+          : res.rule_patch?.skipped
+          ? `（已保留现有规则未覆盖）`
+          : "";
+        const manualNote = res.config_patch?.note ? ` ${res.config_patch.note}` : "";
+        setAutoMsg({
+          kind: "ok",
+          text: `已一键连接 ${spec.display_name}！写入配置：${cfgPath}${ruleNote}（原配置已自动备份）。${manualNote} ${res.restart_required || ""}`,
+        });
+        await reload();
+      } else {
+        setAutoMsg({ kind: "warn", text: res.error || "该客户端暂不支持一键接入，请点击「提示词」手动配置。" });
+      }
+    } catch (err) {
+      setAutoMsg({ kind: "err", text: `一键连接 ${spec.display_name} 失败：${String(err)}` });
+    } finally {
+      setConnectingAgent(null);
+    }
+  };
+
+  const handleConnectAllDetected = async () => {
+    setConnectingAll(true);
+    setAutoMsg(null);
+    try {
+      const res = await edcaApi.connectAllDetected({ allowed_spaces: ["personal"], write_rules: true });
+      const names = (res.results || [])
+        .filter((r: any) => r.ok)
+        .map((r: any) => r.display_name)
+        .join("、");
+      setAutoMsg({
+        kind: res.connected > 0 ? "ok" : "warn",
+        text:
+          res.attempted === 0
+            ? "当前没有需要新接入的本机 Agent。"
+            : `一键连接完成：成功 ${res.connected} / ${res.attempted} 个（${names || "无"}）。原配置均已自动备份，重启对应客户端即可生效。`,
+      });
+      await reload();
+    } catch (err) {
+      setAutoMsg({ kind: "err", text: `批量一键连接失败：${String(err)}` });
+    } finally {
+      setConnectingAll(false);
     }
   };
 
@@ -231,25 +324,76 @@ export const ConnectionsPage: React.FC = () => {
     ["auto_inject_context", "自动供上下文"],
   ];
 
+  const readyCount = autoSummary?.ready ?? catalog.filter((s) => {
+    const sc = scanMap[s.agent_type];
+    return sc?.detected && sc?.auto_connect_supported && !sc?.is_connected;
+  }).length;
+
+  const sortedCatalog = [...catalog].sort((a, b) => {
+    const rank = (spec: AgentCatalogSpec) => {
+      const conn = connByType.get(spec.agent_type);
+      const isConn = conn?.status === "connected" && conn?.authorized;
+      const sc = scanMap[spec.agent_type];
+      if (sc?.detected && sc?.auto_connect_supported && !isConn) return 0; // Detected & ready to 1-click connect first!
+      if (isConn) return 1;
+      if (sc?.detected) return 2;
+      if (spec.agent_type === "chatgpt_web") return 3;
+      return 4;
+    };
+    return rank(a) - rank(b);
+  });
+
   return (
     <div className="edca-main">
       <div className="edca-topbar">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           <div>
-            <h2 style={{ margin: 0, fontSize: 18 }}>连接与客户端能力</h2>
-            <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-              点击任意客户端右侧「连接」即可弹出专属提示词；已连接的 Agent 可一键「读取以往记忆」导入本机历史对话与记忆文件。
+            <h2 style={{ margin: 0, fontSize: 18 }}>自动扫描与一键连接</h2>
+            <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+              EDCA 会自动扫描本机已安装的 AI 客户端并直接合并写入配置（修改前自动备份，保留你原有的其他 MCP/规则），无需再手动复制提示词。
+              {autoSummary && (
+                <span style={{ marginLeft: 8, color: "var(--accent)" }}>
+                  已检测 {autoSummary.detected} 个 · 待直连 {autoSummary.ready} 个 · 已连接 {autoSummary.connected} 个
+                </span>
+              )}
             </div>
           </div>
-          <button
-            className="btn btn-primary"
-            disabled={connectedCount === 0 || bulkImporting}
-            title={connectedCount === 0 ? "请先连接至少一个 Agent" : "自动扫描所有已连接 Agent 的本机历史并去重导入"}
-            onClick={handleBulkImportAll}
-          >
-            {bulkImporting ? "正在批量读取..." : `批量读取已连接 Agent 以往记忆 (${connectedCount})`}
-          </button>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <button className="btn" disabled={scanningLocal} onClick={() => runLocalScan(false)}>
+              {scanningLocal ? "正在扫描…" : "扫描本机 Agent"}
+            </button>
+            <button
+              className="btn btn-primary"
+              disabled={readyCount === 0 || connectingAll}
+              onClick={handleConnectAllDetected}
+              title={readyCount === 0 ? "本机暂无待连接的已检测 Agent" : "自动备份原配置并一键接入全部已检测到的本机 Agent"}
+            >
+              {connectingAll ? "正在一键连接…" : `一键连接全部 (${readyCount})`}
+            </button>
+            <button
+              className="btn"
+              disabled={connectedCount === 0 || bulkImporting}
+              title={connectedCount === 0 ? "请先连接至少一个 Agent" : "自动扫描所有已连接 Agent 的本机历史并去重导入"}
+              onClick={handleBulkImportAll}
+            >
+              {bulkImporting ? "正在读取…" : `读取以往记忆 (${connectedCount})`}
+            </button>
+          </div>
         </div>
+        {autoMsg && (
+          <div
+            style={{
+              fontSize: 12.5,
+              color: autoMsg.kind === "err" ? "var(--status-err)" : autoMsg.kind === "warn" ? "var(--status-warn)" : "var(--status-ok)",
+              background: autoMsg.kind === "err" ? "var(--status-err-bg)" : autoMsg.kind === "warn" ? "var(--status-warn-bg)" : "var(--status-ok-bg)",
+              padding: "9px 13px",
+              borderRadius: 10,
+              border: "1px solid rgba(255,255,255,0.08)",
+            }}
+          >
+            {autoMsg.text}
+          </div>
+        )}
         {bulkMsg && (
           <div style={{ fontSize: 12, color: "var(--status-ok)", background: "var(--status-ok-bg)", padding: "8px 12px", borderRadius: 8 }}>
             {bulkMsg}
@@ -258,19 +402,38 @@ export const ConnectionsPage: React.FC = () => {
       </div>
 
       <div className="timeline-scroll">
-        {catalog.map((spec) => {
+        {sortedCatalog.map((spec) => {
           const conn = connByType.get(spec.agent_type);
           const isConnected = conn?.status === "connected" && conn?.authorized;
+          const sc = scanMap[spec.agent_type];
+          const canOneClick = Boolean(sc?.auto_connect_supported);
+          const isDetected = Boolean(sc?.detected);
+          const isBusy = connectingAgent === spec.agent_type;
           const caps = conn?.capabilities || spec.default_capabilities;
           return (
             <div key={spec.agent_type} className="agent-row">
               <div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <strong>{spec.display_name}</strong>
                   <span className="mono" style={{ color: "var(--ink-muted)" }}>{spec.category}</span>
                   {isConnected && <span className="status-pill ok">已连接</span>}
+                  {!isConnected && isDetected && canOneClick && (
+                    <span className="status-pill warn">已检测到 · 可一键连接</span>
+                  )}
+                  {!canOneClick && (
+                    <span className="status-pill" style={{ color: "var(--ink-muted)" }}>网页端 / 远程接入</span>
+                  )}
                 </div>
-                <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 4 }}>{spec.notes}</div>
+                <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 4 }}>
+                  {sc?.detect_reason ? `${sc.detect_reason} · ` : ""}
+                  {spec.notes}
+                </div>
+                {sc?.config_path && (
+                  <div className="mono" style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 3 }}>
+                    配置：{sc.config_path}
+                    {sc.config_has_edca ? "（已写入 edca-memory）" : ""}
+                  </div>
+                )}
                 {spec.history_retention_warning && (
                   <div style={{ fontSize: 12, color: "var(--status-warn)", marginTop: 4 }}>
                     提示：{spec.history_retention_warning}
@@ -291,19 +454,47 @@ export const ConnectionsPage: React.FC = () => {
                 })}
               </div>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                <button className="btn btn-primary" onClick={() => openWizard(spec)}>
-                  {conn ? "管理 / 提示词" : "连接"}
-                </button>
-                {isConnected && (
+                {canOneClick && !isConnected && (
+                  <button
+                    className="btn btn-primary"
+                    disabled={isBusy}
+                    onClick={() => handleOneClickConnect(spec)}
+                  >
+                    {isBusy ? "连接中…" : "一键连接"}
+                  </button>
+                )}
+                {!canOneClick && (
+                  <button className="btn btn-primary" onClick={() => openWizard(spec)}>
+                    {conn ? "管理远程连接" : "网页端向导"}
+                  </button>
+                )}
+                {canOneClick && isConnected && (
                   <button className="btn" onClick={() => openHistoryModal(spec)}>
                     读取以往记忆
+                  </button>
+                )}
+                {canOneClick && (
+                  <button className="btn btn-ghost" style={{ fontSize: 12 }} onClick={() => openWizard(spec)}>
+                    提示词/详情
                   </button>
                 )}
                 {conn && (
                   <button
                     className="btn"
                     onClick={async () => {
-                      await edcaApi.disconnect({ connection_id: conn.connection_id });
+                      if (canOneClick) {
+                        const r = await edcaApi.oneClickDisconnect({
+                          agent_type: spec.agent_type,
+                          connection_id: conn.connection_id,
+                          remove_config: true,
+                        });
+                        setAutoMsg({
+                          kind: "ok",
+                          text: `已断开 ${spec.display_name}${r.config_rollback?.rolled_back ? "，并已从配置文件安全移除 edca-memory 条目" : ""}。`,
+                        });
+                      } else {
+                        await edcaApi.disconnect({ connection_id: conn.connection_id });
+                      }
                       await reload();
                     }}
                   >

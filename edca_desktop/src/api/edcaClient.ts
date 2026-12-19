@@ -460,6 +460,35 @@ export const edcaApi = {
   }) => req<any>("POST", "/api/connections/history/import", payload),
   importAllConnectedHistory: (payload: { space_id?: string; max_files?: number; max_turns?: number } = {}) =>
     req<any>("POST", "/api/connections/history/import-all", payload),
+  scanLocalAgents: () =>
+    req<{
+      ok: boolean;
+      agents: Array<{
+        agent_type: string;
+        display_name: string;
+        category: string;
+        detected: boolean;
+        detect_reason: string;
+        auto_connect_supported: boolean;
+        config_path: string | null;
+        config_format: string;
+        config_has_edca: boolean;
+        rule_path: string | null;
+        rule_has_edca: boolean;
+        is_connected: boolean;
+        connection_id: string;
+      }>;
+      detected_count: number;
+      auto_ready_count: number;
+      connected_count: number;
+      scanned_at: string;
+    }>("POST", "/api/connections/scan-local", {}),
+  oneClickConnect: (payload: { agent_type: string; allowed_spaces?: string[]; write_rules?: boolean }) =>
+    req<any>("POST", "/api/connections/one-click-connect", payload),
+  connectAllDetected: (payload: { allowed_spaces?: string[]; write_rules?: boolean } = {}) =>
+    req<any>("POST", "/api/connections/connect-all-detected", payload),
+  oneClickDisconnect: (payload: { agent_type: string; connection_id: string; remove_config?: boolean }) =>
+    req<any>("POST", "/api/connections/one-click-disconnect", payload),
   remoteMcpStatus: () => req<any>("GET", "/api/remote-mcp/status"),
   remoteMcpStart: (payload: { port?: number; public_url?: string } = {}) => req<any>("POST", "/api/remote-mcp/start", payload),
   remoteMcpStop: () => req<any>("POST", "/api/remote-mcp/stop", {}),
