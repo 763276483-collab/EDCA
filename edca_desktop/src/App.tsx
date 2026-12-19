@@ -5,6 +5,7 @@ import {
   Edit3,
   GitMerge,
   Layers,
+  PanelRightClose,
   Pin,
   Plus,
   Search,
@@ -75,7 +76,8 @@ export const App: React.FC = () => {
   const [suggestions, setSuggestions] = useState<FusionSuggestion[]>([]);
   const [selected, setSelected] = useState<MemoryItem | null>(null);
 
-  // Inspector panel state
+  // Inspector panel state (collapsed by default for full-screen starfield!)
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<"detail" | "list" | "suggestions">("detail");
   const [listFilter, setListFilter] = useState<"all" | "fused" | "pinned" | "pending_semantic" | "pending_confirm">("all");
   const [showWhy, setShowWhy] = useState(false);
@@ -126,8 +128,8 @@ export const App: React.FC = () => {
       setSuggestions(g.suggestions);
       if (g.spaces.length > 0) setSpaces(g.spaces);
       setSelected((prev) => {
-        if (!prev) return g.nodes[0] || null;
-        return g.nodes.find((n) => n.memory_id === prev.memory_id) || g.nodes[0] || null;
+        if (!prev) return null;
+        return g.nodes.find((n) => n.memory_id === prev.memory_id) || null;
       });
     },
     [activeSpace, query]
@@ -358,7 +360,7 @@ export const App: React.FC = () => {
       <div className="obs-workspace">
         {/* VIEW 1: Neural Memory Starfield & Observatory Inspector */}
         {nav === "starfield" && (
-          <div className="starfield-layout">
+          <div className={`starfield-layout ${inspectorOpen ? "inspector-open" : "inspector-collapsed"}`}>
             <MemoryStarfield
               nodes={nodes}
               edges={edges}
@@ -369,22 +371,36 @@ export const App: React.FC = () => {
               fusionPickMode={fusionPickMode}
               recentFusedId={recentFusedId}
               searchQuery={query}
+              inspectorOpen={inspectorOpen}
+              onToggleInspector={() => {
+                setInspectorOpen((prev) => {
+                  const next = !prev;
+                  if (next && !selected) setInspectorTab("list");
+                  return next;
+                });
+              }}
               onSelectNode={(node) => {
                 setSelected(node);
                 setInspectorTab("detail");
+                setInspectorOpen(true);
                 setShowWhy(false);
                 setRevising(false);
                 setEditingMeta(false);
                 setDeleteTarget(null);
               }}
+              onClearSelection={() => setSelected(null)}
               onToggleFusionPick={toggleFusionPick}
               onSetFusionPickMode={setFusionPickMode}
               onOpenFusionModal={openFusionModal}
               onClearFusionDraft={() => setFusionDraftIds([])}
             />
 
-            {/* Right Observatory Inspector */}
-            <aside className="obs-inspector" aria-label="记忆检验与融合面板">
+            {/* Right Observatory Inspector (collapsible Liquid Glass drawer) */}
+            <aside
+              className={`obs-inspector ${inspectorOpen ? "open" : "collapsed"}`}
+              aria-label="记忆检验与融合面板"
+              aria-hidden={!inspectorOpen}
+            >
               <div className="obs-inspector-head">
                 <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                   <div style={{ position: "relative", flex: 1, minWidth: 0 }}>
@@ -407,6 +423,15 @@ export const App: React.FC = () => {
                       placeholder="搜索记忆内容、关键词、人名或项目..."
                     />
                   </div>
+                  <button
+                    className="btn btn-ghost"
+                    style={{ width: 34, height: 34, padding: 0, flexShrink: 0 }}
+                    onClick={() => setInspectorOpen(false)}
+                    title="收起面板，回到全屏星空"
+                    aria-label="收起记忆列表面板"
+                  >
+                    <PanelRightClose size={16} />
+                  </button>
                 </div>
 
                 <div style={{ display: "flex", gap: 8, alignItems: "center" }}>

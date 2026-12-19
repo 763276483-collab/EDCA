@@ -1,6 +1,6 @@
 # EDCA Desktop v0.9
 
-> **EDCA — Your memory belongs to you, no matter which AI you choose.**
+> **EDCA (`Evidence-Driven Context Architecture`) — Your memory belongs to you, no matter which AI you choose.**
 
 **EDCA Desktop** is a **local-first, privacy-preserving, cross-agent long-term memory system**.  
 When you switch daily between **Antigravity, Codex, Claude Code, Gemini CLI, DeepSeek Harness, WorkBuddy, Cursor, VS Code Copilot, and ChatGPT**, EDCA keeps your decisions, preferences, project conventions, and personal context stored **strictly on your own machine**, delivering concise, verifiable, and space-isolated memory fragments on demand to any authorized AI.

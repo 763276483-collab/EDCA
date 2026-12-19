@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { GitMerge, Minus, Pause, Play, Plus, RotateCcw, Sparkles } from "lucide-react";
+import { GitMerge, Minus, PanelRightClose, PanelRightOpen, Pause, Play, Plus, RotateCcw, Sparkles } from "lucide-react";
 import { FusionSuggestion, GraphEdge, MemoryItem } from "../api/edcaClient";
 
 export type KindFilter = "all" | "fused" | "decision_fact" | "experience" | "preference" | "plan";
@@ -14,7 +14,10 @@ interface MemoryStarfieldProps {
   fusionPickMode: boolean;
   recentFusedId: string | null;
   searchQuery: string;
+  inspectorOpen?: boolean;
+  onToggleInspector?: () => void;
   onSelectNode: (node: MemoryItem) => void;
+  onClearSelection?: () => void;
   onToggleFusionPick: (nodeId: string) => void;
   onSetFusionPickMode: (next: boolean) => void;
   onOpenFusionModal: (ids?: string[], preset?: { topic?: string; summary?: string }) => void;
@@ -133,7 +136,10 @@ export const MemoryStarfield: React.FC<MemoryStarfieldProps> = ({
   fusionPickMode,
   recentFusedId,
   searchQuery,
+  inspectorOpen = false,
+  onToggleInspector,
   onSelectNode,
+  onClearSelection,
   onToggleFusionPick,
   onSetFusionPickMode,
   onOpenFusionModal,
@@ -250,25 +256,8 @@ export const MemoryStarfield: React.FC<MemoryStarfieldProps> = ({
       const degreeBoost = Math.min(4.5, (item.fusion?.source_ids.length || 0) * 1.1 + (item.deliveries?.length || 0) * 0.8);
       const radius = (isFused ? 7.6 : item.pinned ? 5.6 : 4.2) + degreeBoost * 0.45;
 
-      const satCount = isFused ? 14 : 9;
+      // Real nodes only — no fake decorative satellite nodes or phantom branches
       const satellites: LayoutNode["satellites"] = [];
-      for (let s = 0; s < satCount; s++) {
-        const ang = (s / satCount) * Math.PI * 2 + (rand() - 0.5) * 0.65;
-        const dist = (isFused ? 24 : 18) + rand() * (isFused ? 44 : 34);
-        const dx = Math.cos(ang) * dist;
-        const dy = Math.sin(ang) * dist;
-        const perpX = -Math.sin(ang) * (rand() - 0.5) * 18;
-        const perpY = Math.cos(ang) * (rand() - 0.5) * 18;
-        satellites.push({
-          dx,
-          dy,
-          r: s < item.keywords.length ? 1.8 + rand() * 0.9 : 1.0 + rand() * 0.85,
-          alpha: s < item.keywords.length ? 0.55 : 0.25 + rand() * 0.22,
-          label: s < Math.min(2, item.keywords.length) ? item.keywords[s] : undefined,
-          branchCtrlX: dx * 0.5 + perpX,
-          branchCtrlY: dy * 0.5 + perpY,
-        });
-      }
 
       return {
         id: item.memory_id,
@@ -403,12 +392,17 @@ export const MemoryStarfield: React.FC<MemoryStarfieldProps> = ({
       ctx.globalAlpha = 1;
 
       // Subtle cluster watermark labels (crisp, readable semantic regions like reference image)
+      // Automatically fade/hide labels entering the top-left title or top-right toolbar safe zones.
       ctx.save();
       ctx.font = `500 ${Math.max(10, Math.min(12.5, 11.5 * cam.scale))}px "Plus Jakarta Sans", "Noto Sans SC", sans-serif`;
       ctx.textAlign = "center";
       (Object.keys(KIND_META) as Array<Exclude<KindFilter, "all">>).forEach((ck) => {
         const meta = KIND_META[ck];
         const s = worldToScreen(meta.anchorX, meta.anchorY - 128, w, h);
+        const inTitleSafeZone = s.x < 460 && s.y < 190;
+        const inModeBarSafeZone = s.x > w - 340 && s.y < 90;
+        const inLegendSafeZone = s.x < 540 && s.y > h - 76;
+        if (inTitleSafeZone || inModeBarSafeZone || inLegendSafeZone) return;
         const dim = kindFilter !== "all" && kindFilter !== ck;
         ctx.fillStyle = dim ? "rgba(148, 163, 184, 0.14)" : meta.color;
         ctx.globalAlpha = dim ? 0.2 : 0.42;
@@ -467,7 +461,7 @@ export const MemoryStarfield: React.FC<MemoryStarfieldProps> = ({
         ctx.restore();
       }
 
-      // 1. Draw Synaptic Edges
+      // 1. Draw Real Synaptic Edges (calm when idle; dynamic flowing glow when focused/selected)
       for (const edge of edges) {
         const a = layoutMap.get(edge.source);
         const b = layoutMap.get(edge.target);
@@ -484,50 +478,97 @@ export const MemoryStarfield: React.FC<MemoryStarfieldProps> = ({
         const ctrlY = my + dx * 0.14 * curveSign;
 
         const isFusion = edge.kind === "fusion";
-        const touchesFocus = focusId && (edge.source === focusId || edge.target === focusId);
+        const isCross = edge.kind === "cross_agent";
+        const touchesFocus = Boolean(focusId && (edge.source === focusId || edge.target === focusId));
         const bothVisible = isNodeEmphasized(a) && isNodeEmphasized(b);
 
-        let alpha = isFusion ? 0.56 : edge.kind === "cross_agent" ? 0.24 : 0.14;
-        if (viewMode === "fusion" && !isFusion) alpha *= 0.32;
-        if (!bothVisible) alpha *= 0.18;
+        // Quiet normal lines when nothing is selected; rich dynamic glow only on focused edges
+        let alpha = isFusion ? 0.46 : isCross ? 0.22 : 0.16;
+        if (viewMode === "fusion" && !isFusion) alpha *= 0.28;
+        if (!bothVisible) alpha *= 0.16;
         if (focusId) {
-          alpha = touchesFocus ? (isFusion ? 0.92 : 0.62) : alpha * 0.26;
+          alpha = touchesFocus ? (isFusion ? 0.94 : 0.78) : alpha * 0.2;
         }
 
         ctx.save();
-        ctx.beginPath();
-        ctx.moveTo(sa.x, sa.y);
-        ctx.quadraticCurveTo(ctrlX, ctrlY, sb.x, sb.y);
+        if (touchesFocus) {
+          // Soft outer luminous glow halo on the connected edge
+          const glowGrad = ctx.createLinearGradient(sa.x, sa.y, sb.x, sb.y);
+          glowGrad.addColorStop(0, a.color);
+          glowGrad.addColorStop(0.5, isFusion ? "#5EEAD4" : isCross ? "#C4B5FD" : "#7DD3FC");
+          glowGrad.addColorStop(1, b.color);
 
-        if (isFusion) {
-          const grad = ctx.createLinearGradient(sa.x, sa.y, sb.x, sb.y);
-          grad.addColorStop(0, a.color);
-          grad.addColorStop(1, "#5EEAD4");
-          ctx.strokeStyle = grad;
-          ctx.lineWidth = touchesFocus ? 2.2 : 1.45;
+          ctx.beginPath();
+          ctx.moveTo(sa.x, sa.y);
+          ctx.quadraticCurveTo(ctrlX, ctrlY, sb.x, sb.y);
+          ctx.strokeStyle = glowGrad;
+          ctx.lineWidth = isFusion ? 5.2 : 3.8;
+          ctx.globalAlpha = 0.22;
+          ctx.stroke();
+
+          // Crisp main gradient line
+          ctx.beginPath();
+          ctx.moveTo(sa.x, sa.y);
+          ctx.quadraticCurveTo(ctrlX, ctrlY, sb.x, sb.y);
+          ctx.strokeStyle = glowGrad;
+          ctx.lineWidth = isFusion ? 2.1 : 1.55;
           ctx.globalAlpha = alpha;
           ctx.stroke();
 
-          // Traveling synaptic pulse from source star -> fused memory hub
-          if (alpha > 0.25) {
-            const t = (timeSec * 0.34 + a.phase) % 1;
-            const inv = 1 - t;
-            const px = inv * inv * sa.x + 2 * inv * t * ctrlX + t * t * sb.x;
-            const py = inv * inv * sa.y + 2 * inv * t * ctrlY + t * t * sb.y;
+          // Animated shimmering energy stream flowing outward from the selected/hovered node
+          const fromFocused = edge.source === focusId;
+          const p0 = fromFocused ? sa : sb;
+          const p2 = fromFocused ? sb : sa;
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          ctx.quadraticCurveTo(ctrlX, ctrlY, p2.x, p2.y);
+          ctx.strokeStyle = "#FFFFFF";
+          ctx.lineWidth = isFusion ? 1.8 : 1.35;
+          ctx.globalAlpha = 0.55;
+          ctx.setLineDash([12, 34]);
+          ctx.lineDashOffset = -(timeSec * 52 + (a.phase + b.phase) * 8);
+          ctx.stroke();
+          ctx.setLineDash([]);
 
-            const pulseGrad = ctx.createRadialGradient(px, py, 0, px, py, 5.5);
-            pulseGrad.addColorStop(0, "#FFFFFF");
-            pulseGrad.addColorStop(0.5, "#5EEAD4");
-            pulseGrad.addColorStop(1, "rgba(94, 234, 212, 0)");
-            ctx.globalAlpha = Math.min(1, alpha + 0.25);
-            ctx.fillStyle = pulseGrad;
+          // Traveling glowing comet pulse with soft trailing tail
+          const baseT = (timeSec * 0.52 + (fromFocused ? a.phase : b.phase) * 0.17) % 1;
+          for (let step = 0; step < 5; step++) {
+            const tt = baseT - step * 0.022;
+            if (tt < 0 || tt > 1) continue;
+            const inv = 1 - tt;
+            const px = inv * inv * p0.x + 2 * inv * tt * ctrlX + tt * tt * p2.x;
+            const py = inv * inv * p0.y + 2 * inv * tt * ctrlY + tt * tt * p2.y;
+            const rad = step === 0 ? 5.6 : 4.2 - step * 0.55;
+            const pg = ctx.createRadialGradient(px, py, 0, px, py, rad);
+            if (step === 0) {
+              pg.addColorStop(0, "rgba(255, 255, 255, 0.98)");
+              pg.addColorStop(0.45, isCross ? "rgba(196, 181, 253, 0.85)" : "rgba(94, 234, 212, 0.88)");
+              pg.addColorStop(1, "rgba(94, 234, 212, 0)");
+            } else {
+              pg.addColorStop(0, isCross ? "rgba(167, 139, 250, 0.55)" : "rgba(94, 234, 212, 0.55)");
+              pg.addColorStop(1, "rgba(94, 234, 212, 0)");
+            }
+            ctx.globalAlpha = step === 0 ? 0.95 : (0.52 * (1 - step / 5));
+            ctx.fillStyle = pg;
             ctx.beginPath();
-            ctx.arc(px, py, 5.5, 0, Math.PI * 2);
+            ctx.arc(px, py, rad, 0, Math.PI * 2);
             ctx.fill();
           }
         } else {
-          ctx.strokeStyle = edge.kind === "cross_agent" ? "#A78BFA" : "#64748B";
-          ctx.lineWidth = touchesFocus ? 1.2 : 0.75;
+          // Calm, clean normal line when idle or non-focused
+          ctx.beginPath();
+          ctx.moveTo(sa.x, sa.y);
+          ctx.quadraticCurveTo(ctrlX, ctrlY, sb.x, sb.y);
+          if (isFusion) {
+            const grad = ctx.createLinearGradient(sa.x, sa.y, sb.x, sb.y);
+            grad.addColorStop(0, a.color);
+            grad.addColorStop(1, "#5EEAD4");
+            ctx.strokeStyle = grad;
+            ctx.lineWidth = 1.35;
+          } else {
+            ctx.strokeStyle = isCross ? "#A78BFA" : "#64748B";
+            ctx.lineWidth = isCross ? 0.95 : 0.8;
+          }
           ctx.globalAlpha = alpha;
           ctx.stroke();
         }
@@ -590,31 +631,7 @@ export const MemoryStarfield: React.FC<MemoryStarfieldProps> = ({
 
         const scaleR = n.radius * Math.max(0.75, Math.min(1.5, cam.scale));
 
-        // Organic neural dendrites + satellite micro-nodes (giving the iconic star-sea look)
-        ctx.save();
-        for (const sat of n.satellites) {
-          const sx = s.x + sat.dx * cam.scale;
-          const sy = s.y + sat.dy * cam.scale;
-          const cx = s.x + sat.branchCtrlX * cam.scale;
-          const cy = s.y + sat.branchCtrlY * cam.scale;
-
-          ctx.strokeStyle = n.color;
-          ctx.globalAlpha = sat.alpha * 0.42 * nodeAlpha;
-          ctx.lineWidth = 0.65;
-          ctx.beginPath();
-          ctx.moveTo(s.x, s.y);
-          ctx.quadraticCurveTo(cx, cy, sx, sy);
-          ctx.stroke();
-
-          ctx.fillStyle = n.color;
-          ctx.globalAlpha = sat.alpha * 0.85 * nodeAlpha;
-          ctx.beginPath();
-          ctx.arc(sx, sy, sat.r * Math.min(1.3, cam.scale), 0, Math.PI * 2);
-          ctx.fill();
-        }
-        ctx.restore();
-
-        // Outer bioluminescent aura
+        // Outer bioluminescent aura (fake decorative satellites removed — every dot is a real memory)
         ctx.save();
         const haloMult = n.clusterKey === "fused" ? 4.8 : isHovered || isSelected ? 4.4 : 3.2;
         const haloR = scaleR * haloMult;
@@ -787,6 +804,8 @@ export const MemoryStarfield: React.FC<MemoryStarfieldProps> = ({
         } else {
           onSelectNode(hit.item);
         }
+      } else if (!fusionPickMode) {
+        onClearSelection?.();
       }
     }
   };
@@ -897,6 +916,18 @@ export const MemoryStarfield: React.FC<MemoryStarfieldProps> = ({
           <GitMerge size={14} />
           {fusionPickMode ? `正在圈选融合 (${fusionDraftIds.length})` : "圈选融合"}
         </button>
+        {onToggleInspector && (
+          <button
+            className={`btn ${inspectorOpen ? "btn-primary" : ""}`}
+            style={{ height: 34, fontSize: 12.5 }}
+            onClick={onToggleInspector}
+            title={inspectorOpen ? "收起右侧面板，进入全屏星空" : "展开记忆列表与详情面板"}
+            aria-expanded={inspectorOpen}
+          >
+            {inspectorOpen ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
+            {inspectorOpen ? "收起面板" : `记忆列表 (${nodes.length})`}
+          </button>
+        )}
       </div>
 
       {/* Hover Tooltip (Matching reference image glass quote card) */}
