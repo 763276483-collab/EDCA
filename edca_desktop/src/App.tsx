@@ -26,6 +26,8 @@ import { MemoryStarfield, getKindLabel } from "./components/MemoryStarfield";
 import { FusionModal } from "./components/FusionModal";
 import { FusionWorkbenchPage } from "./pages/FusionWorkbenchPage";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
+import { DeviceLinkPage } from "./pages/DeviceLinkPage";
+import { GroupChatPage } from "./pages/GroupChatPage";
 import { SessionsPage } from "./pages/SessionsPage";
 import { SettingsPage, SettingsToolKey } from "./pages/SettingsPage";
 import { CuratorPage } from "./pages/CuratorPage";
@@ -33,6 +35,8 @@ import { ReCuratePage } from "./pages/ReCuratePage";
 
 const TOP_NAV = [
   ["starfield", "星海图谱"],
+  ["groups", "群聊协作"],
+  ["device-link", "设备互联"],
   ["connections", "连接"],
   ["settings", "设置"],
 ] as const;
@@ -995,7 +999,13 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {/* VIEW 2: Connections */}
+        {/* VIEW 2: Multi-Agent Group Chat */}
+        {nav === "groups" && <GroupChatPage spaces={spaces} />}
+
+        {/* VIEW 2.5: Desktop Device Link (Embedded Tailscale) */}
+        {nav === "device-link" && <DeviceLinkPage />}
+
+        {/* VIEW 3: Connections */}
         {nav === "connections" && <ConnectionsPage />}
 
         {/* VIEW 3: Settings Hub & Nested Maintenance Tools */}

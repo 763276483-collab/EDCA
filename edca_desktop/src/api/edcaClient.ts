@@ -291,6 +291,9 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
   });
   if (!res.ok) {
     const detail = await res.json().catch(() => null);
+    if (path.startsWith("/api/device-link/") && res.status === 404) {
+      throw new Error("unknown_device_link_action");
+    }
     if (path.startsWith("/api/curation/") && res.status === 404) {
       throw new Error("请从设置中退出旧版后台服务，重新启动 EDCA。");
     }
@@ -460,6 +463,35 @@ export const edcaApi = {
   }) => req<any>("POST", "/api/connections/history/import", payload),
   importAllConnectedHistory: (payload: { space_id?: string; max_files?: number; max_turns?: number } = {}) =>
     req<any>("POST", "/api/connections/history/import-all", payload),
+  scanLocalAgents: () =>
+    req<{
+      ok: boolean;
+      agents: Array<{
+        agent_type: string;
+        display_name: string;
+        category: string;
+        detected: boolean;
+        detect_reason: string;
+        auto_connect_supported: boolean;
+        config_path: string | null;
+        config_format: string;
+        config_has_edca: boolean;
+        rule_path: string | null;
+        rule_has_edca: boolean;
+        is_connected: boolean;
+        connection_id: string;
+      }>;
+      detected_count: number;
+      auto_ready_count: number;
+      connected_count: number;
+      scanned_at: string;
+    }>("POST", "/api/connections/scan-local", {}),
+  oneClickConnect: (payload: { agent_type: string; allowed_spaces?: string[]; write_rules?: boolean }) =>
+    req<any>("POST", "/api/connections/one-click-connect", payload),
+  connectAllDetected: (payload: { allowed_spaces?: string[]; write_rules?: boolean } = {}) =>
+    req<any>("POST", "/api/connections/connect-all-detected", payload),
+  oneClickDisconnect: (payload: { agent_type: string; connection_id: string; remove_config?: boolean }) =>
+    req<any>("POST", "/api/connections/one-click-disconnect", payload),
   remoteMcpStatus: () => req<any>("GET", "/api/remote-mcp/status"),
   remoteMcpStart: (payload: { port?: number; public_url?: string } = {}) => req<any>("POST", "/api/remote-mcp/start", payload),
   remoteMcpStop: () => req<any>("POST", "/api/remote-mcp/stop", {}),
@@ -472,4 +504,333 @@ export const edcaApi = {
   setPause: (mode: "15m" | "manual" | "private" | "resume") => req<any>("POST", "/api/pause", { mode }),
   exportData: () => req<any>("GET", "/api/export"),
   shutdown: () => req<any>("POST", "/api/system/shutdown", {}),
+  // Voice Assistant API
+  voiceStatus: (powercfg = false) => req<any>("GET", `/api/voice/status${powercfg ? "?powercfg=1" : ""}`),
+  voicePatchSettings: (patch: Record<string, unknown>) => req<any>("PATCH", "/api/voice/settings", patch),
+  voiceValidateWake: (wake_word: string) => req<any>("POST", "/api/voice/wake/validate", { wake_word }),
+  voiceTestWakeStart: (wake_word: string) => req<any>("POST", "/api/voice/wake/test-start", { wake_word }),
+  voiceTestWakeStop: () => req<any>("POST", "/api/voice/wake/test-stop", {}),
+  voiceListenStart: () => req<any>("POST", "/api/voice/listen/start", {}),
+  voiceListenStop: () => req<any>("POST", "/api/voice/listen/stop", {}),
+  voiceTrigger: () => req<any>("POST", "/api/voice/trigger", {}),
+  voiceCommand: (text: string, speak_result = true) => req<any>("POST", "/api/voice/command", { text, source: "ui", speak_result }),
+  voiceConfirm: (task_id: string, approve: boolean) => req<any>("POST", "/api/voice/confirm", { task_id, approve }),
+  voiceCancelTask: () => req<any>("POST", "/api/voice/task/cancel", {}),
+  voiceProbeAgents: () => req<any>("POST", "/api/voice/agents/probe", {}),
+  voiceTtsVoices: (refresh = false) => req<any>("GET", `/api/voice/tts/voices${refresh ? "?refresh=1" : ""}`),
+  voiceTtsTest: (text = "") => req<any>("POST", "/api/voice/tts/test", { text }),
+  voiceTtsStop: () => req<any>("POST", "/api/voice/tts/stop", {}),
+  voiceChatKey: (key?: string) => key === undefined ? req<any>("DELETE", "/api/voice/chat/secret") : req<any>("POST", "/api/voice/chat/secret", {api_key:key}),
+  voiceSaveMinimaxSecret: (api_key: string, group_id = "") => req<any>("POST", "/api/voice/tts/secret", { api_key, group_id }),
+  voiceDeleteMinimaxSecret: () => req<any>("DELETE", "/api/voice/tts/secret"),
+  // Multi-Agent Group Chat API
+  groupProbeAgents: (refresh = false) =>
+    req<{ agents: GroupAgentSpec[] }>("GET", `/api/groups/agents${refresh ? "?refresh=1" : ""}`),
+  groupListModels: (agent_type: string, refresh = false) =>
+    req<GroupModelsResponse>(
+      "GET",
+      `/api/groups/models?agent_type=${encodeURIComponent(agent_type)}${refresh ? "&refresh=1" : ""}`
+    ),
+  groupListLocalSessions: (agent_type: string, limit = 40) =>
+    req<{ agent_type: string; sessions: LocalAgentSession[] }>(
+      "GET",
+      `/api/groups/sessions?agent_type=${encodeURIComponent(agent_type)}&limit=${limit}`
+    ),
+  groupList: () => req<{ groups: AgentGroupSummary[] }>("GET", "/api/groups"),
+  groupDetail: (group_id: string) => req<AgentGroupDetail>("GET", `/api/groups/${group_id}`),
+  groupCreate: (payload: {
+    name: string;
+    description?: string;
+    workspace_dir?: string;
+    space_id?: string;
+    access_mode?: "workspace_write" | "read_only";
+    max_rounds?: number;
+    auto_save_memory?: boolean;
+    members?: Array<{
+      agent_type: "codex" | "antigravity" | "dsh";
+      display_name?: string;
+      role?: "lead" | "worker";
+      specialty?: string;
+      session_id?: string;
+      session_title?: string;
+      model_override?: string;
+    }>;
+  }) => req<AgentGroupDetail & { ok: boolean }>("POST", "/api/groups", payload),
+  groupUpdate: (group_id: string, patch: Record<string, unknown>) =>
+    req<{ ok: boolean; group: AgentGroupSummary }>("PATCH", `/api/groups/${group_id}`, patch),
+  groupDelete: (group_id: string) => req<{ ok: boolean }>("DELETE", `/api/groups/${group_id}`),
+  groupAddMember: (
+    group_id: string,
+    payload: {
+      agent_type: "codex" | "antigravity" | "dsh";
+      display_name?: string;
+      role?: "lead" | "worker";
+      specialty?: string;
+      session_id?: string;
+      session_title?: string;
+      model_override?: string;
+    }
+  ) => req<{ ok: boolean; member: GroupMember; members: GroupMember[] }>("POST", `/api/groups/${group_id}/members`, payload),
+  groupUpdateMember: (group_id: string, member_id: string, patch: Record<string, unknown>) =>
+    req<{ ok: boolean; member: GroupMember; members: GroupMember[] }>(
+      "PATCH",
+      `/api/groups/${group_id}/members/${member_id}`,
+      patch
+    ),
+  groupRemoveMember: (group_id: string, member_id: string) =>
+    req<{ ok: boolean; members: GroupMember[] }>("DELETE", `/api/groups/${group_id}/members/${member_id}`),
+  groupUploadAttachment: (
+    group_id: string,
+    payload: { filename: string; mime_type: string; data_base64: string }
+  ) => req<{ ok: boolean; attachment: GroupAttachment }>("POST", `/api/groups/${group_id}/attachments`, payload),
+  groupGetAttachment: (group_id: string, att_id: string) =>
+    req<{ ok: boolean; id: string; name: string; mime_type: string; size: number; data_base64: string }>(
+      "GET",
+      `/api/groups/${group_id}/attachments/${att_id}`
+    ),
+  groupSendMessage: (
+    group_id: string,
+    content: string,
+    target_member_id?: string,
+    attachments?: GroupAttachment[]
+  ) =>
+    req<{ ok: boolean; run_id: string; message: GroupMessage }>("POST", `/api/groups/${group_id}/messages`, {
+      content,
+      ...(target_member_id ? { target_member_id } : {}),
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
+    }),
+  fsOpen: (path: string, reveal = false) =>
+    req<{ ok: boolean; path?: string; error?: string }>("POST", "/api/fs/open", { path, reveal }),
+  groupCancelRun: (group_id: string) => req<{ ok: boolean; cancelled: boolean }>("POST", `/api/groups/${group_id}/cancel`, {}),
+  groupQuotas: () => req<{ quotas: AgentQuotaInfo[]; updated_at: string }>("GET", "/api/groups/quotas"),
+  groupUpdatePolicy: (group_id: string, patch: Partial<GroupPolicy>) =>
+    req<{ ok: boolean; policy: GroupPolicy }>("PATCH", `/api/groups/${group_id}/policy`, patch),
+  groupCompactMember: (group_id: string, member_id: string) =>
+    req<{ ok: boolean; digest?: string; old_session_id?: string }>(
+      "POST",
+      `/api/groups/${group_id}/members/${member_id}/compact`,
+      {}
+    ),
+  groupResetMemberSession: (group_id: string, member_id: string) =>
+    req<{ ok: boolean; member?: GroupMember; old_session_id?: string }>(
+      "POST",
+      `/api/groups/${group_id}/members/${member_id}/reset-session`,
+      {}
+    ),
+  groupSummarizeHandoff: (
+    group_id: string,
+    payload: { member_id: string; new_lead_member_id?: string }
+  ) => req<{ ok: boolean; run_id?: string; error?: string }>("POST", `/api/groups/${group_id}/summarize-handoff`, payload),
+  groupSaveMessageMemory: (group_id: string, message_id: string) =>
+    req<{ ok: boolean; memory: MemoryItem }>("POST", `/api/groups/${group_id}/messages/${message_id}/save-memory`, {}),
+  // Desktop Device Link (Embedded Tailscale) API
+  deviceLinkStatus: () => req<DeviceLinkStatus>("GET", "/api/device-link/status"),
+  deviceLinkStart: () => req<DeviceLinkStatus>("POST", "/api/device-link/start", {}),
+  deviceLinkStop: () => req<DeviceLinkStatus>("POST", "/api/device-link/stop", {}),
+  deviceLinkLogin: () => req<DeviceLinkStatus>("POST", "/api/device-link/login", {}),
+  deviceLinkGrant: (peer_id: string, scopes: string[]) =>
+    req<DeviceLinkStatus>("POST", "/api/device-link/grant", { peer_id, scopes }),
+  deviceLinkConfig: (auto_start: boolean) =>
+    req<DeviceLinkStatus>("POST", "/api/device-link/config", { auto_start }),
 };
+
+export interface DeviceLinkPeer {
+  recent_request?: boolean;
+  id?: string;
+  hostname?: string;
+  dns_name?: string;
+  tailscale_ips?: string[];
+  online?: boolean;
+  os?: string;
+}
+
+export interface DeviceLinkStatus {
+  ok: boolean;
+  available: boolean;
+  auto_start: boolean;
+  state: "stopped" | "starting" | "needs_login" | "running" | "error" | string;
+  mode: string;
+  hostname: string;
+  proto_port: number;
+  tailscale_ips: string[];
+  peers: DeviceLinkPeer[];
+  grants?: Record<string, string[]>;
+  can_login: boolean;
+  business_connected: boolean;
+}
+
+export interface GroupPolicy {
+  extra_workspaces: string[];
+  allow_network: boolean;
+  confirm_tool_install: boolean;
+  agent_timeout_minutes: number;
+  watchdog_check_minutes?: number;
+  full_access_confirmed: boolean;
+  member_digests?: Record<string, string>;
+}
+
+export interface AgentQuotaInfo {
+  agent_type: "codex" | "antigravity" | "dsh";
+  display_name: string;
+  installed: boolean;
+  version: string;
+  local_session_count: number;
+  quota_available: boolean;
+  quota_status: string;
+  quota_rows?: Array<{ label: string; remaining: string; reset_at?: string }>;
+}
+
+export interface MemberContextStats {
+  turns: number;
+  chars: number;
+  est_tokens: number;
+  window_tokens: number;
+  percent: number;
+  has_digest: boolean;
+  digest_chars: number;
+}
+
+export interface GroupAttachment {
+  id: string;
+  name: string;
+  stored_name?: string;
+  path: string;
+  mime_type: string;
+  size: number;
+  is_image: boolean;
+}
+
+export interface GroupAgentSpec {
+  agent_type: "codex" | "antigravity" | "dsh";
+  display_name: string;
+  cli_label: string;
+  session_flag: string;
+  installed: boolean;
+  path: string;
+  version: string;
+  session_resume_supported: boolean;
+  read_write_supported: boolean;
+}
+
+export interface GroupModelOption {
+  id: string;
+  label: string;
+  source: string;
+  efforts?: string[];
+}
+
+export interface GroupModelsResponse {
+  agent_type: string;
+  models: GroupModelOption[];
+  default_model?: string;
+  default_effort?: string;
+  supports_reasoning_effort: boolean;
+  effort_options: Array<{ id: string; label: string }>;
+  sources?: string[];
+  error?: string;
+}
+
+export interface LocalAgentSession {
+  agent_type: "codex" | "antigravity" | "dsh";
+  session_id: string;
+  title: string;
+  cwd: string;
+  updated_at: string;
+  file_path: string;
+}
+
+export interface GroupMember {
+  member_id: string;
+  group_id: string;
+  agent_type: "codex" | "antigravity" | "dsh";
+  display_name: string;
+  role: "lead" | "worker";
+  specialty: string;
+  session_id: string;
+  session_title: string;
+  model_override: string;
+  enabled: boolean;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+  context_stats?: MemberContextStats;
+}
+
+export interface GroupMessage {
+  message_id: string;
+  group_id: string;
+  run_id: string;
+  sender_type: "user" | "agent" | "system";
+  member_id: string;
+  sender_name: string;
+  agent_type: string;
+  role_badge: string;
+  content: string;
+  meta: Record<string, any>;
+  created_at: string;
+}
+
+export interface GroupTask {
+  task_id: string;
+  group_id: string;
+  run_id: string;
+  round_index: number;
+  title: string;
+  instruction: string;
+  assignee_member_id: string;
+  assignee_name: string;
+  created_by_member_id: string;
+  status: "pending" | "running" | "done" | "failed" | "cancelled";
+  result_text: string;
+  error_text: string;
+  created_at: string;
+  updated_at: string;
+  context_stats?: MemberContextStats;
+}
+
+export interface GroupActiveRun {
+  run_id: string;
+  phase: string;
+  active_members: string[];
+  round_index: number;
+  cancelled: boolean;
+  elapsed_sec?: number;
+  followup_count?: number;
+  pending_followups?: number;
+  logs?: Array<{ time: string; text: string }>;
+}
+
+export interface AgentGroupSummary {
+  group_id: string;
+  name: string;
+  description: string;
+  workspace_dir: string;
+  space_id: string;
+  access_mode: "workspace_write" | "read_only" | "full_access";
+  max_rounds: number;
+  auto_save_memory: boolean;
+  status: "idle" | "running";
+  created_at: string;
+  updated_at: string;
+  policy?: GroupPolicy;
+  members?: Array<{
+    member_id: string;
+    agent_type: string;
+    display_name: string;
+    role: string;
+    session_id: string;
+    session_title: string;
+    enabled: number | boolean;
+  }>;
+  member_count?: number;
+  message_count?: number;
+  active_run?: GroupActiveRun | null;
+}
+
+export interface AgentGroupDetail {
+  group: AgentGroupSummary;
+  members: GroupMember[];
+  messages: GroupMessage[];
+  tasks: GroupTask[];
+  active_run: GroupActiveRun | null;
+}

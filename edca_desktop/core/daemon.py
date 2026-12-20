@@ -7,24 +7,29 @@ import json
 import mimetypes
 import os
 import signal
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
+from .adapters.auto_connect import one_click_connect_agent, one_click_disconnect_agent, scan_local_agents
 from .adapters.config_patcher import apply_config_patch, preview_config_patch, rollback_config_patch
 from .adapters.registry import AGENT_CATALOG, generate_copy_prompt_for_agent, generate_minimal_mcp_snippet, get_agent_spec
 from .auth import PairingManager, load_or_create_ipc_secret, verify_token
 from .curation import Curator, InvalidDraft
 from .db import DesktopDB, now_iso
+from .group_chat import GroupChatService
 from .history_importer import import_agent_history, scan_agent_history
 from .paths import EDCAPaths, resolve_paths
 from .recuration import HistoricalReCurator
 from .remote_mcp_server import RemoteMCPManager
+from .device_link import DeviceLink
 from .retrieval_service import RetrievalAndMemoryService, SharedBGEHolder, SharedUIEHolder, seed_isolated_demo_db
 from .semantic import sanitize_semantic_tags
+from .voice import VoiceAssistantService
 
 _APP_ROOT = Path(__file__).resolve().parent.parent
 _DIST_DIR = _APP_ROOT / "dist"
@@ -78,6 +83,10 @@ class EDCACoreApp:
         self.shutdown_event = threading.Event()
         self.curator = Curator(self)
         self.recurator = HistoricalReCurator(self)
+        self.group_chat = GroupChatService(self)
+        # Voice assistant disabled by default (user requested removal 2026-12-19);
+        # set EDCA_ENABLE_VOICE=1 only if explicitly re-enabling the archived module.
+        self.voice = VoiceAssistantService(self) if os.environ.get("EDCA_ENABLE_VOICE") == "1" else None
         st = self.main_db.get_settings()
         # Ensure defaults for auto_connect_enabled and close_to_tray
         init_patch: Dict[str, Any] = {}
@@ -117,6 +126,9 @@ class EDCACoreApp:
                     self.main_db.update_settings({"uie_model_dir": uie_dir})
                 self.uie_holder.load_async(uie_dir)
 
+        self.device_link = DeviceLink(self.paths.root_data_dir, self.handle_request)
+        self.device_link.restore()
+
     @property
     def active_db(self) -> DesktopDB:
         return self.demo_db if self.main_db.get_settings().get("active_db_mode", "main") == "demo" else self.main_db
@@ -125,8 +137,18 @@ class EDCACoreApp:
         return RetrievalAndMemoryService(self.active_db, self.bge_holder, self.uie_holder)
 
     def close(self) -> None:
+        self.device_link.close()
         self.curator.clear()
+        try:
+            self.group_chat.shutdown()
+        except Exception:
+            pass
         self.shutdown_event.set()
+        if self.voice is not None:
+            try:
+                self.voice.stop()
+            except Exception:
+                pass
         try:
             self.remote_mcp.stop()
         except Exception:
@@ -185,6 +207,7 @@ class EDCACoreApp:
                         edge_keys.add(key)
                         edges.append({"id": key, "source": src_id, "target": n["memory_id"], "kind": "fusion", "weight": 1.0, "shared_terms": list(fus.get("shared_clues") or [])})
 
+        sem_candidates = []
         for i in range(len(nodes)):
             for j in range(i + 1, len(nodes)):
                 a, b = nodes[i], nodes[j]
@@ -195,7 +218,7 @@ class EDCACoreApp:
                 if shared:
                     is_cross = a.get("source_agent") != b.get("source_agent")
                     w = min(0.95, 0.36 + len(shared) * 0.22)
-                    edges.append({
+                    sem_candidates.append({
                         "id": f"sem:{aid}-{bid}",
                         "source": aid,
                         "target": bid,
@@ -203,6 +226,23 @@ class EDCACoreApp:
                         "weight": round(w, 3),
                         "shared_terms": shared[:5],
                     })
+
+        # Keep the strongest semantic connections per node so the starfield stays crisp and smooth.
+        sem_candidates.sort(key=lambda e: (e["weight"], len(e["shared_terms"])), reverse=True)
+        max_degree = 3
+        max_sem_edges = min(360, max(120, len(nodes) * 2))
+        deg: Dict[str, int] = {}
+        added_sem = 0
+        for edge in sem_candidates:
+            if added_sem >= max_sem_edges:
+                break
+            s_id, t_id = edge["source"], edge["target"]
+            if deg.get(s_id, 0) >= max_degree or deg.get(t_id, 0) >= max_degree:
+                continue
+            edges.append(edge)
+            deg[s_id] = deg.get(s_id, 0) + 1
+            deg[t_id] = deg.get(t_id, 0) + 1
+            added_sem += 1
 
         suggestions = []
         non_fused = [n for n in nodes if not n["is_fused"]]
@@ -295,6 +335,8 @@ class EDCACoreApp:
         return (201, {"memory": fused})
 
     def handle_request(self, method: str, path: str, query: Dict[str, Any], body: Dict[str, Any]) -> Any:
+        if path.startswith("/api/device-link/"):
+            return self.device_link.handle(method, path[len("/api/device-link/"):], body)
         if method == "POST" and path.startswith("/api/curation/"):
             try:
                 return 200, self.curator.handle(path[len("/api/curation/"):], body)
@@ -336,6 +378,34 @@ class EDCACoreApp:
 
         if method == "POST" and path == "/api/memories/fuse":
             return self._fuse_memories(body)
+
+        if method == "GET" and path == "/api/memories/manifest":
+            space = query.get("space", ["all"])[0]
+            tab = query.get("tab", ["all"])[0]
+            agent = query.get("agent", ["all"])[0]
+            mems = self.active_db.list_memories(space_id=space, tab=tab, source_agent=agent)
+            manifest = [
+                {
+                    "memory_id": m["memory_id"],
+                    "updated_at": m.get("updated_at") or m.get("created_at") or "",
+                    "pinned": bool(m.get("pinned", False)),
+                }
+                for m in mems
+            ]
+            return (200, {"items": manifest, "total": len(manifest)})
+
+        if method == "POST" and path == "/api/memories/batch":
+            raw_ids = body.get("ids") if isinstance(body, dict) else None
+            if not isinstance(raw_ids, list):
+                return (400, {"error": "ids must be a list"})
+            ids = [str(x).strip() for x in raw_ids if isinstance(x, str) and x.strip()][:100]
+            found = []
+            for mid in ids:
+                m = self.active_db.get_memory(mid)
+                if m is not None:
+                    m.pop("_vector", None)
+                    found.append(m)
+            return (200, {"memories": found})
 
         if method == "GET" and path == "/api/memories":
             space, tab, agent, q_str = query.get("space", ["all"])[0], query.get("tab", ["all"])[0], query.get("agent", ["all"])[0], query.get("q", [""])[0].strip()
@@ -499,6 +569,54 @@ class EDCACoreApp:
             return (200, preview_config_patch(Path(body["target_path"]).expanduser(), generate_minimal_mcp_snippet(body["agent_type"], body.get("bridge_path", "edca-bridge.exe"), body["connection_id"])))
         if method == "POST" and path == "/api/connections/config-apply":
             return (200, apply_config_patch(Path(body["target_path"]).expanduser(), generate_minimal_mcp_snippet(body["agent_type"], body.get("bridge_path", "edca-bridge.exe"), body["connection_id"]), self.paths.backups_dir))
+        if method in ("GET", "POST") and path == "/api/connections/scan-local":
+            return (200, scan_local_agents(self.active_db))
+        if method == "POST" and path == "/api/connections/one-click-connect":
+            import sys as _sys
+            at = str(body.get("agent_type") or "")
+            if not at:
+                return (400, {"ok": False, "error": "missing agent_type"})
+            spaces = list(body.get("allowed_spaces") or ["personal"])
+            write_rules = bool(body.get("write_rules", True))
+            return one_click_connect_agent(
+                agent_type=at,
+                active_db=self.active_db,
+                backups_dir=self.paths.backups_dir,
+                allowed_spaces=spaces,
+                app_root=str(_APP_ROOT.resolve()),
+                data_dir=str(self.paths.root_data_dir.resolve()),
+                python_exe=_sys.executable,
+                write_rules=write_rules,
+            )
+        if method == "POST" and path == "/api/connections/connect-all-detected":
+            import sys as _sys
+            scan = scan_local_agents(self.active_db)
+            spaces = list(body.get("allowed_spaces") or ["personal"])
+            write_rules = bool(body.get("write_rules", True))
+            targets = [a for a in scan["agents"] if a["detected"] and a["auto_connect_supported"] and not a["is_connected"]]
+            results = []
+            ok_count = 0
+            for item in targets:
+                code, res = one_click_connect_agent(
+                    agent_type=item["agent_type"],
+                    active_db=self.active_db,
+                    backups_dir=self.paths.backups_dir,
+                    allowed_spaces=spaces,
+                    app_root=str(_APP_ROOT.resolve()),
+                    data_dir=str(self.paths.root_data_dir.resolve()),
+                    python_exe=_sys.executable,
+                    write_rules=write_rules,
+                )
+                results.append({"agent_type": item["agent_type"], "display_name": item["display_name"], "status_code": code, **res})
+                if code == 200 and res.get("ok"):
+                    ok_count += 1
+            return (200, {"ok": True, "attempted": len(targets), "connected": ok_count, "results": results})
+        if method == "POST" and path == "/api/connections/one-click-disconnect":
+            cid = str(body.get("connection_id") or "")
+            at = str(body.get("agent_type") or "")
+            if cid == self.remote_mcp.status().get("connection_id"):
+                self.remote_mcp.revoke_all_credentials()
+            return (200, one_click_disconnect_agent(at, cid, self.active_db, remove_config=bool(body.get("remove_config", True))))
         if method == "POST" and path == "/api/connections/disconnect":
             if body.get("connection_id") == self.remote_mcp.status().get("connection_id"):
                 self.remote_mcp.revoke_all_credentials()
@@ -645,6 +763,190 @@ class EDCACoreApp:
         if method == "POST" and path == "/api/system/shutdown":
             self.shutdown_event.set()
             return (200, {"shutting_down": True})
+
+        # Voice Assistant API (disabled by default; set EDCA_ENABLE_VOICE=1 to re-enable)
+        if path.startswith("/api/voice/"):
+            if os.environ.get("EDCA_ENABLE_VOICE") != "1":
+                return (404, {"error": "voice_assistant_disabled"})
+            if self.voice is None:
+                self.voice = VoiceAssistantService(self)
+            if method == "GET" and path == "/api/voice/status":
+                inc_pcfg = query.get("powercfg", ["0"])[0] in ("1", "true", "yes")
+                return (200, self.voice.get_status(include_powercfg=inc_pcfg))
+            if method == "PATCH" and path == "/api/voice/settings":
+                return self.voice.update_settings(body)
+            if method == "POST" and path == "/api/voice/wake/validate":
+                return (200, self.voice.validate_wake_word(str(body.get("wake_word") or "")))
+            if method == "POST" and path == "/api/voice/wake/test-start":
+                res = self.voice.start_test_wake(str(body.get("wake_word") or ""))
+                return (200 if res.get("ok") else 400, res)
+            if method == "POST" and path == "/api/voice/wake/test-stop":
+                return (200, self.voice.stop_test_wake())
+            if method == "POST" and path == "/api/voice/listen/start":
+                res = self.voice.start_listening()
+                return (200 if res.get("ok") else 400, res)
+            if method == "POST" and path == "/api/voice/listen/stop":
+                return (200, self.voice.stop_listening())
+            if method == "POST" and path == "/api/voice/trigger":
+                res = self.voice.trigger_manual_command()
+                return (200 if res.get("ok") else 409, res)
+            if method == "POST" and path == "/api/voice/command":
+                res = self.voice.submit_command(
+                    str(body.get("text") or ""),
+                    source=str(body.get("source") or "text"),
+                    speak_result=bool(body.get("speak_result", True)),
+                )
+                return (200 if res.get("ok") else 400, res)
+            if method == "POST" and path == "/api/voice/confirm":
+                res = self.voice.confirm_pending(str(body.get("task_id") or ""), bool(body.get("approve", False)))
+                return (200 if res.get("ok") else 400, res)
+            if method == "POST" and path == "/api/voice/task/cancel":
+                return (200, self.voice.cancel_active_task())
+            if method == "GET" and path == "/api/voice/agents":
+                return (200, self.voice.probe_all_agents())
+            if method == "POST" and path == "/api/voice/agents/probe":
+                return (200, self.voice.probe_all_agents())
+            if method == "GET" and path == "/api/voice/tts/voices":
+                refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                return (200, self.voice.list_tts_voices(refresh=refresh))
+            if method == "POST" and path == "/api/voice/tts/test":
+                res = self.voice.test_tts(str(body.get("text") or ""))
+                return (200 if res.get("ok") else 400, res)
+            if method == "POST" and path == "/api/voice/tts/stop":
+                return (200, self.voice.stop_tts())
+            if path == "/api/voice/chat/secret" and method in ("POST", "DELETE"):
+                result = self.voice.chat_key(body.get("api_key") or "" if method == "POST" else None)
+                return (200 if result.get("ok") else 400, result)
+            if method == "POST" and path == "/api/voice/tts/secret":
+                res = self.voice.set_minimax_secret(str(body.get("api_key") or ""), str(body.get("group_id") or ""))
+                return (200 if res.get("ok") else 400, res)
+            if method == "DELETE" and path == "/api/voice/tts/secret":
+                return (200, self.voice.clear_minimax_secret())
+
+        # Local file open / reveal in Explorer (for clickable Agent file links)
+        if method == "POST" and path == "/api/fs/open":
+            raw_path = str(body.get("path") or "").strip().strip('"\'`')
+            reveal = bool(body.get("reveal", False))
+            if raw_path.lower().startswith("file:///"):
+                raw_path = unquote(raw_path[8:]).replace("/", "\\")
+            if not raw_path:
+                return (400, {"ok": False, "error": "路径为空"})
+            p = Path(raw_path)
+            if not p.exists():
+                return (404, {"ok": False, "error": f"文件不存在：{raw_path}"})
+            try:
+                if os.name == "nt":
+                    if reveal:
+                        subprocess.Popen(["explorer.exe", f"/select,{str(p)}"])
+                    else:
+                        os.startfile(str(p))
+                return (200, {"ok": True, "path": str(p), "reveal": reveal})
+            except Exception as exc:
+                return (500, {"ok": False, "error": f"无法打开：{exc}"})
+
+        # Multi-Agent Group Chat & Lead/Sub-Agent Collaboration API
+        if path.startswith("/api/groups"):
+            if method == "GET" and path == "/api/groups/agents":
+                refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                return (200, self.group_chat.probe_agents(refresh=refresh))
+            if method == "GET" and path == "/api/groups/quotas":
+                return (200, self.group_chat.get_account_quotas())
+            if method == "GET" and path == "/api/groups/models":
+                atype = query.get("agent_type", [""])[0]
+                refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                return (200, self.group_chat.list_agent_models(atype, refresh=refresh))
+            if method == "GET" and path == "/api/groups/sessions":
+                atype = query.get("agent_type", [""])[0]
+                limit = int(query.get("limit", ["40"])[0] or 40)
+                return (200, self.group_chat.list_local_sessions(atype, limit=limit))
+            if method == "GET" and path == "/api/groups":
+                return (200, self.group_chat.list_groups())
+            if method == "POST" and path == "/api/groups":
+                res = self.group_chat.create_group(body)
+                return (200 if res.get("ok") else 400, res)
+            parts = [p for p in path.split("/") if p]
+            # /api/groups/<group_id>...
+            if len(parts) == 3 and parts[0] == "api" and parts[1] == "groups":
+                gid = parts[2]
+                if method == "GET":
+                    detail = self.group_chat.get_group_detail(gid)
+                    if not detail:
+                        return (404, {"error": "group_not_found"})
+                    after_mid = (query.get("after_message_id", [""])[0] or "").strip()
+                    if after_mid and isinstance(detail.get("messages"), list):
+                        msgs = detail["messages"]
+                        idx = next((i for i, msg in enumerate(msgs) if msg.get("message_id") == after_mid), -1)
+                        if idx >= 0:
+                            detail = {**detail, "messages": msgs[idx + 1:], "incremental": True}
+                        else:
+                            detail = {**detail, "incremental": False}
+                    return (200, detail)
+                if method == "PATCH":
+                    res = self.group_chat.update_group(gid, body)
+                    return (200 if res.get("ok") else 404, res)
+                if method == "DELETE":
+                    return (200, self.group_chat.delete_group(gid))
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "groups":
+                gid, sub = parts[2], parts[3]
+                if method == "POST" and sub == "members":
+                    res = self.group_chat.add_member(gid, body)
+                    return (200 if res.get("ok") else 400, res)
+                if method == "POST" and sub == "attachments":
+                    res = self.group_chat.save_attachment(
+                        gid,
+                        str(body.get("filename") or "file"),
+                        str(body.get("data_base64") or ""),
+                        mime_type=str(body.get("mime_type") or ""),
+                    )
+                    return (200 if res.get("ok") else 400, res)
+                if method == "POST" and sub == "messages":
+                    res = self.group_chat.send_user_message(
+                        gid,
+                        str(body.get("content") or ""),
+                        target_member_id=body.get("target_member_id"),
+                        attachments=body.get("attachments") if isinstance(body.get("attachments"), list) else None,
+                    )
+                    return (200 if res.get("ok") else 400, res)
+                if method == "POST" and sub == "cancel":
+                    return (200, self.group_chat.cancel_run(gid))
+                if method == "PATCH" and sub == "policy":
+                    return (200, self.group_chat.update_group_policy(gid, body))
+                if method == "POST" and sub == "summarize-handoff":
+                    res = self.group_chat.summarize_group_handoff(
+                        gid,
+                        str(body.get("member_id") or ""),
+                        new_lead_member_id=body.get("new_lead_member_id"),
+                    )
+                    return (200 if res.get("ok") else 400, res)
+            if len(parts) == 5 and parts[0] == "api" and parts[1] == "groups" and parts[3] == "attachments":
+                gid, att_id = parts[2], parts[4]
+                if method == "GET":
+                    res = self.group_chat.get_attachment(gid, att_id)
+                    return (200 if res.get("ok") else 404, res)
+            if len(parts) == 5 and parts[0] == "api" and parts[1] == "groups" and parts[3] == "members":
+                gid, mid = parts[2], parts[4]
+                if method == "PATCH":
+                    res = self.group_chat.update_member(gid, mid, body)
+                    return (200 if res.get("ok") else 404, res)
+                if method == "DELETE":
+                    res = self.group_chat.remove_member(gid, mid)
+                    return (200 if res.get("ok") else 404, res)
+            if len(parts) == 6 and parts[0] == "api" and parts[1] == "groups" and parts[3] == "members" and parts[5] == "compact":
+                gid, mid = parts[2], parts[4]
+                if method == "POST":
+                    res = self.group_chat.compact_member_context(gid, mid)
+                    return (200 if res.get("ok") else 400, res)
+            if len(parts) == 6 and parts[0] == "api" and parts[1] == "groups" and parts[3] == "members" and parts[5] == "reset-session":
+                gid, mid = parts[2], parts[4]
+                if method == "POST":
+                    res = self.group_chat.replace_member_session(gid, mid)
+                    return (200 if res.get("ok") else 400, res)
+            if len(parts) == 6 and parts[0] == "api" and parts[1] == "groups" and parts[3] == "messages" and parts[5] == "save-memory":
+                gid, msg_id = parts[2], parts[4]
+                if method == "POST":
+                    res = self.group_chat.save_message_to_memory(gid, msg_id)
+                    return (200 if res.get("ok") else 404, res)
+
         return (404, {"error": f"Unknown route {method} {path}"})
 
 

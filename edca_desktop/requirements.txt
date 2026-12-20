@@ -7,3 +7,8 @@ paddlenlp==2.6.1
 protobuf<=3.20.2
 numpy>=1.24.0
 psutil>=5.9.0
+
+# Optional local Voice Assistant subsystem (offline KWS/ASR + mic capture)
+sherpa-onnx>=1.10.0
+sounddevice>=0.4.6
+pypinyin>=0.50.0

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 from copy import copy
@@ -30,6 +31,7 @@ class DesktopDB:
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = str(db_path)
         self.last_migration_backup_path: Optional[str] = None
+        self._lock = threading.RLock()
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode = WAL;")
@@ -191,6 +193,69 @@ class DesktopDB:
                 rolled_back_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_recur_snap_job ON re_curation_snapshots(job_id, batch_index);
+            CREATE TABLE IF NOT EXISTS agent_groups (
+                group_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                workspace_dir TEXT NOT NULL DEFAULT '',
+                space_id TEXT NOT NULL DEFAULT 'personal',
+                access_mode TEXT NOT NULL DEFAULT 'workspace_write',
+                max_rounds INTEGER NOT NULL DEFAULT 3,
+                auto_save_memory INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'idle',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS group_members (
+                member_id TEXT PRIMARY KEY,
+                group_id TEXT NOT NULL,
+                agent_type TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'worker',
+                specialty TEXT NOT NULL DEFAULT '',
+                session_id TEXT NOT NULL DEFAULT '',
+                session_title TEXT NOT NULL DEFAULT '',
+                model_override TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (group_id) REFERENCES agent_groups(group_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_group_members_gid ON group_members(group_id, sort_order);
+            CREATE TABLE IF NOT EXISTS group_messages (
+                message_id TEXT PRIMARY KEY,
+                group_id TEXT NOT NULL,
+                run_id TEXT NOT NULL DEFAULT '',
+                sender_type TEXT NOT NULL,
+                member_id TEXT NOT NULL DEFAULT '',
+                sender_name TEXT NOT NULL,
+                agent_type TEXT NOT NULL DEFAULT '',
+                role_badge TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                meta_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (group_id) REFERENCES agent_groups(group_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_group_messages_gid ON group_messages(group_id, created_at);
+            CREATE TABLE IF NOT EXISTS group_tasks (
+                task_id TEXT PRIMARY KEY,
+                group_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                round_index INTEGER NOT NULL DEFAULT 1,
+                title TEXT NOT NULL,
+                instruction TEXT NOT NULL,
+                assignee_member_id TEXT NOT NULL,
+                assignee_name TEXT NOT NULL DEFAULT '',
+                created_by_member_id TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                result_text TEXT NOT NULL DEFAULT '',
+                error_text TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (group_id) REFERENCES agent_groups(group_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_group_tasks_gid ON group_tasks(group_id, created_at);
             """
         )
         mem_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(memories)")}
@@ -780,3 +845,269 @@ class DesktopDB:
             "scope_note": "包含当前未删除空间、记忆与可选原始消息；不含系统安全存储中的凭证和已删除项。",
             "spaces": self.list_spaces(), "memories": mems, "messages": msgs,
         }
+
+    # ------------------------------------------------------------------
+    # Multi-Agent Group Chat & Lead/Sub-Agent Orchestration persistence
+    # ------------------------------------------------------------------
+
+    def list_groups(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM agent_groups ORDER BY updated_at DESC").fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                g = dict(r)
+                g["auto_save_memory"] = bool(g.get("auto_save_memory"))
+                gid = g["group_id"]
+                m_rows = self.conn.execute(
+                    "SELECT member_id, agent_type, display_name, role, session_id, session_title, enabled FROM group_members WHERE group_id = ? ORDER BY sort_order ASC, created_at ASC",
+                    (gid,),
+                ).fetchall()
+                g["members"] = [dict(m) for m in m_rows]
+                g["member_count"] = len(m_rows)
+                msg_cnt = self.conn.execute("SELECT COUNT(*) FROM group_messages WHERE group_id = ?", (gid,)).fetchone()[0]
+                g["message_count"] = int(msg_cnt)
+                out.append(g)
+            return out
+
+    def get_group(self, group_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            r = self.conn.execute("SELECT * FROM agent_groups WHERE group_id = ?", (group_id,)).fetchone()
+            if not r:
+                return None
+            g = dict(r)
+            g["auto_save_memory"] = bool(g.get("auto_save_memory"))
+            return g
+
+    def create_group(
+        self,
+        name: str,
+        description: str = "",
+        workspace_dir: str = "",
+        space_id: str = "personal",
+        access_mode: str = "workspace_write",
+        max_rounds: int = 3,
+        auto_save_memory: bool = False,
+    ) -> Dict[str, Any]:
+        ts = now_iso()
+        gid = new_id("grp")
+        mode = access_mode if access_mode in ("read_only", "workspace_write", "full_access") else "workspace_write"
+        rounds = max(1, min(6, int(max_rounds or 3)))
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO agent_groups (group_id, name, description, workspace_dir, space_id, access_mode, max_rounds, auto_save_memory, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)",
+                (gid, name.strip() or "未命名协作群", description.strip(), workspace_dir.strip(), space_id.strip() or "personal", mode, rounds, 1 if auto_save_memory else 0, ts, ts),
+            )
+            self.conn.commit()
+        return self.get_group(gid) or {}
+
+    def update_group(self, group_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            cur = self.get_group(group_id)
+            if not cur:
+                return None
+            name = str(patch.get("name", cur["name"])).strip() or cur["name"]
+            description = str(patch.get("description", cur["description"])).strip()
+            workspace_dir = str(patch.get("workspace_dir", cur["workspace_dir"])).strip()
+            space_id = str(patch.get("space_id", cur["space_id"])).strip() or "personal"
+            raw_mode = str(patch.get("access_mode", cur["access_mode"]))
+            access_mode = raw_mode if raw_mode in ("read_only", "workspace_write", "full_access") else "workspace_write"
+            max_rounds = max(1, min(6, int(patch.get("max_rounds", cur["max_rounds"]) or 3)))
+            auto_save = 1 if bool(patch.get("auto_save_memory", cur["auto_save_memory"])) else 0
+            status = str(patch.get("status", cur["status"]))
+            self.conn.execute(
+                "UPDATE agent_groups SET name = ?, description = ?, workspace_dir = ?, space_id = ?, access_mode = ?, max_rounds = ?, auto_save_memory = ?, status = ?, updated_at = ? WHERE group_id = ?",
+                (name, description, workspace_dir, space_id, access_mode, max_rounds, auto_save, status, now_iso(), group_id),
+            )
+            self.conn.commit()
+            return self.get_group(group_id)
+
+    def delete_group(self, group_id: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM agent_groups WHERE group_id = ?", (group_id,))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def list_group_members(self, group_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM group_members WHERE group_id = ? ORDER BY CASE WHEN role = 'lead' THEN 0 ELSE 1 END, sort_order ASC, created_at ASC",
+                (group_id,),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["enabled"] = bool(d.get("enabled"))
+                out.append(d)
+            return out
+
+    def get_group_member(self, member_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            r = self.conn.execute("SELECT * FROM group_members WHERE member_id = ?", (member_id,)).fetchone()
+            if not r:
+                return None
+            d = dict(r)
+            d["enabled"] = bool(d.get("enabled"))
+            return d
+
+    def add_group_member(
+        self,
+        group_id: str,
+        agent_type: str,
+        display_name: str,
+        role: str = "worker",
+        specialty: str = "",
+        session_id: str = "",
+        session_title: str = "",
+        model_override: str = "",
+    ) -> Dict[str, Any]:
+        ts = now_iso()
+        mid = new_id("mem")
+        clean_role = "lead" if role == "lead" else "worker"
+        with self._lock:
+            if clean_role == "lead":
+                self.conn.execute("UPDATE group_members SET role = 'worker', updated_at = ? WHERE group_id = ? AND role = 'lead'", (ts, group_id))
+            cnt = self.conn.execute("SELECT COUNT(*) FROM group_members WHERE group_id = ?", (group_id,)).fetchone()[0]
+            self.conn.execute(
+                "INSERT INTO group_members (member_id, group_id, agent_type, display_name, role, specialty, session_id, session_title, model_override, enabled, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+                (mid, group_id, agent_type.strip(), display_name.strip() or agent_type, clean_role, specialty.strip(), session_id.strip(), session_title.strip(), model_override.strip(), int(cnt), ts, ts),
+            )
+            self.conn.execute("UPDATE agent_groups SET updated_at = ? WHERE group_id = ?", (ts, group_id))
+            self.conn.commit()
+        return self.get_group_member(mid) or {}
+
+    def update_group_member(self, member_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        ts = now_iso()
+        with self._lock:
+            cur = self.get_group_member(member_id)
+            if not cur:
+                return None
+            gid = cur["group_id"]
+            new_role = "lead" if str(patch.get("role", cur["role"])) == "lead" else "worker"
+            if new_role == "lead" and cur["role"] != "lead":
+                self.conn.execute("UPDATE group_members SET role = 'worker', updated_at = ? WHERE group_id = ? AND role = 'lead' AND member_id != ?", (ts, gid, member_id))
+            self.conn.execute(
+                "UPDATE group_members SET display_name = ?, role = ?, specialty = ?, session_id = ?, session_title = ?, model_override = ?, enabled = ?, updated_at = ? WHERE member_id = ?",
+                (
+                    str(patch.get("display_name", cur["display_name"])).strip() or cur["display_name"],
+                    new_role,
+                    str(patch.get("specialty", cur["specialty"])).strip(),
+                    str(patch.get("session_id", cur["session_id"])).strip(),
+                    str(patch.get("session_title", cur["session_title"])).strip(),
+                    str(patch.get("model_override", cur["model_override"])).strip(),
+                    1 if bool(patch.get("enabled", cur["enabled"])) else 0,
+                    ts,
+                    member_id,
+                ),
+            )
+            self.conn.execute("UPDATE agent_groups SET updated_at = ? WHERE group_id = ?", (ts, gid))
+            self.conn.commit()
+            return self.get_group_member(member_id)
+
+    def delete_group_member(self, member_id: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM group_members WHERE member_id = ?", (member_id,))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    def list_group_messages(self, group_id: str, limit: int = 200) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM group_messages WHERE group_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?",
+                (group_id, max(1, int(limit))),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["meta"] = json.loads(d.pop("meta_json", "{}") or "{}")
+                except Exception:
+                    d["meta"] = {}
+                out.append(d)
+            return out
+
+    def get_group_message(self, message_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            r = self.conn.execute("SELECT * FROM group_messages WHERE message_id = ?", (message_id,)).fetchone()
+            if not r:
+                return None
+            d = dict(r)
+            try:
+                d["meta"] = json.loads(d.pop("meta_json", "{}") or "{}")
+            except Exception:
+                d["meta"] = {}
+            return d
+
+    def add_group_message(
+        self,
+        group_id: str,
+        sender_type: str,
+        sender_name: str,
+        content: str,
+        run_id: str = "",
+        member_id: str = "",
+        agent_type: str = "",
+        role_badge: str = "",
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        ts = now_iso()
+        mid = new_id("gmsg")
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO group_messages (message_id, group_id, run_id, sender_type, member_id, sender_name, agent_type, role_badge, content, meta_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (mid, group_id, run_id, sender_type, member_id, sender_name, agent_type, role_badge, content, json.dumps(meta or {}, ensure_ascii=False), ts),
+            )
+            self.conn.execute("UPDATE agent_groups SET updated_at = ? WHERE group_id = ?", (ts, group_id))
+            self.conn.commit()
+        return self.get_group_message(mid) or {}
+
+    def list_group_tasks(self, group_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM group_tasks WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (group_id, max(1, int(limit))),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def create_group_task(
+        self,
+        group_id: str,
+        run_id: str,
+        round_index: int,
+        title: str,
+        instruction: str,
+        assignee_member_id: str,
+        assignee_name: str,
+        created_by_member_id: str = "",
+    ) -> Dict[str, Any]:
+        ts = now_iso()
+        tid = new_id("gtask")
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO group_tasks (task_id, group_id, run_id, round_index, title, instruction, assignee_member_id, assignee_name, created_by_member_id, status, result_text, error_text, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', '', ?, ?)",
+                (tid, group_id, run_id, int(round_index), title.strip() or "子任务", instruction.strip(), assignee_member_id, assignee_name, created_by_member_id, ts, ts),
+            )
+            self.conn.commit()
+            r = self.conn.execute("SELECT * FROM group_tasks WHERE task_id = ?", (tid,)).fetchone()
+            return dict(r) if r else {}
+
+    def update_group_task(
+        self,
+        task_id: str,
+        status: str,
+        result_text: Optional[str] = None,
+        error_text: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        ts = now_iso()
+        with self._lock:
+            cur = self.conn.execute("SELECT * FROM group_tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if not cur:
+                return None
+            res = cur["result_text"] if result_text is None else result_text
+            err = cur["error_text"] if error_text is None else error_text
+            self.conn.execute(
+                "UPDATE group_tasks SET status = ?, result_text = ?, error_text = ?, updated_at = ? WHERE task_id = ?",
+                (status, res, err, ts, task_id),
+            )
+            self.conn.commit()
+            r = self.conn.execute("SELECT * FROM group_tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return dict(r) if r else None

@@ -1,0 +1,131 @@
+"""Loopback callback for the authenticated tsnet listener only."""
+import json
+import re
+import secrets
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit, parse_qs
+
+
+class Gateway:
+    def __init__(self, directory, dispatch):
+        self.file = directory / "permissions.json"
+        self.dispatch = dispatch
+        self.server = None
+        self.recent = {}
+        self.grants = {}
+        if self.file.is_file():
+            try:
+                saved = json.loads(self.file.read_text("utf8"))
+                if isinstance(saved, dict):
+                    self.grants = {k: v for k, v in saved.items()
+                                   if isinstance(v, list) and all(x in ("memory", "chat") for x in v)}
+            except (ValueError, OSError):
+                pass
+
+    def grant(self, body, status):
+        peer, scopes = body.get("peer_id"), body.get("scopes")
+        if not isinstance(peer, str) or not peer or not isinstance(scopes, list) or any(
+                s not in ("memory", "chat") for s in scopes):
+            raise ValueError("bad grant")
+        updated = self.grants.copy()
+        if scopes:
+            if status.get("mode") != "tsnet" or not any(
+                    p.get("id") == peer for p in status.get("peers") or []):
+                raise ValueError("unknown device")
+            updated[peer] = sorted(set(scopes))
+        else:
+            updated.pop(peer, None)
+        self.file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(updated), "utf8")
+        tmp.replace(self.file)
+        self.grants = updated
+
+    def active(self, peer):
+        stamp = self.recent.get(peer)
+        return stamp is not None and time.monotonic() - stamp < 20
+
+    def route(self, peer, request):
+        # The helper supplies the WhoIs identity, never trust a peer ID from JSON.
+        if (peer and isinstance(request, dict) and request.get("method") == "GET"
+                and request.get("path") == "/api/health"):
+            self.recent[peer] = time.monotonic()
+        scopes = self.grants.get(peer)
+        if not scopes:
+            return 403, {"error": "device_not_authorized"}
+        method, raw = request["method"], request["path"]
+        body = request.get("body", {})
+        if not isinstance(body, dict) or not raw.startswith("/api/"):
+            return 400, {"error": "bad_request"}
+        url = urlsplit(raw)
+        path = url.path
+        if method == "GET" and path == "/api/health":
+            return 200, {"ok": True, "scopes": scopes}
+        if "memory" in scopes and (
+            (method == "GET" and path in ("/api/spaces", "/api/memories", "/api/memories/manifest")) or
+            (method == "POST" and path in ("/api/memories", "/api/memories/batch")) or
+            (method == "PATCH" and re.fullmatch(r"/api/memories/[\w-]+/metadata", path)) or
+            (method == "DELETE" and re.fullmatch(r"/api/memories/[\w-]+", path))
+        ):
+            if method == "PATCH" and "pinned" in body:
+                if set(body) != {"pinned"} or type(body["pinned"]) is not bool:
+                    return 400, {"error": "invalid_pin"}
+                return self.dispatch("POST", path[:-len("metadata")] + "pin", {}, body)
+            if method == "DELETE":
+                return self.dispatch(method, path, {}, {"mode": "memory_only"})
+            return self.dispatch(method, path, parse_qs(url.query, max_num_fields=12), body)
+        if "chat" in scopes:
+            if method == "GET" and (path == "/api/groups" or re.fullmatch(r"/api/groups/grp_[\w-]+", path)):
+                return self.dispatch(method, path, parse_qs(url.query, max_num_fields=12), {})
+            if method == "POST" and re.fullmatch(r"/api/groups/grp_[\w-]+/(messages|cancel)", path):
+                return self.dispatch(method, path, {}, {k: body[k] for k in ("content", "target_member_id") if k in body})
+            if "memory" in scopes and method == "POST" and re.fullmatch(
+                    r"/api/groups/grp_[\w-]+/messages/[\w-]+/save-memory", path):
+                return self.dispatch(method, path, {}, body)
+        return 403, {"error": "operation_not_allowed"}
+
+    def start(self):
+        self.stop()
+        key = secrets.token_urlsafe(32)
+        gateway = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.connection.settimeout(10)
+                try:
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if (self.path != "/request" or gateway.server is not self.server or
+                            not secrets.compare_digest(self.headers.get("X-Link-Key", ""), key)):
+                        code, data = 403, {"error": "forbidden"}
+                    elif not 0 < size <= 131072:
+                        code, data = 413, {"error": "invalid_request_size"}
+                    else:
+                        code, data = gateway.route(self.headers.get("X-Link-Peer"), json.loads(self.rfile.read(size)))
+                    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+                    if len(raw) > 8 << 20:
+                        code, raw = 413, b'{"error":"response_too_large"}'
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    code, raw = 400, b'{"error":"invalid_request"}'
+                except Exception:
+                    code, raw = 500, b'{"error":"request_failed"}'
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, args=(0.1,), daemon=True).start()
+        return self.server.server_port, key
+
+    def stop(self):
+        server, self.server = self.server, None
+        self.recent.clear()
+        if server:
+            server.shutdown()
+            server.server_close()

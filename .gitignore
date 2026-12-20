@@ -23,3 +23,10 @@ edca_desktop/models/bge-small-zh-v1.5/*.safetensors
 edca_desktop/models/bge-small-zh-v1.5/*.bin
 edca_desktop/models/uie-nano/*.pdparams
 edca_desktop/models/uie-nano/static/
+
+edca_desktop/models/voice/**/*.onnx
+
+# Local backups, obsolete helper binary, and standalone mobile repo
+backups/
+edca_mobile/
+edca_desktop/net_engine/windows/dist/edca-tsnet.exe

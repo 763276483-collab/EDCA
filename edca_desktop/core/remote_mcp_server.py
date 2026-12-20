@@ -500,7 +500,15 @@ class RemoteMCPManager:
             self.stop_cloudflared_tunnel()
             self._tunnel_error = None
             self._tunnel_url = ""
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            win_kwargs: Dict[str, Any] = {}
+            if os.name == "nt":
+                si = subprocess.STARTUPINFO()
+                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+                win_kwargs = {
+                    "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                    "startupinfo": si,
+                }
             try:
                 proc = subprocess.Popen(
                     [exe, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{self._actual_port}"],
@@ -509,7 +517,7 @@ class RemoteMCPManager:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    creationflags=creationflags,
+                    **win_kwargs,
                 )
                 self._tunnel_proc = proc
 
