@@ -900,11 +900,21 @@ class EDCACoreApp:
                     )
                     return (200 if res.get("ok") else 400, res)
                 if method == "POST" and sub == "messages":
+                    extra_msg_kwargs: Dict[str, Any] = {}
+                    if "mode" in body:
+                        extra_msg_kwargs["mode"] = str(body.get("mode") or "dev")
+                    if "council_rounds" in body:
+                        extra_msg_kwargs["council_rounds"] = int(body.get("council_rounds") or 2)
+                    if "max_steps" in body:
+                        extra_msg_kwargs["max_steps"] = int(body.get("max_steps") or 5)
+                    if "budget_minutes" in body:
+                        extra_msg_kwargs["budget_minutes"] = int(body.get("budget_minutes") or 40)
                     res = self.group_chat.send_user_message(
                         gid,
                         str(body.get("content") or ""),
                         target_member_id=body.get("target_member_id"),
                         attachments=body.get("attachments") if isinstance(body.get("attachments"), list) else None,
+                        **extra_msg_kwargs,
                     )
                     return (200 if res.get("ok") else 400, res)
                 if method == "POST" and sub == "cancel":
@@ -918,11 +928,44 @@ class EDCACoreApp:
                         new_lead_member_id=body.get("new_lead_member_id"),
                     )
                     return (200 if res.get("ok") else 400, res)
+                if method == "GET" and sub == "schedules":
+                    res = self.group_chat.list_group_schedules(gid)
+                    return (200 if res.get("ok") else 404, res)
+                if method == "POST" and sub == "schedules":
+                    res = self.group_chat.create_group_schedule(gid, body)
+                    return (200 if res.get("ok") else 400, res)
+                if method == "GET" and sub == "goals":
+                    res = self.group_chat.list_group_goals(gid)
+                    return (200 if res.get("ok") else 404, res)
+                if method == "POST" and sub == "goals":
+                    res = self.group_chat.create_group_goal(gid, body)
+                    return (200 if res.get("ok") else 400, res)
             if len(parts) == 5 and parts[0] == "api" and parts[1] == "groups" and parts[3] == "attachments":
                 gid, att_id = parts[2], parts[4]
                 if method == "GET":
                     res = self.group_chat.get_attachment(gid, att_id)
                     return (200 if res.get("ok") else 404, res)
+            if len(parts) == 5 and parts[0] == "api" and parts[1] == "groups" and parts[3] == "goals":
+                gid, goal_id = parts[2], parts[4]
+                if method == "PATCH":
+                    res = self.group_chat.update_group_goal(gid, goal_id, body)
+                    return (200 if res.get("ok") else 400, res)
+                if method == "DELETE":
+                    res = self.group_chat.delete_group_goal(gid, goal_id)
+                    return (200 if res.get("ok") else 404, res)
+            if len(parts) == 5 and parts[0] == "api" and parts[1] == "groups" and parts[3] == "schedules":
+                gid, sid = parts[2], parts[4]
+                if method == "PATCH":
+                    res = self.group_chat.update_group_schedule(gid, sid, body)
+                    return (200 if res.get("ok") else 400, res)
+                if method == "DELETE":
+                    res = self.group_chat.delete_group_schedule(gid, sid)
+                    return (200 if res.get("ok") else 404, res)
+            if len(parts) == 6 and parts[0] == "api" and parts[1] == "groups" and parts[3] == "schedules" and parts[5] == "run":
+                gid, sid = parts[2], parts[4]
+                if method == "POST":
+                    res = self.group_chat.run_group_schedule_now(gid, sid)
+                    return (200 if res.get("ok") else 400, res)
             if len(parts) == 5 and parts[0] == "api" and parts[1] == "groups" and parts[3] == "members":
                 gid, mid = parts[2], parts[4]
                 if method == "PATCH":

@@ -14,6 +14,7 @@ import mimetypes
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -325,6 +326,43 @@ def discover_local_agent_sessions(agent_type: str, limit: int = 40) -> List[Dict
         if len(results) >= limit:
             break
     return results
+
+
+def _notify_windows_toast(title: str, body: str) -> None:
+    """Show a non-blocking Windows bottom-right balloon notification without flashing a console."""
+    if os.name != "nt" or os.environ.get("EDCA_DISABLE_TOAST") == "1" or "unittest" in sys.modules:
+        return
+    clean_title = (title or "EDCA 任务完成").replace("\r", " ").replace("\n", " ").strip()[:64]
+    clean_body = (body or "群聊任务已结束，请查看结果。").replace("\r", " ").replace("\n", " ").strip()[:220]
+    if not clean_body:
+        clean_body = "群聊任务已结束，请查看结果。"
+
+    def _worker() -> None:
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "Add-Type -AssemblyName System.Drawing; "
+            "$n = New-Object System.Windows.Forms.NotifyIcon; "
+            "$n.Icon = [System.Drawing.SystemIcons]::Information; "
+            "$n.Visible = $true; "
+            "$n.ShowBalloonTip(6000, $env:EDCA_TOAST_TITLE, $env:EDCA_TOAST_BODY, [System.Windows.Forms.ToolTipIcon]::Info); "
+            "Start-Sleep -Milliseconds 6500; "
+            "$n.Dispose()"
+        )
+        env = os.environ.copy()
+        env["EDCA_TOAST_TITLE"] = clean_title
+        env["EDCA_TOAST_BODY"] = clean_body
+        try:
+            subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **_hidden_win_kwargs(),
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True, name="edca-win-toast").start()
 
 
 def _hidden_win_kwargs() -> Dict[str, Any]:
@@ -1129,6 +1167,9 @@ def build_group_agent_argv(
         argv = [exe, "--output-format", "stream-json"]
         if read_only:
             argv.append("--sandbox")
+            argv.extend(["--settings", '{"permissions":{"allow":["mcp(*)"]}}'])
+        else:
+            argv.append("--dangerously-skip-permissions")
         if model:
             argv.extend(["--model", model])
         if sid:
@@ -1274,12 +1315,407 @@ class GroupChatService:
         self._agent_cache: Optional[Dict[str, Dict[str, Any]]] = None
         self._agent_cache_at: float = 0.0
         self._model_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._sched_stop = threading.Event()
+        self._sched_thread = threading.Thread(
+            target=self._scheduler_loop,
+            daemon=True,
+            name="edca-group-scheduler",
+        )
+        self._sched_thread.start()
 
     def shutdown(self) -> None:
+        self._sched_stop.set()
         with self._lock:
             runs = list(self._active_runs.values())
         for r in runs:
             r.cancel()
+
+    @staticmethod
+    def _normalize_daily_time(raw: str) -> str:
+        text = str(raw or "").strip()
+        m = re.fullmatch(r"(\d{1,2}):(\d{2})", text)
+        if not m:
+            return "09:00"
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            return "09:00"
+        return f"{hh:02d}:{mm:02d}"
+
+    @classmethod
+    def compute_next_run(
+        cls,
+        schedule_type: str,
+        daily_time: str = "09:00",
+        interval_minutes: int = 180,
+        now_dt: Optional[datetime] = None,
+    ) -> str:
+        now = now_dt or datetime.now().astimezone()
+        if now.tzinfo is None:
+            now = now.astimezone()
+        if schedule_type == "daily":
+            hhmm = cls._normalize_daily_time(daily_time)
+            hh, mm = int(hhmm[:2]), int(hhmm[3:])
+            target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if target <= now:
+                target = target + timedelta(days=1)
+            return target.isoformat(timespec="seconds")
+        mins = max(5, min(10080, int(interval_minutes or 180)))
+        return (now + timedelta(minutes=mins)).isoformat(timespec="seconds")
+
+    def _scheduler_loop(self) -> None:
+        # Initial short wait so daemon finishes booting before first poll.
+        if self._sched_stop.wait(5.0):
+            return
+        while not self._sched_stop.is_set():
+            try:
+                self.poll_due_schedules()
+            except Exception:
+                pass
+            if self._sched_stop.wait(15.0):
+                return
+
+    def poll_due_schedules(self, now_dt: Optional[datetime] = None) -> List[Dict[str, Any]]:
+        """Check and trigger any enabled group schedules whose next_run_at <= now."""
+        now = now_dt or datetime.now().astimezone()
+        if now.tzinfo is None:
+            now = now.astimezone()
+        db = getattr(self.app, "active_db", None)
+        if db is None:
+            return []
+        triggered: List[Dict[str, Any]] = []
+        for sched in db.list_group_schedules():
+            if not sched.get("enabled"):
+                continue
+            raw_next = str(sched.get("next_run_at") or "").strip()
+            if not raw_next:
+                next_iso = self.compute_next_run(
+                    sched.get("schedule_type", "interval"),
+                    sched.get("daily_time", "09:00"),
+                    int(sched.get("interval_minutes") or 180),
+                    now,
+                )
+                db.update_group_schedule(sched["schedule_id"], {"next_run_at": next_iso})
+                continue
+            try:
+                due_dt = datetime.fromisoformat(raw_next)
+                if due_dt.tzinfo is None:
+                    due_dt = due_dt.replace(tzinfo=now.tzinfo)
+            except ValueError:
+                next_iso = self.compute_next_run(
+                    sched.get("schedule_type", "interval"),
+                    sched.get("daily_time", "09:00"),
+                    int(sched.get("interval_minutes") or 180),
+                    now,
+                )
+                db.update_group_schedule(sched["schedule_id"], {"next_run_at": next_iso})
+                continue
+            if due_dt <= now:
+                res = self._execute_schedule(sched, now, advance_next=True)
+                triggered.append(res)
+        return triggered
+
+    def _execute_schedule(
+        self,
+        sched: Dict[str, Any],
+        now_dt: Optional[datetime] = None,
+        *,
+        advance_next: bool = True,
+    ) -> Dict[str, Any]:
+        now = now_dt or datetime.now().astimezone()
+        if now.tzinfo is None:
+            now = now.astimezone()
+        db = self.app.active_db
+        sid = sched["schedule_id"]
+        gid = sched["group_id"]
+        patch: Dict[str, Any] = {}
+        if advance_next:
+            patch["next_run_at"] = self.compute_next_run(
+                sched.get("schedule_type", "interval"),
+                sched.get("daily_time", "09:00"),
+                int(sched.get("interval_minutes") or 180),
+                now,
+            )
+        with self._lock:
+            is_busy = gid in self._active_runs
+        if is_busy:
+            patch["last_status"] = "skipped_busy"
+            patch["last_error"] = "触发时群聊正在执行其他任务，已跳过本次执行"
+            updated = db.update_group_schedule(sid, patch) or sched
+            return {"ok": False, "skipped": True, "error": patch["last_error"], "schedule": updated}
+        title = str(sched.get("title") or "定时任务").strip()
+        prompt = str(sched.get("prompt") or "").strip()
+        target_mid = str(sched.get("target_member_id") or "").strip() or None
+        advance_goals = bool(sched.get("advance_goals", False))
+        if advance_goals:
+            goals = db.list_group_goals(gid)
+            remaining = [g for g in goals if g.get("status") in ("todo", "in_progress")]
+            if goals and not remaining:
+                patch["enabled"] = False
+                patch["next_run_at"] = ""
+                patch["last_status"] = "ok"
+                patch["last_error"] = "所有长期目标已完成，已自动暂停定时任务"
+                updated = db.update_group_schedule(sid, patch) or sched
+                db.add_group_message(
+                    group_id=gid,
+                    sender_type="system",
+                    sender_name="系统",
+                    content=f"定时任务「{title}」检测到长期目标清单已全部完成，已自动暂停调度。",
+                )
+                return {"ok": True, "skipped": True, "schedule": updated}
+            content = f"【定时接力 · {title}】\n{prompt}" if prompt else f"【定时接力 · {title}】自动推进未完成的长期目标清单。"
+            res = self.send_user_message(gid, content, target_member_id=target_mid, mode="goal", max_steps=3)
+        else:
+            content = f"【定时任务 · {title}】\n{prompt}" if prompt else f"【定时任务 · {title}】"
+            res = self.send_user_message(gid, content, target_member_id=target_mid)
+        patch["last_run_at"] = now.isoformat(timespec="seconds")
+        if res.get("ok"):
+            patch["last_status"] = "ok"
+            patch["last_error"] = ""
+            patch["run_count"] = int(sched.get("run_count") or 0) + 1
+        else:
+            patch["last_status"] = "error"
+            patch["last_error"] = str(res.get("error") or "触发失败")
+        updated = db.update_group_schedule(sid, patch) or sched
+        return {"ok": bool(res.get("ok")), "run_id": res.get("run_id"), "error": res.get("error"), "schedule": updated}
+
+    def list_group_schedules(self, group_id: str) -> Dict[str, Any]:
+        db = self.app.active_db
+        if not db.get_group(group_id):
+            return {"ok": False, "error": "群聊不存在。", "schedules": []}
+        return {"ok": True, "schedules": db.list_group_schedules(group_id)}
+
+    def create_group_schedule(self, group_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        db = self.app.active_db
+        if not db.get_group(group_id):
+            return {"ok": False, "error": "群聊不存在。"}
+        title = str(body.get("title") or "").strip()
+        prompt = str(body.get("prompt") or "").strip()
+        if not prompt:
+            return {"ok": False, "error": "定时任务指令内容不能为空。"}
+        if not title:
+            title = prompt[:24]
+        stype = str(body.get("schedule_type") or "interval").strip().lower()
+        if stype not in ("daily", "interval"):
+            return {"ok": False, "error": "schedule_type 必须为 daily 或 interval。"}
+        daily_time = self._normalize_daily_time(str(body.get("daily_time") or "09:00"))
+        try:
+            interval_minutes = max(5, min(10080, int(body.get("interval_minutes") or 180)))
+        except (TypeError, ValueError):
+            interval_minutes = 180
+        enabled = bool(body.get("enabled", True))
+        advance_goals = bool(body.get("advance_goals", False))
+        target_mid = str(body.get("target_member_id") or "").strip()
+        if target_mid and not any(m["member_id"] == target_mid for m in db.list_group_members(group_id)):
+            target_mid = ""
+        next_run_at = self.compute_next_run(stype, daily_time, interval_minutes) if enabled else ""
+        created = db.create_group_schedule(
+            group_id=group_id,
+            title=title,
+            prompt=prompt,
+            schedule_type=stype,
+            daily_time=daily_time,
+            interval_minutes=interval_minutes,
+            target_member_id=target_mid,
+            enabled=enabled,
+            advance_goals=advance_goals,
+            next_run_at=next_run_at,
+        )
+        return {"ok": True, "schedule": created}
+
+    def update_group_schedule(self, group_id: str, schedule_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        db = self.app.active_db
+        cur = db.get_group_schedule(schedule_id)
+        if not cur or cur.get("group_id") != group_id:
+            return {"ok": False, "error": "定时任务不存在。"}
+        patch: Dict[str, Any] = {}
+        if "title" in body:
+            t = str(body.get("title") or "").strip()
+            if t:
+                patch["title"] = t
+        if "prompt" in body:
+            p = str(body.get("prompt") or "").strip()
+            if not p:
+                return {"ok": False, "error": "定时任务指令内容不能为空。"}
+            patch["prompt"] = p
+        if "schedule_type" in body:
+            st = str(body.get("schedule_type") or "").strip().lower()
+            if st not in ("daily", "interval"):
+                return {"ok": False, "error": "schedule_type 必须为 daily 或 interval。"}
+            patch["schedule_type"] = st
+        if "daily_time" in body:
+            patch["daily_time"] = self._normalize_daily_time(str(body.get("daily_time") or "09:00"))
+        if "interval_minutes" in body:
+            try:
+                patch["interval_minutes"] = max(5, min(10080, int(body.get("interval_minutes") or 180)))
+            except (TypeError, ValueError):
+                pass
+        if "target_member_id" in body:
+            tmid = str(body.get("target_member_id") or "").strip()
+            if tmid and not any(m["member_id"] == tmid for m in db.list_group_members(group_id)):
+                tmid = ""
+            patch["target_member_id"] = tmid
+        if "enabled" in body:
+            patch["enabled"] = bool(body.get("enabled"))
+        if "advance_goals" in body:
+            patch["advance_goals"] = bool(body.get("advance_goals"))
+
+        final_enabled = patch.get("enabled", cur["enabled"])
+        timing_changed = any(k in patch for k in ("schedule_type", "daily_time", "interval_minutes", "enabled"))
+        if timing_changed:
+            if final_enabled:
+                patch["next_run_at"] = self.compute_next_run(
+                    patch.get("schedule_type", cur["schedule_type"]),
+                    patch.get("daily_time", cur["daily_time"]),
+                    int(patch.get("interval_minutes", cur["interval_minutes"])),
+                )
+            else:
+                patch["next_run_at"] = ""
+        updated = db.update_group_schedule(schedule_id, patch)
+        return {"ok": True, "schedule": updated}
+
+    def delete_group_schedule(self, group_id: str, schedule_id: str) -> Dict[str, Any]:
+        db = self.app.active_db
+        cur = db.get_group_schedule(schedule_id)
+        if not cur or cur.get("group_id") != group_id:
+            return {"ok": False, "error": "定时任务不存在。"}
+        ok = db.delete_group_schedule(schedule_id)
+        return {"ok": ok, "schedule_id": schedule_id}
+
+    def run_group_schedule_now(self, group_id: str, schedule_id: str) -> Dict[str, Any]:
+        db = self.app.active_db
+        cur = db.get_group_schedule(schedule_id)
+        if not cur or cur.get("group_id") != group_id:
+            return {"ok": False, "error": "定时任务不存在。"}
+        return self._execute_schedule(cur, advance_next=bool(cur.get("enabled")))
+
+    # ---- Persistent Group Goals CRUD ----
+
+    def list_group_goals(self, group_id: str) -> Dict[str, Any]:
+        db = self.app.active_db
+        if not db.get_group(group_id):
+            return {"ok": False, "error": "群聊不存在。", "goals": []}
+        return {"ok": True, "goals": db.list_group_goals(group_id)}
+
+    def create_group_goal(self, group_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        db = self.app.active_db
+        if not db.get_group(group_id):
+            return {"ok": False, "error": "群聊不存在。"}
+        valid_mids = {m["member_id"] for m in db.list_group_members(group_id)}
+        # Support batch creation via {"items": [{title, acceptance, ...}, ...]}
+        if isinstance(body.get("items"), list):
+            created_list: List[Dict[str, Any]] = []
+            for item in body["items"][:30]:
+                if isinstance(item, str):
+                    t = item.strip()
+                    acc = ""
+                    amid = ""
+                elif isinstance(item, dict):
+                    t = str(item.get("title") or "").strip()
+                    acc = str(item.get("acceptance") or "").strip()
+                    amid = str(item.get("assignee_member_id") or "").strip()
+                else:
+                    continue
+                if not t:
+                    continue
+                if amid not in valid_mids:
+                    amid = ""
+                created_list.append(db.create_group_goal(group_id, t, acceptance=acc, assignee_member_id=amid))
+            if not created_list:
+                return {"ok": False, "error": "没有有效的目标条目。"}
+            return {"ok": True, "goals": created_list}
+        title = str(body.get("title") or "").strip()
+        if not title:
+            return {"ok": False, "error": "目标标题不能为空。"}
+        acceptance = str(body.get("acceptance") or "").strip()
+        amid = str(body.get("assignee_member_id") or "").strip()
+        if amid not in valid_mids:
+            amid = ""
+        status = str(body.get("status") or "todo").strip()
+        created = db.create_group_goal(group_id, title, acceptance=acceptance, assignee_member_id=amid, status=status)
+        return {"ok": True, "goal": created}
+
+    def update_group_goal(self, group_id: str, goal_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        db = self.app.active_db
+        cur = db.get_group_goal(goal_id)
+        if not cur or cur.get("group_id") != group_id:
+            return {"ok": False, "error": "目标不存在。"}
+        patch: Dict[str, Any] = {}
+        if "title" in body and str(body.get("title") or "").strip():
+            patch["title"] = str(body["title"]).strip()
+        if "acceptance" in body:
+            patch["acceptance"] = str(body.get("acceptance") or "").strip()
+        if "status" in body and body.get("status") in ("todo", "in_progress", "blocked", "done"):
+            patch["status"] = body["status"]
+        if "progress_note" in body:
+            patch["progress_note"] = str(body.get("progress_note") or "").strip()
+        if "assignee_member_id" in body:
+            amid = str(body.get("assignee_member_id") or "").strip()
+            if amid and not any(m["member_id"] == amid for m in db.list_group_members(group_id)):
+                amid = ""
+            patch["assignee_member_id"] = amid
+        updated = db.update_group_goal(goal_id, patch)
+        return {"ok": True, "goal": updated}
+
+    def delete_group_goal(self, group_id: str, goal_id: str) -> Dict[str, Any]:
+        db = self.app.active_db
+        cur = db.get_group_goal(goal_id)
+        if not cur or cur.get("group_id") != group_id:
+            return {"ok": False, "error": "目标不存在。"}
+        ok = db.delete_group_goal(goal_id)
+        return {"ok": ok, "goal_id": goal_id}
+
+    # ---- Auto Context Compaction (60% threshold) ----
+
+    AUTO_COMPACT_THRESHOLD_PCT: float = 60.0
+
+    def _maybe_auto_compact_members(
+        self,
+        group_id: str,
+        members: List[Dict[str, Any]],
+        run: _ActiveRun,
+        threshold_pct: float = 60.0,
+    ) -> List[str]:
+        """Auto-compact any member whose estimated context usage >= threshold_pct (default 60%)."""
+        db = self.app.active_db
+        group = db.get_group(group_id)
+        if not group:
+            return []
+        policy = self.get_group_policy(group_id)
+        messages = db.list_group_messages(group_id, limit=300)
+        compacted_names: List[str] = []
+        for m in members:
+            stats = self._estimate_member_context(m, messages, policy)
+            pct = float(stats.get("usage_pct") or 0.0)
+            if pct >= threshold_pct:
+                res = self.compact_member_context(group_id, m["member_id"])
+                if res.get("ok"):
+                    compacted_names.append(m["display_name"])
+                    run.add_log(f"上下文达 {pct:.1f}% (≥{int(threshold_pct)}%)，已自动压缩 {m['display_name']} 上下文")
+                    digest = str(res.get("digest") or "").strip()
+                    if digest:
+                        try:
+                            db.create_memory(
+                                group.get("space_id") or "personal",
+                                f"[群聊自动压缩摘要 · {group['name']}] {m['display_name']} 阶段进展",
+                                digest,
+                                "group_chat",
+                                "system",
+                                "experience",
+                                keywords=[group["name"], "上下文自动压缩", m["display_name"]],
+                                category="项目进展",
+                            )
+                        except Exception:
+                            pass
+        if compacted_names:
+            db.add_group_message(
+                group_id=group_id,
+                sender_type="system",
+                sender_name="系统",
+                run_id=run.run_id,
+                content=f"上下文使用率达到 {int(threshold_pct)}% 阈值，已自动为 {', '.join(compacted_names)} 压缩上下文并将阶段摘要同步至 EDCA 长期记忆。",
+                meta={"auto_compact": True, "threshold_pct": threshold_pct},
+            )
+        return compacted_names
 
     def _get_session_lock(self, agent_type: str, session_id: str) -> threading.Lock:
         key = f"{agent_type}::{session_id or 'ephemeral'}"
@@ -1719,6 +2155,8 @@ class GroupChatService:
             "members": members,
             "messages": messages,
             "tasks": tasks,
+            "schedules": db.list_group_schedules(group_id),
+            "goals": db.list_group_goals(group_id),
             "active_run": active_run,
         }
 
@@ -1918,6 +2356,10 @@ class GroupChatService:
         content: str,
         target_member_id: Optional[str] = None,
         attachments: Optional[List[Dict[str, Any]]] = None,
+        mode: str = "dev",
+        council_rounds: int = 2,
+        max_steps: int = 5,
+        budget_minutes: int = 40,
     ) -> Dict[str, Any]:
         db = self.app.active_db
         group = db.get_group(group_id)
@@ -1988,7 +2430,10 @@ class GroupChatService:
                     resolved_target_id = m["member_id"]
                     break
 
-        meta: Dict[str, Any] = {"target_member_id": resolved_target_id or ""}
+        clean_mode = (mode or "dev").strip().lower()
+        if clean_mode not in ("dev", "council", "goal"):
+            clean_mode = "dev"
+        meta: Dict[str, Any] = {"target_member_id": resolved_target_id or "", "mode": clean_mode}
         if clean_atts:
             meta["attachments"] = clean_atts
 
@@ -2013,11 +2458,11 @@ class GroupChatService:
 
         worker = threading.Thread(
             target=self._run_orchestration_loop,
-            args=(group_id, run, prompt_text, resolved_target_id),
+            args=(group_id, run, prompt_text, resolved_target_id, clean_mode, int(council_rounds or 2), int(max_steps or 5), int(budget_minutes or 40)),
             daemon=True,
         )
         worker.start()
-        return {"ok": True, "run_id": run_id, "message": user_msg}
+        return {"ok": True, "run_id": run_id, "message": user_msg, "mode": clean_mode}
 
     # ------------------------------------------------------------------
     # Orchestration execution engine
@@ -2029,6 +2474,10 @@ class GroupChatService:
         run: _ActiveRun,
         user_text: str,
         target_member_id: Optional[str],
+        mode: str = "dev",
+        council_rounds: int = 2,
+        max_steps: int = 5,
+        budget_minutes: int = 40,
     ) -> None:
         db = self.app.active_db
         try:
@@ -2039,8 +2488,29 @@ class GroupChatService:
             if not members:
                 return
 
+            # Auto-compact any member >= 60% context usage before starting
+            self._maybe_auto_compact_members(group_id, members, run, threshold_pct=self.AUTO_COMPACT_THRESHOLD_PCT)
+
             # Retrieve relevant EDCA long-term memories once for this run
             memory_context = self._fetch_memory_context(group.get("space_id") or "personal", user_text)
+
+            # Mode C: Multi-Model Advisory Council (Blind -> Cross-Critique -> Verdict)
+            if mode == "council" and not target_member_id:
+                self._run_council_discussion(group, members, run, user_text, memory_context, council_rounds=council_rounds)
+                return
+
+            # Mode B: Long-Running Goal Advancement Loop
+            if mode == "goal" and not target_member_id:
+                self._run_goal_loop(
+                    group,
+                    members,
+                    run,
+                    user_text,
+                    memory_context,
+                    max_steps=max(1, min(12, max_steps)),
+                    budget_minutes=max(5, min(240, budget_minutes)),
+                )
+                return
 
             # Mode A: Direct @member invocation (bypass full lead loop)
             if target_member_id:
@@ -2179,6 +2649,23 @@ class GroupChatService:
                 db.update_group(group_id, {"status": "idle"})
             except Exception:
                 pass
+            if not run.cancel_event.is_set():
+                try:
+                    grp = db.get_group(group_id) or {}
+                    gname = str(grp.get("name") or "群聊协作")
+                    elapsed = max(1, int(time.time() - run.started_at))
+                    dur = f"{elapsed // 60}分{elapsed % 60}秒" if elapsed >= 60 else f"{elapsed}秒"
+                    mode_lbl = {"council": "参谋讨论", "goal": "持久推进"}.get(mode, "任务协作")
+                    msgs = db.list_group_messages(group_id, limit=12)
+                    latest = next(
+                        (m for m in reversed(msgs) if m.get("run_id") == run.run_id and m.get("sender_type") != "user"),
+                        None,
+                    )
+                    snippet = str((latest or {}).get("content") or "任务已结束，请打开 EDCA 查看详细报告。").strip()
+                    snippet = re.sub(r"\s+", " ", snippet)[:140]
+                    _notify_windows_toast(f"EDCA · {gname} {mode_lbl}完成（{dur}）", snippet)
+                except Exception:
+                    pass
 
     def _resolve_member(self, members: List[Dict[str, Any]], token: str) -> Optional[Dict[str, Any]]:
         t = (token or "").strip().lower()
@@ -2532,3 +3019,317 @@ class GroupChatService:
                         return r_err.strip()[:500]
                     return f"Agent 返回失败状态：{res_obj.get('status')}"
         return ""
+
+    # ------------------------------------------------------------------
+    # Mode C: Multi-Model Advisory Council (Blind -> Cross-Critique -> Verdict)
+    # ------------------------------------------------------------------
+
+    def _run_council_discussion(
+        self,
+        group: Dict[str, Any],
+        members: List[Dict[str, Any]],
+        run: _ActiveRun,
+        user_text: str,
+        memory_context: str,
+        council_rounds: int = 2,
+    ) -> None:
+        db = self.app.active_db
+        gid = group["group_id"]
+        lead = next((m for m in members if m.get("role") == "lead"), members[0])
+        rounds = 2 if (int(council_rounds or 2) >= 2 and len(members) >= 2) else 1
+
+        # Stage 1: Independent blind opinions in parallel (strictly read-only advisory)
+        run.set_status("council_blind", [m["display_name"] for m in members], 1)
+        run.add_log(f"参谋讨论第 1 阶段：{len(members)} 位模型独立盲评中")
+        blind_results: List[Tuple[Dict[str, Any], str]] = []
+        mem_block = f"\n\n【EDCA 长期记忆参考】\n{memory_context}" if memory_context else ""
+
+        def _ask_blind(m: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+            prompt = (
+                f"你正在参加 EDCA 群聊「{group['name']}」的【多模型参谋讨论 · 第1阶段独立盲评】。\n"
+                f"你的身份：{m['display_name']}（专长：{m.get('specialty') or '综合分析'}）。\n"
+                "重要约束：本模式为只读参谋讨论，禁止修改任何代码或文件，只输出分析与建议。\n"
+                "你当前看不到其他模型的观点，请独立思考并清晰给出：\n"
+                "1. 核心立场与推荐方案\n"
+                "2. 关键风险、盲区或反例\n"
+                "3. 可落地的下一步建议\n"
+                f"{mem_block}\n\n【讨论议题】\n{user_text}"
+            )
+            return m, self._invoke_member(group, m, prompt, run)
+
+        with ThreadPoolExecutor(max_workers=min(4, len(members))) as pool:
+            futs = [pool.submit(_ask_blind, m) for m in members]
+            for fut in as_completed(futs):
+                if run.cancel_event.is_set():
+                    return
+                m, res = fut.result()
+                if res.get("ok") and res.get("text"):
+                    txt = str(res["text"]).strip()
+                    blind_results.append((m, txt))
+                    db.add_group_message(
+                        group_id=gid,
+                        sender_type="agent",
+                        sender_name=m["display_name"],
+                        content=txt,
+                        run_id=run.run_id,
+                        member_id=m["member_id"],
+                        agent_type=m["agent_type"],
+                        role_badge="独立盲评",
+                        meta={"mode": "council", "council_stage": "blind", "council_round": 1},
+                    )
+                else:
+                    run.add_log(f"盲评阶段 {m['display_name']} 失败：{res.get('error') or '无回复'}")
+
+        if run.cancel_event.is_set() or not blind_results:
+            return
+
+        # Stage 2: Cross-critique in parallel (when rounds >= 2 and >= 2 participants replied)
+        critique_results: List[Tuple[Dict[str, Any], str]] = []
+        if rounds >= 2 and len(blind_results) >= 2:
+            run.set_status("council_critique", [m["display_name"] for m, _ in blind_results], 2)
+            run.add_log("参谋讨论第 2 阶段：各模型交叉挑刺与立场修正")
+            dossier = "\n\n".join(
+                f"=== {m['display_name']} 的独立观点 ===\n{txt[:1800]}"
+                for m, txt in blind_results
+            )
+
+            def _ask_critique(m: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                prompt = (
+                    f"你正在参加 EDCA 群聊「{group['name']}」的【多模型参谋讨论 · 第2阶段交叉挑刺】。\n"
+                    f"你的身份：{m['display_name']}。保持只读讨论，禁止修改文件。\n"
+                    "请阅读所有成员的独立观点，不要客套附和，重点输出：\n"
+                    "1. 指出其他方案中你认为最危险的漏洞或遗漏\n"
+                    "2. 结合他人观点后，你是否修正自己的建议及理由\n\n"
+                    f"【原议题】\n{user_text}\n\n{dossier}"
+                )
+                return m, self._invoke_member(group, m, prompt, run)
+
+            with ThreadPoolExecutor(max_workers=min(4, len(blind_results))) as pool:
+                futs = [pool.submit(_ask_critique, m) for m, _ in blind_results]
+                for fut in as_completed(futs):
+                    if run.cancel_event.is_set():
+                        return
+                    m, res = fut.result()
+                    if res.get("ok") and res.get("text"):
+                        txt = str(res["text"]).strip()
+                        critique_results.append((m, txt))
+                        db.add_group_message(
+                            group_id=gid,
+                            sender_type="agent",
+                            sender_name=m["display_name"],
+                            content=txt,
+                            run_id=run.run_id,
+                            member_id=m["member_id"],
+                            agent_type=m["agent_type"],
+                            role_badge="交叉挑刺",
+                            meta={"mode": "council", "council_stage": "critique", "council_round": 2},
+                        )
+
+        if run.cancel_event.is_set():
+            return
+
+        # Stage 3: Lead synthesis / Verdict card
+        run.set_status("lead_synthesizing", [lead["display_name"]], rounds + 1)
+        run.add_log(f"主参谋 {lead['display_name']} 正在综合各方观点生成裁决书")
+        all_blind = "\n\n".join(f"【独立盲评 · {m['display_name']}】\n{txt[:1800]}" for m, txt in blind_results)
+        all_crit = "\n\n".join(f"【交叉挑刺 · {m['display_name']}】\n{txt[:1400]}" for m, txt in critique_results)
+        verdict_prompt = (
+            f"你是 EDCA 群聊「{group['name']}」的主参谋裁判（{lead['display_name']}）。\n"
+            "请综合本次多模型盲评与交叉挑刺，输出一份清晰、客观、可执行的【主参谋裁决书】（只读总结，不改文件），严格包含以下四节：\n"
+            "### 一、一致共识\n"
+            "### 二、核心分歧与权衡\n"
+            "### 三、最终推荐方案\n"
+            "### 四、可执行行动清单\n"
+            "（行动清单请用 `- [ ] 具体行动项` 列表写出 3~6 条，方便用户一键转为长期目标清单）\n\n"
+            f"【原议题】\n{user_text}\n\n{all_blind}"
+            + (f"\n\n{all_crit}" if all_crit else "")
+        )
+        verdict_res = self._invoke_member(group, lead, verdict_prompt, run)
+        if verdict_res.get("ok") and verdict_res.get("text"):
+            vtxt = str(verdict_res["text"]).strip()
+            db.add_group_message(
+                group_id=gid,
+                sender_type="agent",
+                sender_name=lead["display_name"],
+                content=vtxt,
+                run_id=run.run_id,
+                member_id=lead["member_id"],
+                agent_type=lead["agent_type"],
+                role_badge="主参谋裁决书",
+                meta={
+                    "mode": "council",
+                    "council_stage": "verdict",
+                    "is_verdict": True,
+                    "participants": [m["display_name"] for m, _ in blind_results],
+                },
+            )
+
+    # ------------------------------------------------------------------
+    # Mode B: Long-Running Goal Advancement Loop (auto-compact >= 60%)
+    # ------------------------------------------------------------------
+
+    def _run_goal_loop(
+        self,
+        group: Dict[str, Any],
+        members: List[Dict[str, Any]],
+        run: _ActiveRun,
+        user_text: str,
+        memory_context: str,
+        max_steps: int = 5,
+        budget_minutes: int = 40,
+    ) -> None:
+        db = self.app.active_db
+        gid = group["group_id"]
+        lead = next((m for m in members if m.get("role") == "lead"), members[0])
+        deadline = time.monotonic() + budget_minutes * 60
+        mem_block = f"\n\n【EDCA 长期记忆参考】\n{memory_context}" if memory_context else ""
+
+        # If group has no goals yet and user sent an instruction, create an initial goal automatically.
+        goals = db.list_group_goals(gid)
+        if not goals and user_text.strip():
+            created = db.create_group_goal(gid, user_text.strip()[:80], acceptance=user_text.strip())
+            goals = [created] if created else []
+
+        completed_in_run = 0
+        for step in range(1, max_steps + 1):
+            if run.cancel_event.is_set():
+                return
+            if time.monotonic() >= deadline:
+                db.add_group_message(
+                    group_id=gid,
+                    sender_type="system",
+                    sender_name="系统",
+                    run_id=run.run_id,
+                    content=f"持久推进已达到本次时长预算（{budget_minutes} 分钟），已安全暂停并保留进度。",
+                )
+                return
+
+            # Auto-compact any member >= 60% context before each step
+            self._maybe_auto_compact_members(gid, members, run, threshold_pct=self.AUTO_COMPACT_THRESHOLD_PCT)
+
+            goals = db.list_group_goals(gid)
+            current = next((g for g in goals if g.get("status") == "in_progress"), None)
+            if current is None:
+                current = next((g for g in goals if g.get("status") == "todo"), None)
+            if current is None:
+                db.add_group_message(
+                    group_id=gid,
+                    sender_type="system",
+                    sender_name="系统",
+                    run_id=run.run_id,
+                    content=f"🎉 当前长期目标清单已全部推进完成（本轮完成 {completed_in_run} 项）。",
+                )
+                return
+
+            db.update_group_goal(current["goal_id"], {"status": "in_progress"})
+            assignee = next(
+                (m for m in members if m["member_id"] == current.get("assignee_member_id")),
+                lead,
+            )
+            run.set_status("workers_running", [assignee["display_name"]], step)
+            run.add_log(f"持久推进第 {step}/{max_steps} 步：推进目标「{current['title']}」")
+
+            followups = run.pop_followups()
+            fu_block = ("\n\n【用户中途追加指令】\n" + "\n".join(f"- {x}" for x in followups)) if followups else ""
+            checklist_lines = "\n".join(
+                f"- [{g['status']}] {g['title']}" + (f"（验收：{g['acceptance']}）" if g.get("acceptance") else "")
+                for g in goals
+            )
+            step_prompt = (
+                f"你正在 EDCA 群聊「{group['name']}」的【长时间持久推进模式】中执行第 {step}/{max_steps} 步。\n"
+                f"当前负责成员：{assignee['display_name']} | 工作区：{group.get('workspace_dir') or '默认'} | 权限：{group.get('access_mode')}\n"
+                f"【全部长期目标清单】\n{checklist_lines}\n\n"
+                f"【本步聚焦目标】\n标题：{current['title']}\n"
+                + (f"验收标准：{current['acceptance']}\n" if current.get("acceptance") else "")
+                + (f"已有进度笔记：{current['progress_note']}\n" if current.get("progress_note") else "")
+                + (f"\n【用户本轮补充说明】\n{user_text}\n" if user_text else "")
+                + fu_block
+                + mem_block
+                + "\n\n请切实推进当前目标并汇报本步产出与验证结果。回复末尾必须单独一行输出以下三种状态标记之一：\n"
+                "- 如果本目标已完全达到验收标准：[GOAL_STATUS: DONE]\n"
+                "- 如果已取得进展但还需下一步继续：[GOAL_STATUS: CONTINUE]\n"
+                "- 如果遇到需要用户拍板/凭据/高危确认的阻塞：[GOAL_STATUS: BLOCKED: 简短阻塞原因]\n"
+            )
+            res = self._invoke_member(group, assignee, step_prompt, run)
+            if not res.get("ok") or not res.get("text"):
+                err = str(res.get("error") or "执行失败")
+                db.update_group_goal(current["goal_id"], {"status": "blocked", "progress_note": f"执行失败：{err}"})
+                db.add_group_message(
+                    group_id=gid,
+                    sender_type="system",
+                    sender_name="系统",
+                    run_id=run.run_id,
+                    content=f"目标「{current['title']}」执行遇到异常已暂停：{err}",
+                    meta={"mode": "goal", "goal_id": current["goal_id"], "goal_blocked": True, "block_reason": err},
+                )
+                return
+
+            reply_text = str(res["text"]).strip()
+            m_blocked = re.search(r"\[GOAL_STATUS:\s*BLOCKED(?::\s*([^\]]+))?\]", reply_text, re.IGNORECASE)
+            m_done = re.search(r"\[GOAL_STATUS:\s*DONE\]", reply_text, re.IGNORECASE)
+            clean_note = re.sub(r"\[GOAL_STATUS:[^\]]+\]", "", reply_text).strip()[-400:]
+
+            if m_blocked:
+                reason = (m_blocked.group(1) or "需要人工确认后继续").strip()
+                db.update_group_goal(current["goal_id"], {"status": "blocked", "progress_note": f"阻塞：{reason}\n{clean_note}"[:500]})
+                db.add_group_message(
+                    group_id=gid,
+                    sender_type="agent",
+                    sender_name=assignee["display_name"],
+                    content=reply_text,
+                    run_id=run.run_id,
+                    member_id=assignee["member_id"],
+                    agent_type=assignee["agent_type"],
+                    role_badge="待你拍板",
+                    meta={"mode": "goal", "goal_id": current["goal_id"], "goal_blocked": True, "block_reason": reason},
+                )
+                return
+
+            if m_done:
+                completed_in_run += 1
+                db.update_group_goal(current["goal_id"], {"status": "done", "progress_note": clean_note})
+                db.add_group_message(
+                    group_id=gid,
+                    sender_type="agent",
+                    sender_name=assignee["display_name"],
+                    content=reply_text,
+                    run_id=run.run_id,
+                    member_id=assignee["member_id"],
+                    agent_type=assignee["agent_type"],
+                    role_badge="目标已完成",
+                    meta={"mode": "goal", "goal_id": current["goal_id"], "goal_done": True},
+                )
+                try:
+                    db.create_memory(
+                        group.get("space_id") or "personal",
+                        f"[长期目标完成 · {group['name']}] {current['title']}",
+                        clean_note or reply_text[:500],
+                        "group_chat",
+                        assignee["display_name"],
+                        "decision",
+                        keywords=[group["name"], "长期目标完成"],
+                        category="项目进展",
+                    )
+                except Exception:
+                    pass
+            else:
+                db.update_group_goal(current["goal_id"], {"status": "in_progress", "progress_note": clean_note})
+                db.add_group_message(
+                    group_id=gid,
+                    sender_type="agent",
+                    sender_name=assignee["display_name"],
+                    content=reply_text,
+                    run_id=run.run_id,
+                    member_id=assignee["member_id"],
+                    agent_type=assignee["agent_type"],
+                    role_badge=f"持久推进 {step}/{max_steps}",
+                    meta={"mode": "goal", "goal_id": current["goal_id"]},
+                )
+
+        db.add_group_message(
+            group_id=gid,
+            sender_type="system",
+            sender_name="系统",
+            run_id=run.run_id,
+            content=f"本次持久推进已达到步数上限（{max_steps} 步，完成 {completed_in_run} 项目标），进度已保存。可随时点击继续推进或交给定时任务接力。",
+        )

@@ -256,8 +256,47 @@ class DesktopDB:
                 FOREIGN KEY (group_id) REFERENCES agent_groups(group_id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_group_tasks_gid ON group_tasks(group_id, created_at);
+            CREATE TABLE IF NOT EXISTS group_schedules (
+                schedule_id TEXT PRIMARY KEY,
+                group_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                target_member_id TEXT NOT NULL DEFAULT '',
+                schedule_type TEXT NOT NULL DEFAULT 'interval',
+                daily_time TEXT NOT NULL DEFAULT '09:00',
+                interval_minutes INTEGER NOT NULL DEFAULT 180,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                advance_goals INTEGER NOT NULL DEFAULT 0,
+                next_run_at TEXT NOT NULL DEFAULT '',
+                last_run_at TEXT NOT NULL DEFAULT '',
+                last_status TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                run_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (group_id) REFERENCES agent_groups(group_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_group_schedules_gid ON group_schedules(group_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_group_schedules_due ON group_schedules(enabled, next_run_at);
+            CREATE TABLE IF NOT EXISTS group_goals (
+                goal_id TEXT PRIMARY KEY,
+                group_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                acceptance TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'todo',
+                progress_note TEXT NOT NULL DEFAULT '',
+                assignee_member_id TEXT NOT NULL DEFAULT '',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (group_id) REFERENCES agent_groups(group_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_group_goals_gid ON group_goals(group_id, sort_order, created_at);
             """
         )
+        sched_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(group_schedules)")}
+        if "advance_goals" not in sched_cols:
+            self.conn.execute("ALTER TABLE group_schedules ADD COLUMN advance_goals INTEGER NOT NULL DEFAULT 0")
         mem_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(memories)")}
         additive_mem_cols = [
             ("owner_id", "TEXT NOT NULL DEFAULT 'local_user'"),
@@ -1111,3 +1150,220 @@ class DesktopDB:
             self.conn.commit()
             r = self.conn.execute("SELECT * FROM group_tasks WHERE task_id = ?", (task_id,)).fetchone()
             return dict(r) if r else None
+
+    # ---- Multi-Agent Group Scheduled Tasks ----
+
+    def _row_to_group_schedule(self, r: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(r)
+        d["enabled"] = bool(d.get("enabled", 1))
+        d["advance_goals"] = bool(d.get("advance_goals", 0))
+        d["interval_minutes"] = int(d.get("interval_minutes") or 180)
+        d["run_count"] = int(d.get("run_count") or 0)
+        return d
+
+    def list_group_schedules(self, group_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._lock:
+            if group_id:
+                rows = self.conn.execute(
+                    "SELECT * FROM group_schedules WHERE group_id = ? ORDER BY created_at DESC, rowid DESC",
+                    (group_id,),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM group_schedules ORDER BY enabled DESC, next_run_at ASC",
+                ).fetchall()
+            return [self._row_to_group_schedule(r) for r in rows]
+
+    def get_group_schedule(self, schedule_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT * FROM group_schedules WHERE schedule_id = ?",
+                (schedule_id,),
+            ).fetchone()
+            return self._row_to_group_schedule(r) if r else None
+
+    def create_group_schedule(
+        self,
+        group_id: str,
+        title: str,
+        prompt: str,
+        schedule_type: str = "interval",
+        daily_time: str = "09:00",
+        interval_minutes: int = 180,
+        target_member_id: str = "",
+        enabled: bool = True,
+        advance_goals: bool = False,
+        next_run_at: str = "",
+    ) -> Dict[str, Any]:
+        ts = now_iso()
+        sid = new_id("gsched")
+        with self._lock:
+            self.conn.execute(
+                """INSERT INTO group_schedules (
+                    schedule_id, group_id, title, prompt, target_member_id,
+                    schedule_type, daily_time, interval_minutes, enabled, advance_goals,
+                    next_run_at, last_run_at, last_status, last_error, run_count,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 0, ?, ?)""",
+                (
+                    sid,
+                    group_id,
+                    title.strip() or "定时任务",
+                    prompt.strip(),
+                    (target_member_id or "").strip(),
+                    schedule_type,
+                    daily_time,
+                    int(interval_minutes),
+                    1 if enabled else 0,
+                    1 if advance_goals else 0,
+                    next_run_at,
+                    ts,
+                    ts,
+                ),
+            )
+            self.conn.commit()
+            r = self.conn.execute(
+                "SELECT * FROM group_schedules WHERE schedule_id = ?",
+                (sid,),
+            ).fetchone()
+            return self._row_to_group_schedule(r) if r else {}
+
+    def update_group_schedule(self, schedule_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        allowed = {
+            "title",
+            "prompt",
+            "target_member_id",
+            "schedule_type",
+            "daily_time",
+            "interval_minutes",
+            "enabled",
+            "advance_goals",
+            "next_run_at",
+            "last_run_at",
+            "last_status",
+            "last_error",
+            "run_count",
+        }
+        sets: List[str] = []
+        vals: List[Any] = []
+        for k, v in patch.items():
+            if k not in allowed:
+                continue
+            if k in ("enabled", "advance_goals"):
+                v = 1 if bool(v) else 0
+            elif k in ("interval_minutes", "run_count"):
+                v = int(v)
+            sets.append(f"{k} = ?")
+            vals.append(v)
+        if not sets:
+            return self.get_group_schedule(schedule_id)
+        sets.append("updated_at = ?")
+        vals.append(now_iso())
+        vals.append(schedule_id)
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE group_schedules SET {', '.join(sets)} WHERE schedule_id = ?",
+                tuple(vals),
+            )
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            r = self.conn.execute(
+                "SELECT * FROM group_schedules WHERE schedule_id = ?",
+                (schedule_id,),
+            ).fetchone()
+            return self._row_to_group_schedule(r) if r else None
+
+    def delete_group_schedule(self, schedule_id: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM group_schedules WHERE schedule_id = ?", (schedule_id,))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    # ---- Multi-Agent Group Persistent Goals ----
+
+    def list_group_goals(self, group_id: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM group_goals WHERE group_id = ? ORDER BY sort_order ASC, created_at ASC, rowid ASC",
+                (group_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_group_goal(self, goal_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            r = self.conn.execute("SELECT * FROM group_goals WHERE goal_id = ?", (goal_id,)).fetchone()
+            return dict(r) if r else None
+
+    def create_group_goal(
+        self,
+        group_id: str,
+        title: str,
+        acceptance: str = "",
+        assignee_member_id: str = "",
+        status: str = "todo",
+    ) -> Dict[str, Any]:
+        ts = now_iso()
+        gid_id = new_id("ggoal")
+        st = status if status in ("todo", "in_progress", "blocked", "done") else "todo"
+        with self._lock:
+            row_max = self.conn.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) FROM group_goals WHERE group_id = ?",
+                (group_id,),
+            ).fetchone()
+            next_order = int(row_max[0]) + 1 if row_max else 0
+            self.conn.execute(
+                """INSERT INTO group_goals (
+                    goal_id, group_id, title, acceptance, status, progress_note,
+                    assignee_member_id, sort_order, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?)""",
+                (
+                    gid_id,
+                    group_id,
+                    title.strip() or "新目标",
+                    (acceptance or "").strip(),
+                    st,
+                    (assignee_member_id or "").strip(),
+                    next_order,
+                    ts,
+                    ts,
+                ),
+            )
+            self.conn.commit()
+            r = self.conn.execute("SELECT * FROM group_goals WHERE goal_id = ?", (gid_id,)).fetchone()
+            return dict(r) if r else {}
+
+    def update_group_goal(self, goal_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        allowed = {"title", "acceptance", "status", "progress_note", "assignee_member_id", "sort_order"}
+        sets: List[str] = []
+        vals: List[Any] = []
+        for k, v in patch.items():
+            if k not in allowed:
+                continue
+            if k == "status" and v not in ("todo", "in_progress", "blocked", "done"):
+                continue
+            if k == "sort_order":
+                v = int(v)
+            sets.append(f"{k} = ?")
+            vals.append(v)
+        if not sets:
+            return self.get_group_goal(goal_id)
+        sets.append("updated_at = ?")
+        vals.append(now_iso())
+        vals.append(goal_id)
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE group_goals SET {', '.join(sets)} WHERE goal_id = ?",
+                tuple(vals),
+            )
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            r = self.conn.execute("SELECT * FROM group_goals WHERE goal_id = ?", (goal_id,)).fetchone()
+            return dict(r) if r else None
+
+    def delete_group_goal(self, goal_id: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM group_goals WHERE goal_id = ?", (goal_id,))
+            self.conn.commit()
+            return cur.rowcount > 0

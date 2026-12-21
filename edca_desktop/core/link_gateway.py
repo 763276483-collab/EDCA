@@ -77,10 +77,21 @@ class Gateway:
                 return self.dispatch(method, path, {}, {"mode": "memory_only"})
             return self.dispatch(method, path, parse_qs(url.query, max_num_fields=12), body)
         if "chat" in scopes:
-            if method == "GET" and (path == "/api/groups" or re.fullmatch(r"/api/groups/grp_[\w-]+", path)):
+            if method == "GET" and (
+                path == "/api/groups"
+                or re.fullmatch(r"/api/groups/grp_[\w-]+", path)
+                or re.fullmatch(r"/api/groups/grp_[\w-]+/(schedules|goals)", path)
+            ):
                 return self.dispatch(method, path, parse_qs(url.query, max_num_fields=12), {})
             if method == "POST" and re.fullmatch(r"/api/groups/grp_[\w-]+/(messages|cancel)", path):
-                return self.dispatch(method, path, {}, {k: body[k] for k in ("content", "target_member_id") if k in body})
+                allowed_msg_keys = ("content", "target_member_id", "mode", "council_rounds", "max_steps", "budget_minutes")
+                return self.dispatch(method, path, {}, {k: body[k] for k in allowed_msg_keys if k in body})
+            if method == "POST" and re.fullmatch(r"/api/groups/grp_[\w-]+/(schedules|goals)", path):
+                return self.dispatch(method, path, {}, body)
+            if method in ("PATCH", "DELETE") and re.fullmatch(r"/api/groups/grp_[\w-]+/(schedules/gsched_[\w-]+|goals/ggoal_[\w-]+)", path):
+                return self.dispatch(method, path, {}, body)
+            if method == "POST" and re.fullmatch(r"/api/groups/grp_[\w-]+/schedules/gsched_[\w-]+/run", path):
+                return self.dispatch(method, path, {}, {})
             if "memory" in scopes and method == "POST" and re.fullmatch(
                     r"/api/groups/grp_[\w-]+/messages/[\w-]+/save-memory", path):
                 return self.dispatch(method, path, {}, body)

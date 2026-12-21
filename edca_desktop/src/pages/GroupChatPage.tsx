@@ -3,6 +3,7 @@ import {
   ArrowUp,
   BookmarkPlus,
   Check,
+  Clock,
   Code2,
   Copy,
   Crown,
@@ -17,6 +18,7 @@ import {
   Paperclip,
   PanelLeftOpen,
   PanelRightOpen,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -36,8 +38,10 @@ import {
   edcaApi,
   GroupAgentSpec,
   GroupAttachment,
+  GroupGoal,
   GroupMember,
   GroupModelsResponse,
+  GroupSchedule,
   GroupTask,
   LocalAgentSession,
 } from "../api/edcaClient";
@@ -57,8 +61,18 @@ const PHASE_LABELS: Record<string, string> = {
   lead_planning: "主 Agent 正在分析并拆分任务…",
   workers_running: "子 Agent 正在执行分工任务…",
   lead_reviewing: "主 Agent 正在验收并汇总…",
+  lead_synthesizing: "主参谋正在综合各方观点生成裁决书…",
+  council_blind: "多模型参谋讨论 · 第 1 阶段独立盲评中…",
+  council_critique: "多模型参谋讨论 · 第 2 阶段交叉挑刺中…",
   direct_member: "定向成员正在回复…",
   summarizing: "正在总结群聊并存入记忆库…",
+};
+
+const GOAL_STATUS_META: Record<GroupGoal["status"], { label: string; color: string; bg: string }> = {
+  todo: { label: "待办", color: "var(--ink-secondary)", bg: "var(--bg-subtle)" },
+  in_progress: { label: "进行中", color: "var(--accent)", bg: "var(--accent-soft)" },
+  blocked: { label: "待你拍板", color: "var(--status-warn)", bg: "var(--status-warn-bg)" },
+  done: { label: "已完成", color: "var(--status-ok)", bg: "var(--status-ok-bg)" },
 };
 
 const TASK_STATUS_META: Record<GroupTask["status"], { label: string; color: string; bg: string }> = {
@@ -418,13 +432,247 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
   const [sessionFilter, setSessionFilter] = useState("");
 
   // Right panel tab & expanded task
-  const [rightTab, setRightTab] = useState<"members" | "tasks">("members");
+  const [rightTab, setRightTab] = useState<"members" | "tasks" | "schedules">("members");
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
+
+  // Scheduled task modal & actions
+  const [showScheduleModal, setShowScheduleModal] = useState(false);
+  const [editingSchedule, setEditingSchedule] = useState<GroupSchedule | null>(null);
+  const [schedTitle, setSchedTitle] = useState("");
+  const [schedPrompt, setSchedPrompt] = useState("");
+  const [schedType, setSchedType] = useState<"daily" | "interval">("daily");
+  const [schedDailyTime, setSchedDailyTime] = useState("09:00");
+  const [schedIntervalMins, setSchedIntervalMins] = useState(180);
+  const [schedTargetMemberId, setSchedTargetMemberId] = useState("");
+  const [schedEnabled, setSchedEnabled] = useState(true);
+  const [schedAdvanceGoals, setSchedAdvanceGoals] = useState(false);
+  const [schedSaving, setSchedSaving] = useState(false);
+  const [schedRunningId, setSchedRunningId] = useState<string | null>(null);
+
+  // 3-Mode Workbench (A: dev | C: council | B: goal) & Persistent Goals bar
+  const [workMode, setWorkMode] = useState<"dev" | "council" | "goal">("dev");
+  const [councilRounds, setCouncilRounds] = useState<1 | 2>(2);
+  const [goalMaxSteps, setGoalMaxSteps] = useState<number>(5);
+  const [goalBudgetMins, setGoalBudgetMins] = useState<number>(40);
+  const [goalsExpanded, setGoalsExpanded] = useState(false);
+  const [newGoalTitle, setNewGoalTitle] = useState("");
+  const [newGoalAcceptance, setNewGoalAcceptance] = useState("");
+  const [addingGoal, setAddingGoal] = useState(false);
+  const [completionReport, setCompletionReport] = useState<{
+    groupName: string;
+    durationText: string;
+    summary: string;
+  } | null>(null);
+  const prevRunInfoRef = useRef<{ groupId: string; runId: string; startedElapsed: number } | null>(null);
 
   const flashToast = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast((prev) => (prev === msg ? "" : prev)), 2800);
   }, []);
+
+  // Detect run completion and show bottom-right completion report card
+  useEffect(() => {
+    const curRun = detail?.active_run;
+    const gid = detail?.group?.group_id || "";
+    const prev = prevRunInfoRef.current;
+    if (curRun && gid) {
+      prevRunInfoRef.current = {
+        groupId: gid,
+        runId: curRun.run_id,
+        startedElapsed: curRun.elapsed_sec || 0,
+      };
+      return;
+    }
+    if (!curRun && prev && prev.groupId === gid && detail) {
+      prevRunInfoRef.current = null;
+      const latest = [...(detail.messages || [])]
+        .reverse()
+        .find((m) => m.run_id === prev.runId && m.sender_type !== "user");
+      const sec = Math.max(1, prev.startedElapsed);
+      const durationText = sec >= 60 ? `${Math.floor(sec / 60)}分${sec % 60}秒` : `${sec}秒`;
+      const summary = (latest?.content || "本轮群聊协作已结束，请查看最新回复。").replace(/\s+/g, " ").trim().slice(0, 140);
+      setCompletionReport({
+        groupName: detail.group.name,
+        durationText,
+        summary,
+      });
+      const timer = window.setTimeout(() => setCompletionReport(null), 10000);
+      return () => window.clearTimeout(timer);
+    }
+  }, [detail]);
+
+  const openNewScheduleModal = () => {
+    setEditingSchedule(null);
+    setSchedTitle("");
+    setSchedPrompt("");
+    setSchedType("daily");
+    setSchedDailyTime("09:00");
+    setSchedIntervalMins(180);
+    setSchedTargetMemberId("");
+    setSchedEnabled(true);
+    setSchedAdvanceGoals(false);
+    setShowScheduleModal(true);
+  };
+
+  const openEditScheduleModal = (s: GroupSchedule) => {
+    setEditingSchedule(s);
+    setSchedTitle(s.title);
+    setSchedPrompt(s.prompt);
+    setSchedType(s.schedule_type === "daily" ? "daily" : "interval");
+    setSchedDailyTime(s.daily_time || "09:00");
+    setSchedIntervalMins(s.interval_minutes || 180);
+    setSchedTargetMemberId(s.target_member_id || "");
+    setSchedEnabled(Boolean(s.enabled));
+    setSchedAdvanceGoals(Boolean(s.advance_goals));
+    setShowScheduleModal(true);
+  };
+
+  const handleSaveSchedule = async () => {
+    if (!activeGroupId || (!schedPrompt.trim() && !schedAdvanceGoals) || schedSaving) return;
+    setSchedSaving(true);
+    setErrorMsg("");
+    try {
+      const effectivePrompt = schedPrompt.trim() || "自动推进未完成的长期目标清单并汇报进展";
+      const payload = {
+        title: schedTitle.trim() || effectivePrompt.slice(0, 24),
+        prompt: effectivePrompt,
+        schedule_type: schedType,
+        daily_time: schedDailyTime || "09:00",
+        interval_minutes: Math.max(5, Math.min(10080, Number(schedIntervalMins) || 180)),
+        target_member_id: schedTargetMemberId,
+        enabled: schedEnabled,
+        advance_goals: schedAdvanceGoals,
+      };
+      const res = editingSchedule
+        ? await edcaApi.groupUpdateSchedule(activeGroupId, editingSchedule.schedule_id, payload)
+        : await edcaApi.groupCreateSchedule(activeGroupId, payload);
+      if (!res.ok) {
+        setErrorMsg(res.error || "保存定时任务失败");
+      } else {
+        setShowScheduleModal(false);
+        flashToast(editingSchedule ? "已更新定时任务" : "已创建定时任务");
+        await loadDetail(activeGroupId);
+      }
+    } catch (e: any) {
+      setErrorMsg(e?.message || "保存定时任务失败");
+    } finally {
+      setSchedSaving(false);
+    }
+  };
+
+  const handleToggleSchedule = async (s: GroupSchedule) => {
+    if (!activeGroupId) return;
+    try {
+      const res = await edcaApi.groupUpdateSchedule(activeGroupId, s.schedule_id, { enabled: !s.enabled });
+      if (res.ok) {
+        flashToast(s.enabled ? "已暂停定时任务" : "已启用定时任务");
+        await loadDetail(activeGroupId);
+      }
+    } catch (e: any) {
+      setErrorMsg(e?.message || "更新定时任务状态失败");
+    }
+  };
+
+  const handleDeleteSchedule = async (s: GroupSchedule) => {
+    if (!activeGroupId || !window.confirm(`确定删除定时任务「${s.title}」吗？`)) return;
+    try {
+      await edcaApi.groupDeleteSchedule(activeGroupId, s.schedule_id);
+      flashToast("已删除定时任务");
+      await loadDetail(activeGroupId);
+    } catch (e: any) {
+      setErrorMsg(e?.message || "删除定时任务失败");
+    }
+  };
+
+  const handleRunScheduleNow = async (s: GroupSchedule) => {
+    if (!activeGroupId || schedRunningId) return;
+    setSchedRunningId(s.schedule_id);
+    setErrorMsg("");
+    try {
+      const res = await edcaApi.groupRunScheduleNow(activeGroupId, s.schedule_id);
+      if (!res.ok) {
+        setErrorMsg(res.error || "立即触发失败");
+      } else {
+        flashToast(`已触发定时任务：${s.title}`);
+        await loadDetail(activeGroupId);
+      }
+    } catch (e: any) {
+      setErrorMsg(e?.message || "立即触发失败");
+    } finally {
+      setSchedRunningId(null);
+    }
+  };
+
+  const handleAddGoal = async () => {
+    if (!activeGroupId || !newGoalTitle.trim() || addingGoal) return;
+    setAddingGoal(true);
+    try {
+      const res = await edcaApi.groupCreateGoal(activeGroupId, {
+        title: newGoalTitle.trim(),
+        acceptance: newGoalAcceptance.trim(),
+      });
+      if (res.ok) {
+        setNewGoalTitle("");
+        setNewGoalAcceptance("");
+        flashToast("已添加长期目标");
+        await loadDetail(activeGroupId);
+      } else {
+        setErrorMsg(res.error || "添加目标失败");
+      }
+    } catch (e: any) {
+      setErrorMsg(e?.message || "添加目标失败");
+    } finally {
+      setAddingGoal(false);
+    }
+  };
+
+  const handleCycleGoalStatus = async (g: GroupGoal) => {
+    if (!activeGroupId) return;
+    const order: GroupGoal["status"][] = ["todo", "in_progress", "done", "blocked"];
+    const next = order[(order.indexOf(g.status) + 1) % order.length];
+    try {
+      await edcaApi.groupUpdateGoal(activeGroupId, g.goal_id, { status: next });
+      await loadDetail(activeGroupId);
+    } catch (e: any) {
+      setErrorMsg(e?.message || "更新目标状态失败");
+    }
+  };
+
+  const handleDeleteGoal = async (g: GroupGoal) => {
+    if (!activeGroupId) return;
+    try {
+      await edcaApi.groupDeleteGoal(activeGroupId, g.goal_id);
+      await loadDetail(activeGroupId);
+    } catch (e: any) {
+      setErrorMsg(e?.message || "删除目标失败");
+    }
+  };
+
+  const handleExtractGoalsFromVerdict = async (content: string) => {
+    if (!activeGroupId) return;
+    const lines = content.split(/\r?\n/);
+    const extracted: string[] = [];
+    for (const raw of lines) {
+      const m = raw.match(/^\s*(?:[-*]\s*\[\s*[xX ]?\s*\]\s*|[-*]\s+|\d+[.)、]\s+)(.+)$/);
+      if (m) {
+        const clean = m[1].replace(/\*\*/g, "").trim();
+        if (clean.length >= 4 && clean.length <= 140) extracted.push(clean);
+      }
+    }
+    const items = (extracted.length > 0 ? extracted.slice(0, 8) : [content.slice(0, 80).trim()]).filter(Boolean);
+    if (items.length === 0) return;
+    try {
+      const res = await edcaApi.groupCreateGoal(activeGroupId, { items });
+      if (res.ok) {
+        setGoalsExpanded(true);
+        setWorkMode("goal");
+        flashToast(`已从裁决书提取 ${items.length} 项长期目标，并切换至「持久推进」模式`);
+        await loadDetail(activeGroupId);
+      }
+    } catch (e: any) {
+      setErrorMsg(e?.message || "提取目标失败");
+    }
+  };
 
   const loadGroups = useCallback(async (keepSelection = true) => {
     const res = await edcaApi.groupList();
@@ -773,7 +1021,13 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
         detail.group.group_id,
         text,
         targetMemberId || undefined,
-        attsToSend.length > 0 ? attsToSend : undefined
+        attsToSend.length > 0 ? attsToSend : undefined,
+        {
+          mode: workMode,
+          council_rounds: councilRounds,
+          max_steps: goalMaxSteps,
+          budget_minutes: goalBudgetMins,
+        }
       );
       pendingAttachments.forEach((a) => {
         if (a.previewUrl) {
@@ -1440,6 +1694,244 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               </div>
             </div>
 
+            {/* Slim Collapsible Persistent Goals Bar (Mode B) */}
+            {(() => {
+              const goals = detail.goals || [];
+              const doneCount = goals.filter((g) => g.status === "done").length;
+              const blockedCount = goals.filter((g) => g.status === "blocked").length;
+              const currentGoal = goals.find((g) => g.status === "in_progress") || goals.find((g) => g.status === "todo");
+              const pct = goals.length > 0 ? Math.round((doneCount / goals.length) * 100) : 0;
+              if (goals.length === 0 && !goalsExpanded && workMode !== "goal") return null;
+              return (
+                <div
+                  style={{
+                    borderBottom: "1px solid var(--border-hairline)",
+                    background: "linear-gradient(180deg, rgba(14, 20, 32, 0.96), rgba(10, 14, 23, 0.92))",
+                    width: "100%",
+                    boxSizing: "border-box",
+                  }}
+                >
+                  <div
+                    style={{
+                      padding: "8px 16px",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      fontSize: 12,
+                      minWidth: 0,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setGoalsExpanded((v) => !v)}
+                      style={{
+                        border: "none",
+                        background: "transparent",
+                        color: "var(--ink-primary)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 8,
+                        cursor: "pointer",
+                        padding: 0,
+                        minWidth: 0,
+                        flex: 1,
+                        textAlign: "left",
+                      }}
+                    >
+                      <span
+                        className="mono"
+                        style={{
+                          padding: "2px 8px",
+                          borderRadius: 999,
+                          background: "var(--accent-soft)",
+                          border: "1px solid rgba(94, 234, 212, 0.28)",
+                          color: "var(--accent)",
+                          fontWeight: 600,
+                          fontSize: 11,
+                          flexShrink: 0,
+                        }}
+                      >
+                        长期目标 {doneCount}/{goals.length}
+                      </span>
+                      {goals.length > 0 && (
+                        <span
+                          style={{
+                            width: 48,
+                            height: 5,
+                            borderRadius: 999,
+                            background: "var(--bg-subtle)",
+                            overflow: "hidden",
+                            flexShrink: 0,
+                            display: "inline-block",
+                          }}
+                        >
+                          <span
+                            style={{
+                              display: "block",
+                              height: "100%",
+                              width: `${pct}%`,
+                              background: "var(--accent)",
+                              borderRadius: 999,
+                              transition: "width 0.25s ease",
+                            }}
+                          />
+                        </span>
+                      )}
+                      {blockedCount > 0 && (
+                        <span style={{ color: "var(--status-warn)", fontSize: 11, flexShrink: 0 }}>
+                          · {blockedCount} 项待拍板
+                        </span>
+                      )}
+                      <span style={{ color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+                        {currentGoal ? `当前：${currentGoal.title}` : goals.length > 0 ? "全部目标已完成" : "添加跨轮次持久化目标，支持定时自动接力"}
+                      </span>
+                    </button>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      {goals.some((g) => g.status === "todo" || g.status === "in_progress") && !detail.active_run && (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{ height: 26, padding: "0 10px", fontSize: 11.5 }}
+                          onClick={async () => {
+                            setWorkMode("goal");
+                            await edcaApi.groupSendMessage(
+                              detail.group.group_id,
+                              "请按当前长期目标清单继续自动推进未完成项。",
+                              undefined,
+                              undefined,
+                              { mode: "goal", max_steps: goalMaxSteps, budget_minutes: goalBudgetMins }
+                            );
+                            await loadDetail(detail.group.group_id);
+                          }}
+                        >
+                          <Play size={11} /> 推进目标
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ height: 26, padding: "0 9px", fontSize: 11.5 }}
+                        onClick={() => setGoalsExpanded((v) => !v)}
+                      >
+                        {goalsExpanded ? "收起清单" : "展开清单"}
+                      </button>
+                    </div>
+                  </div>
+                  {goalsExpanded && (
+                    <div
+                      style={{
+                        padding: "10px 16px 12px",
+                        borderTop: "1px solid var(--border-hairline)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                        background: "rgba(7, 10, 17, 0.55)",
+                      }}
+                    >
+                      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", minWidth: 0 }}>
+                        <input
+                          className="search-input"
+                          style={{ flex: "2 1 200px", minWidth: 0, height: 32, fontSize: 12.5, padding: "0 11px" }}
+                          placeholder="新增长期目标（如：补齐回归测试并修复边界问题）"
+                          value={newGoalTitle}
+                          onChange={(e) => setNewGoalTitle(e.target.value)}
+                          onKeyDown={(e) => { if (e.key === "Enter") void handleAddGoal(); }}
+                        />
+                        <input
+                          className="search-input"
+                          style={{ flex: "1 1 150px", minWidth: 0, height: 32, fontSize: 12.5, padding: "0 11px" }}
+                          placeholder="可选：验收标准"
+                          value={newGoalAcceptance}
+                          onChange={(e) => setNewGoalAcceptance(e.target.value)}
+                          onKeyDown={(e) => { if (e.key === "Enter") void handleAddGoal(); }}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{ height: 32, padding: "0 12px", fontSize: 12, flexShrink: 0 }}
+                          disabled={addingGoal || !newGoalTitle.trim()}
+                          onClick={() => void handleAddGoal()}
+                        >
+                          <Plus size={13} /> 添加
+                        </button>
+                      </div>
+                      {goals.length > 0 && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 200, overflowY: "auto" }}>
+                          {goals.map((g, idx) => {
+                            const gm = GOAL_STATUS_META[g.status] || GOAL_STATUS_META.todo;
+                            return (
+                              <div
+                                key={g.goal_id}
+                                style={{
+                                  display: "flex",
+                                  alignItems: "flex-start",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                  padding: "8px 11px",
+                                  borderRadius: 10,
+                                  background: "var(--bg-panel)",
+                                  border: `1px solid ${g.status === "in_progress" ? "rgba(94, 234, 212, 0.3)" : g.status === "blocked" ? "rgba(251, 191, 36, 0.35)" : "var(--border-hairline)"}`,
+                                }}
+                              >
+                                <div style={{ minWidth: 0, flex: 1 }}>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                                    <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>#{idx + 1}</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleCycleGoalStatus(g)}
+                                      title="点击切换状态（待办 → 进行中 → 已完成 → 待拍板）"
+                                      style={{
+                                        border: "none",
+                                        borderRadius: 999,
+                                        padding: "2px 8px",
+                                        fontSize: 10.5,
+                                        fontWeight: 600,
+                                        color: gm.color,
+                                        background: gm.bg,
+                                        cursor: "pointer",
+                                      }}
+                                    >
+                                      {gm.label}
+                                    </button>
+                                    <span
+                                      style={{
+                                        fontSize: 12.5,
+                                        fontWeight: 500,
+                                        textDecoration: g.status === "done" ? "line-through" : "none",
+                                        color: g.status === "done" ? "var(--ink-muted)" : "var(--ink-primary)",
+                                      }}
+                                    >
+                                      {g.title}
+                                    </span>
+                                  </div>
+                                  {g.acceptance && (
+                                    <div style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 3 }}>验收：{g.acceptance}</div>
+                                  )}
+                                  {g.progress_note && (
+                                    <div style={{ fontSize: 11, color: "var(--ink-secondary)", marginTop: 3 }}>{g.progress_note.slice(0, 140)}</div>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost"
+                                  style={{ height: 24, padding: "0 6px", color: "var(--status-err)", flexShrink: 0 }}
+                                  onClick={() => void handleDeleteGoal(g)}
+                                  title="删除目标"
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* Active run live banner with elapsed time, follow-ups & collapsible logs */}
             {detail.active_run && (
               <div
@@ -1711,6 +2203,16 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                             {saved ? <Check size={11} /> : <BookmarkPlus size={11} />}
                             {saved ? "已存记忆" : "存入 EDCA 记忆"}
                           </button>
+                          {m.meta?.is_verdict && (
+                            <button
+                              className="btn btn-ghost"
+                              style={{ height: 22, padding: "0 7px", fontSize: 11, color: "var(--accent)" }}
+                              onClick={() => void handleExtractGoalsFromVerdict(m.content)}
+                            >
+                              <Plus size={11} />
+                              提取为长期目标清单
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
@@ -1727,6 +2229,80 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                 background: "var(--bg-app)",
               }}
             >
+              {/* 3-Mode Workbench Switcher (A: Dev | C: Council | B: Long-Running Goal) */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  flexWrap: "wrap",
+                  marginBottom: 8,
+                }}
+              >
+                <div className="tab-group" style={{ display: "inline-flex" }}>
+                  {(
+                    [
+                      ["dev", "研发分工"],
+                      ["council", "参谋讨论"],
+                      ["goal", "持久推进"],
+                    ] as const
+                  ).map(([mk, label]) => (
+                    <button
+                      key={mk}
+                      type="button"
+                      className={`tab-btn ${workMode === mk ? "active" : ""}`}
+                      style={{ height: 28, padding: "0 11px", fontSize: 12 }}
+                      onClick={() => {
+                        setWorkMode(mk);
+                        setGoalsExpanded(mk === "goal");
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {workMode === "council" && (
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                    <span>只读讨论：</span>
+                    <button
+                      type="button"
+                      className={`btn ${councilRounds === 1 ? "btn-primary" : "btn-ghost"}`}
+                      style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+                      onClick={() => setCouncilRounds(1)}
+                    >
+                      1轮速评
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn ${councilRounds === 2 ? "btn-primary" : "btn-ghost"}`}
+                      style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+                      onClick={() => setCouncilRounds(2)}
+                    >
+                      2轮深辩（盲评+互评+主裁）
+                    </button>
+                  </div>
+                )}
+
+                {workMode === "goal" && (
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                    <span>单次最多</span>
+                    {[3, 5, 8].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        className={`btn ${goalMaxSteps === n ? "btn-primary" : "btn-ghost"}`}
+                        style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+                        onClick={() => setGoalMaxSteps(n)}
+                      >
+                        {n}步
+                      </button>
+                    ))}
+                    <span style={{ color: "var(--accent)" }}>· 上下文 ≥60% 自动压缩</span>
+                  </div>
+                )}
+              </div>
               <input
                 ref={fileInputRef}
                 type="file"
@@ -2171,18 +2747,24 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
           }}
         >
           <div style={{ padding: "10px 12px", borderBottom: "1px solid var(--border-hairline)", display: "flex", alignItems: "center", gap: 6 }}>
-            <div className="tab-group" style={{ flex: 1, display: "grid", gridTemplateColumns: "1fr 1fr" }}>
+            <div className="tab-group" style={{ flex: 1, display: "grid", gridTemplateColumns: "1fr 1fr 1fr" }}>
               <button
                 className={`tab-btn ${rightTab === "members" ? "active" : ""}`}
                 onClick={() => setRightTab("members")}
               >
-                群成员（{detail.members.length}）
+                成员({detail.members.length})
               </button>
               <button
                 className={`tab-btn ${rightTab === "tasks" ? "active" : ""}`}
                 onClick={() => setRightTab("tasks")}
               >
-                分工任务（{detail.tasks.length}）
+                分工({detail.tasks.length})
+              </button>
+              <button
+                className={`tab-btn ${rightTab === "schedules" ? "active" : ""}`}
+                onClick={() => setRightTab("schedules")}
+              >
+                定时({(detail.schedules || []).length})
               </button>
             </div>
             {isCompactRight && (
@@ -2417,7 +2999,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                 })
               )}
             </div>
-          ) : (
+          ) : rightTab === "tasks" ? (
             <div style={{ flex: 1, overflowY: "auto", padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
               {detail.tasks.length === 0 ? (
                 <div style={{ fontSize: 12.5, color: "var(--ink-muted)", lineHeight: 1.6 }}>
@@ -2490,8 +3072,368 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                 })
               )}
             </div>
+          ) : (
+            <div style={{ flex: 1, overflowY: "auto", padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+              <button
+                className="btn btn-primary"
+                style={{ width: "100%", height: 34, fontSize: 12.5 }}
+                onClick={openNewScheduleModal}
+              >
+                <Clock size={14} />
+                新建定时任务
+              </button>
+
+              {(detail.schedules || []).length === 0 ? (
+                <div style={{ fontSize: 12.5, color: "var(--ink-muted)", lineHeight: 1.65, padding: "6px 2px" }}>
+                  还没有定时任务。你可以设置每天固定时间（如 09:00）或每隔几小时，让群里的 Agent 自动执行巡检、总结或整理任务。
+                </div>
+              ) : (
+                (detail.schedules || []).map((s) => {
+                  const targetMember = detail.members.find((m) => m.member_id === s.target_member_id);
+                  const freqLabel =
+                    s.schedule_type === "daily"
+                      ? `每天 ${s.daily_time}`
+                      : s.interval_minutes % 60 === 0
+                      ? `每 ${s.interval_minutes / 60} 小时`
+                      : `每 ${s.interval_minutes} 分钟`;
+                  return (
+                    <div
+                      key={s.schedule_id}
+                      style={{
+                        padding: "10px 12px",
+                        borderRadius: "var(--radius-md)",
+                        background: "var(--bg-elevated)",
+                        border: `1px solid ${s.enabled ? "rgba(94, 234, 212, 0.28)" : "var(--border-hairline)"}`,
+                        opacity: s.enabled ? 1 : 0.72,
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                        <strong style={{ fontSize: 13, color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {s.title}
+                        </strong>
+                        <button
+                          className={`btn ${s.enabled ? "btn-primary" : "btn-ghost"}`}
+                          style={{ height: 22, padding: "0 8px", fontSize: 11, flexShrink: 0 }}
+                          onClick={() => void handleToggleSchedule(s)}
+                        >
+                          {s.enabled ? "运行中" : "已暂停"}
+                        </button>
+                      </div>
+
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, fontSize: 11, color: "var(--ink-secondary)" }}>
+                        <span className="mono" style={{ color: "var(--accent)", fontWeight: 600 }}>{freqLabel}</span>
+                        <span>·</span>
+                        <span>{targetMember ? `@${targetMember.display_name}` : "全群统筹"}</span>
+                        {s.run_count > 0 && (
+                          <>
+                            <span>·</span>
+                            <span>已执行 {s.run_count} 次</span>
+                          </>
+                        )}
+                      </div>
+
+                      {s.enabled && s.next_run_at && (
+                        <div className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                          下次执行：{s.next_run_at.replace("T", " ").slice(0, 16)}
+                        </div>
+                      )}
+
+                      {s.last_status === "error" && s.last_error && (
+                        <div style={{ fontSize: 11, color: "var(--status-err)" }}>上次失败：{s.last_error}</div>
+                      )}
+                      {s.last_status === "skipped_busy" && (
+                        <div style={{ fontSize: 11, color: "var(--status-warn)" }}>上次触发时群聊正忙已跳过</div>
+                      )}
+
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: "var(--ink-secondary)",
+                          lineHeight: 1.5,
+                          whiteSpace: "pre-wrap",
+                          wordBreak: "break-word",
+                          display: "-webkit-box",
+                          WebkitLineClamp: 3,
+                          WebkitBoxOrient: "vertical",
+                          overflow: "hidden",
+                        }}
+                      >
+                        {s.prompt}
+                      </div>
+
+                      <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
+                        <button
+                          className="btn btn-ghost"
+                          style={{ height: 26, padding: "0 8px", fontSize: 11.5, flex: 1 }}
+                          disabled={schedRunningId === s.schedule_id}
+                          onClick={() => void handleRunScheduleNow(s)}
+                        >
+                          <Play size={11} />
+                          {schedRunningId === s.schedule_id ? "触发中..." : "立即运行"}
+                        </button>
+                        <button
+                          className="btn btn-ghost"
+                          style={{ height: 26, padding: "0 8px", fontSize: 11.5 }}
+                          onClick={() => openEditScheduleModal(s)}
+                        >
+                          编辑
+                        </button>
+                        <button
+                          className="btn btn-ghost"
+                          style={{ height: 26, padding: "0 8px", fontSize: 11.5, color: "var(--status-err)" }}
+                          onClick={() => void handleDeleteSchedule(s)}
+                          title="删除定时任务"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
           )}
         </aside>
+      )}
+
+      {/* Bottom-Right Task Completion Report Card */}
+      {completionReport && (
+        <div
+          role="status"
+          style={{
+            position: "fixed",
+            right: 20,
+            bottom: 20,
+            width: "min(360px, calc(100vw - 32px))",
+            background: "rgba(14, 20, 32, 0.96)",
+            border: "1px solid rgba(94, 234, 212, 0.42)",
+            borderRadius: 14,
+            padding: "12px 14px",
+            boxShadow: "0 16px 40px rgba(0, 0, 0, 0.52)",
+            backdropFilter: "blur(14px)",
+            zIndex: 1150,
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 700, color: "var(--accent)" }}>
+              <Check size={15} />
+              <span>任务完成报告 · {completionReport.groupName}</span>
+            </div>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              style={{ height: 22, width: 22, padding: 0 }}
+              onClick={() => setCompletionReport(null)}
+              aria-label="关闭报告"
+            >
+              <X size={13} />
+            </button>
+          </div>
+          <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+            本次耗时约 {completionReport.durationText}
+          </div>
+          <div
+            style={{
+              fontSize: 12.5,
+              color: "var(--ink-primary)",
+              lineHeight: 1.55,
+              display: "-webkit-box",
+              WebkitLineClamp: 3,
+              WebkitBoxOrient: "vertical",
+              overflow: "hidden",
+            }}
+          >
+            {completionReport.summary}
+          </div>
+        </div>
+      )}
+
+      {/* MODAL: Create / Edit Scheduled Task */}
+      {showScheduleModal && detail && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,0.62)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 1000,
+            padding: 16,
+          }}
+          onClick={() => setShowScheduleModal(false)}
+        >
+          <div
+            style={{
+              width: "min(520px, 100%)",
+              background: "var(--bg-panel)",
+              border: "1px solid var(--border-strong)",
+              borderRadius: 14,
+              padding: 18,
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <strong style={{ fontSize: 15, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Clock size={16} color="var(--accent)" />
+                {editingSchedule ? "编辑群聊定时任务" : "新建群聊定时任务"}
+              </strong>
+              <button className="btn btn-ghost" style={{ padding: 4 }} onClick={() => setShowScheduleModal(false)}>
+                <X size={16} />
+              </button>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <label style={{ fontSize: 12, color: "var(--ink-secondary)" }}>任务名称</label>
+              <input
+                className="search-input"
+                style={{ height: 34, padding: "0 11px", fontSize: 13 }}
+                placeholder="例如：每日代码巡检与进度汇总"
+                value={schedTitle}
+                onChange={(e) => setSchedTitle(e.target.value)}
+              />
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <label style={{ fontSize: 12, color: "var(--ink-secondary)" }}>触发周期</label>
+              <div className="tab-group" style={{ display: "grid", gridTemplateColumns: "1fr 1fr" }}>
+                <button
+                  type="button"
+                  className={`tab-btn ${schedType === "daily" ? "active" : ""}`}
+                  onClick={() => setSchedType("daily")}
+                >
+                  每天定时
+                </button>
+                <button
+                  type="button"
+                  className={`tab-btn ${schedType === "interval" ? "active" : ""}`}
+                  onClick={() => setSchedType("interval")}
+                >
+                  每隔固定小时/分钟
+                </button>
+              </div>
+
+              {schedType === "daily" ? (
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>每天执行时间：</span>
+                  <input
+                    type="time"
+                    className="search-input"
+                    style={{ width: 140, height: 34, padding: "0 10px" }}
+                    value={schedDailyTime}
+                    onChange={(e) => setSchedDailyTime(e.target.value)}
+                  />
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {[
+                      [30, "30 分钟"],
+                      [60, "1 小时"],
+                      [120, "2 小时"],
+                      [180, "3 小时"],
+                      [360, "6 小时"],
+                      [720, "12 小时"],
+                    ].map(([mins, label]) => (
+                      <button
+                        key={mins}
+                        type="button"
+                        className={`btn ${schedIntervalMins === mins ? "btn-primary" : "btn-ghost"}`}
+                        style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+                        onClick={() => setSchedIntervalMins(Number(mins))}
+                      >
+                        每 {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--ink-secondary)" }}>
+                    <span>自定义间隔（分钟，5～10080）：</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={10080}
+                      className="search-input"
+                      style={{ width: 100, height: 32, padding: "0 10px" }}
+                      value={schedIntervalMins}
+                      onChange={(e) => setSchedIntervalMins(Number(e.target.value) || 60)}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <label style={{ fontSize: 12, color: "var(--ink-secondary)" }}>执行对象</label>
+              <select
+                className="space-select"
+                style={{ width: "100%", height: 34 }}
+                value={schedTargetMemberId}
+                onChange={(e) => setSchedTargetMemberId(e.target.value)}
+              >
+                <option value="">全群（主 Agent 统筹拆解）</option>
+                {detail.members.map((m) => (
+                  <option key={m.member_id} value={m.member_id}>
+                    @{m.display_name}（{m.role === "lead" ? "主 Agent" : "子 Agent"}）
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <label style={{ fontSize: 12, color: "var(--ink-secondary)" }}>定时发送给群聊的指令</label>
+              <textarea
+                className="search-input"
+                rows={4}
+                style={{ resize: "vertical", lineHeight: 1.6, padding: "8px 11px", height: "auto" }}
+                placeholder="例如：检查工作区 git 状态与最近修改，汇总今日进展并存入 EDCA 长期记忆。"
+                value={schedPrompt}
+                onChange={(e) => setSchedPrompt(e.target.value)}
+              />
+            </div>
+
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={schedAdvanceGoals}
+                onChange={(e) => setSchedAdvanceGoals(e.target.checked)}
+                style={{ width: 16, height: 16, accentColor: "var(--accent)" }}
+              />
+              <span>定时唤醒时自动推进「长期目标清单」（全部完成后自动暂停）</span>
+            </label>
+
+            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
+              <input
+                type="checkbox"
+                checked={schedEnabled}
+                onChange={(e) => setSchedEnabled(e.target.checked)}
+                style={{ width: 16, height: 16, accentColor: "var(--accent)" }}
+              />
+              <span>保存后立即启用定时调度（EDCA 后台运行时自动触发）</span>
+            </label>
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+              <button className="btn btn-ghost" onClick={() => setShowScheduleModal(false)}>
+                取消
+              </button>
+              <button
+                className="btn btn-primary"
+                disabled={schedSaving || (!schedPrompt.trim() && !schedAdvanceGoals)}
+                onClick={() => void handleSaveSchedule()}
+              >
+                {schedSaving ? "保存中..." : "保存定时任务"}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* MODAL 1: Create Group */}

@@ -592,12 +592,17 @@ export const edcaApi = {
     group_id: string,
     content: string,
     target_member_id?: string,
-    attachments?: GroupAttachment[]
+    attachments?: GroupAttachment[],
+    opts?: { mode?: "dev" | "council" | "goal"; council_rounds?: number; max_steps?: number; budget_minutes?: number }
   ) =>
     req<{ ok: boolean; run_id: string; message: GroupMessage }>("POST", `/api/groups/${group_id}/messages`, {
       content,
       ...(target_member_id ? { target_member_id } : {}),
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      ...(opts?.mode ? { mode: opts.mode } : {}),
+      ...(opts?.council_rounds ? { council_rounds: opts.council_rounds } : {}),
+      ...(opts?.max_steps ? { max_steps: opts.max_steps } : {}),
+      ...(opts?.budget_minutes ? { budget_minutes: opts.budget_minutes } : {}),
     }),
   fsOpen: (path: string, reveal = false) =>
     req<{ ok: boolean; path?: string; error?: string }>("POST", "/api/fs/open", { path, reveal }),
@@ -623,6 +628,49 @@ export const edcaApi = {
   ) => req<{ ok: boolean; run_id?: string; error?: string }>("POST", `/api/groups/${group_id}/summarize-handoff`, payload),
   groupSaveMessageMemory: (group_id: string, message_id: string) =>
     req<{ ok: boolean; memory: MemoryItem }>("POST", `/api/groups/${group_id}/messages/${message_id}/save-memory`, {}),
+  groupListSchedules: (group_id: string) =>
+    req<{ ok: boolean; schedules: GroupSchedule[] }>("GET", `/api/groups/${group_id}/schedules`),
+  groupCreateSchedule: (
+    group_id: string,
+    payload: {
+      title?: string;
+      prompt: string;
+      schedule_type: "daily" | "interval";
+      daily_time?: string;
+      interval_minutes?: number;
+      target_member_id?: string;
+      enabled?: boolean;
+      advance_goals?: boolean;
+    }
+  ) => req<{ ok: boolean; schedule?: GroupSchedule; error?: string }>("POST", `/api/groups/${group_id}/schedules`, payload),
+  groupUpdateSchedule: (
+    group_id: string,
+    schedule_id: string,
+    patch: Partial<Pick<GroupSchedule, "title" | "prompt" | "schedule_type" | "daily_time" | "interval_minutes" | "target_member_id" | "enabled" | "advance_goals">>
+  ) => req<{ ok: boolean; schedule?: GroupSchedule; error?: string }>("PATCH", `/api/groups/${group_id}/schedules/${schedule_id}`, patch),
+  groupDeleteSchedule: (group_id: string, schedule_id: string) =>
+    req<{ ok: boolean; schedule_id: string }>("DELETE", `/api/groups/${group_id}/schedules/${schedule_id}`),
+  groupRunScheduleNow: (group_id: string, schedule_id: string) =>
+    req<{ ok: boolean; run_id?: string; skipped?: boolean; error?: string; schedule?: GroupSchedule }>(
+      "POST",
+      `/api/groups/${group_id}/schedules/${schedule_id}/run`,
+      {}
+    ),
+  groupListGoals: (group_id: string) =>
+    req<{ ok: boolean; goals: GroupGoal[] }>("GET", `/api/groups/${group_id}/goals`),
+  groupCreateGoal: (
+    group_id: string,
+    payload:
+      | { title: string; acceptance?: string; assignee_member_id?: string; status?: GroupGoal["status"] }
+      | { items: Array<string | { title: string; acceptance?: string; assignee_member_id?: string }> }
+  ) => req<{ ok: boolean; goal?: GroupGoal; goals?: GroupGoal[]; error?: string }>("POST", `/api/groups/${group_id}/goals`, payload),
+  groupUpdateGoal: (
+    group_id: string,
+    goal_id: string,
+    patch: Partial<Pick<GroupGoal, "title" | "acceptance" | "status" | "progress_note" | "assignee_member_id">>
+  ) => req<{ ok: boolean; goal?: GroupGoal; error?: string }>("PATCH", `/api/groups/${group_id}/goals/${goal_id}`, patch),
+  groupDeleteGoal: (group_id: string, goal_id: string) =>
+    req<{ ok: boolean; goal_id: string }>("DELETE", `/api/groups/${group_id}/goals/${goal_id}`),
   // Desktop Device Link (Embedded Tailscale) API
   deviceLinkStatus: () => req<DeviceLinkStatus>("GET", "/api/device-link/status"),
   deviceLinkStart: () => req<DeviceLinkStatus>("POST", "/api/device-link/start", {}),
@@ -827,10 +875,45 @@ export interface AgentGroupSummary {
   active_run?: GroupActiveRun | null;
 }
 
+export interface GroupSchedule {
+  schedule_id: string;
+  group_id: string;
+  title: string;
+  prompt: string;
+  target_member_id: string;
+  schedule_type: "daily" | "interval";
+  daily_time: string;
+  interval_minutes: number;
+  enabled: boolean;
+  advance_goals?: boolean;
+  next_run_at: string;
+  last_run_at: string;
+  last_status: string;
+  last_error: string;
+  run_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GroupGoal {
+  goal_id: string;
+  group_id: string;
+  title: string;
+  acceptance: string;
+  status: "todo" | "in_progress" | "blocked" | "done";
+  progress_note: string;
+  assignee_member_id: string;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface AgentGroupDetail {
   group: AgentGroupSummary;
   members: GroupMember[];
   messages: GroupMessage[];
   tasks: GroupTask[];
+  schedules?: GroupSchedule[];
+  goals?: GroupGoal[];
   active_run: GroupActiveRun | null;
 }
