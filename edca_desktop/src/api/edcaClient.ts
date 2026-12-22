@@ -75,6 +75,7 @@ export const RECOMMENDED_CATEGORIES = [
   "项目约定",
   "项目决策",
   "项目进展",
+  "项目经验",
   "重要经历",
   "人际关系",
   "学习目标",
@@ -680,6 +681,48 @@ export const edcaApi = {
     req<DeviceLinkStatus>("POST", "/api/device-link/grant", { peer_id, scopes }),
   deviceLinkConfig: (auto_start: boolean) =>
     req<DeviceLinkStatus>("POST", "/api/device-link/config", { auto_start }),
+  // Cross-Project Experience Distillation API
+  experienceOverview: () => req<ExperienceOverview>("GET", "/api/experience/overview"),
+  experienceUpdateConfig: (patch: Partial<ExperienceConfig>) =>
+    req<{ ok: boolean; config: ExperienceConfig }>("PATCH", "/api/experience/config", patch),
+  experienceListSources: (params?: { lookback_hours?: number; limit?: number; sources?: string[] }) => {
+    const q = new URLSearchParams();
+    if (params?.lookback_hours) q.set("lookback_hours", String(params.lookback_hours));
+    if (params?.limit) q.set("limit", String(params.limit));
+    if (params?.sources && params.sources.length > 0) q.set("sources", params.sources.join(","));
+    const qs = q.toString();
+    return req<{ ok: boolean; items: ExperienceSourceItem[] }>("GET", `/api/experience/sources${qs ? `?${qs}` : ""}`);
+  },
+  experienceListMemories: (params?: { space?: string; q?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.space) q.set("space", params.space);
+    if (params?.q) q.set("q", params.q);
+    if (params?.limit) q.set("limit", String(params.limit));
+    const qs = q.toString();
+    return req<{ ok: boolean; items: ExperienceMemoryItem[] }>("GET", `/api/experience/memories${qs ? `?${qs}` : ""}`);
+  },
+  experienceStartRun: (payload?: {
+    agent_type?: string;
+    model_override?: string;
+    space_id?: string;
+    sources?: string[];
+    lookback_hours?: number;
+    incremental_only?: boolean;
+    save_mode?: "preview" | "auto_save";
+    selected_item_ids?: string[];
+    custom_focus?: string;
+  }) => req<{ ok: boolean; run?: ExperienceRun; error?: string }>("POST", "/api/experience/run", payload || {}),
+  experienceCancelRun: () => req<{ ok: boolean }>("POST", "/api/experience/cancel", {}),
+  experienceApplyDrafts: (run_id: string, items?: ExperienceDraftCard[]) =>
+    req<{ ok: boolean; saved_count: number; saved_memory_ids: string[]; run?: ExperienceRun; error?: string }>(
+      "POST",
+      `/api/experience/runs/${run_id}/apply`,
+      items ? { items } : {}
+    ),
+  experienceDiscardDrafts: (run_id: string) =>
+    req<{ ok: boolean; run?: ExperienceRun; error?: string }>("POST", `/api/experience/runs/${run_id}/discard`, {}),
+  experienceDeleteRun: (run_id: string) =>
+    req<{ ok: boolean; run_id: string }>("DELETE", `/api/experience/runs/${run_id}`),
 };
 
 export interface DeviceLinkPeer {
@@ -916,4 +959,105 @@ export interface AgentGroupDetail {
   schedules?: GroupSchedule[];
   goals?: GroupGoal[];
   active_run: GroupActiveRun | null;
+}
+
+export interface ExperienceSourceCatalogItem {
+  id: string;
+  label: string;
+  desc: string;
+}
+
+export interface ExperienceConfig {
+  agent_type: string;
+  model_override: string;
+  space_id: string;
+  sources: string[];
+  lookback_hours: number;
+  incremental_only: boolean;
+  manual_save_mode: "preview" | "auto_save";
+  schedule_save_mode: "preview" | "auto_save";
+  schedule_enabled: boolean;
+  schedule_type: "daily" | "interval";
+  daily_time: string;
+  interval_hours: number;
+  next_run_at: string;
+  last_run_at: string;
+  last_watermark: string;
+  last_status: string;
+  last_error: string;
+  run_count: number;
+  max_cards_per_run: number;
+  custom_focus: string;
+}
+
+export interface ExperienceSourceItem {
+  item_id: string;
+  kind: "session_file" | "group_chat";
+  source_type: string;
+  source_label: string;
+  title: string;
+  path: string;
+  size_kb: number;
+  updated_at: string;
+  is_new: boolean;
+}
+
+export interface ExperienceDraftCard {
+  card_id: string;
+  title: string;
+  scenario: string;
+  root_cause: string;
+  solution: string;
+  summary: string;
+  keywords: string[];
+  entities: string[];
+  importance: number;
+  source_hint: string;
+  selected?: boolean;
+}
+
+export interface ExperienceRun {
+  run_id: string;
+  trigger_type: "manual" | "schedule" | string;
+  agent_type: string;
+  model_override: string;
+  space_id: string;
+  save_mode: "preview" | "auto_save" | string;
+  status: "running" | "pending_review" | "completed" | "skipped_no_changes" | "discarded" | "failed" | string;
+  sources: string[];
+  scanned_sessions: number;
+  scanned_messages: number;
+  draft_items: ExperienceDraftCard[];
+  saved_memory_ids: string[];
+  summary_note: string;
+  error_text: string;
+  watermark_to: string;
+  elapsed_ms: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExperienceMemoryItem {
+  memory_id: string;
+  space_id: string;
+  summary: string;
+  verbatim_quote: string;
+  keywords: string[];
+  entities: string[];
+  importance: number | null;
+  category: string;
+  source_agent: string;
+  recorded_at: string;
+  curation_status: string;
+}
+
+export interface ExperienceOverview {
+  ok: boolean;
+  config: ExperienceConfig;
+  source_catalog: ExperienceSourceCatalogItem[];
+  running: boolean;
+  active_run_id: string | null;
+  runs: ExperienceRun[];
+  experience_count: number;
+  experiences: ExperienceMemoryItem[];
 }

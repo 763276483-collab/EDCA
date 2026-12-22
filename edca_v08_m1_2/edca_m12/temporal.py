@@ -23,7 +23,10 @@ from typing import Any, Dict, Optional
 
 
 def parse_iso_dt(ts: str) -> datetime:
-    dt = datetime.fromisoformat(ts)
+    s = (ts or "").strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    dt = datetime.fromisoformat(s)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
     return dt

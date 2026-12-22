@@ -292,6 +292,27 @@ class DesktopDB:
                 FOREIGN KEY (group_id) REFERENCES agent_groups(group_id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_group_goals_gid ON group_goals(group_id, sort_order, created_at);
+            CREATE TABLE IF NOT EXISTS experience_runs (
+                run_id TEXT PRIMARY KEY,
+                trigger_type TEXT NOT NULL DEFAULT 'manual',
+                agent_type TEXT NOT NULL DEFAULT 'codex',
+                model_override TEXT NOT NULL DEFAULT '',
+                space_id TEXT NOT NULL DEFAULT 'personal',
+                save_mode TEXT NOT NULL DEFAULT 'preview',
+                status TEXT NOT NULL DEFAULT 'running',
+                sources_json TEXT NOT NULL DEFAULT '[]',
+                scanned_sessions INTEGER NOT NULL DEFAULT 0,
+                scanned_messages INTEGER NOT NULL DEFAULT 0,
+                draft_items_json TEXT NOT NULL DEFAULT '[]',
+                saved_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+                summary_note TEXT NOT NULL DEFAULT '',
+                error_text TEXT NOT NULL DEFAULT '',
+                watermark_to TEXT NOT NULL DEFAULT '',
+                elapsed_ms INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_exp_runs_created ON experience_runs(created_at DESC);
             """
         )
         sched_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(group_schedules)")}
@@ -1365,5 +1386,125 @@ class DesktopDB:
     def delete_group_goal(self, goal_id: str) -> bool:
         with self._lock:
             cur = self.conn.execute("DELETE FROM group_goals WHERE goal_id = ?", (goal_id,))
+            self.conn.commit()
+            return cur.rowcount > 0
+
+    # ---- Cross-Project Experience Summarizer Runs ----
+
+    @staticmethod
+    def _row_to_experience_run(r: Any) -> Dict[str, Any]:
+        d = dict(r)
+        for jcol, out_key in (
+            ("sources_json", "sources"),
+            ("draft_items_json", "draft_items"),
+            ("saved_memory_ids_json", "saved_memory_ids"),
+        ):
+            raw = d.pop(jcol, "[]")
+            try:
+                parsed = json.loads(raw) if raw else []
+                d[out_key] = parsed if isinstance(parsed, list) else []
+            except Exception:
+                d[out_key] = []
+        d["scanned_sessions"] = int(d.get("scanned_sessions") or 0)
+        d["scanned_messages"] = int(d.get("scanned_messages") or 0)
+        d["elapsed_ms"] = int(d.get("elapsed_ms") or 0)
+        return d
+
+    def create_experience_run(
+        self,
+        *,
+        trigger_type: str = "manual",
+        agent_type: str = "codex",
+        model_override: str = "",
+        space_id: str = "personal",
+        save_mode: str = "preview",
+        sources: Optional[List[str]] = None,
+        status: str = "running",
+    ) -> Dict[str, Any]:
+        ts = now_iso()
+        rid = new_id("exprun")
+        with self._lock:
+            self.conn.execute(
+                """INSERT INTO experience_runs (
+                    run_id, trigger_type, agent_type, model_override, space_id, save_mode,
+                    status, sources_json, scanned_sessions, scanned_messages,
+                    draft_items_json, saved_memory_ids_json, summary_note, error_text,
+                    watermark_to, elapsed_ms, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '[]', '[]', '', '', '', 0, ?, ?)""",
+                (
+                    rid,
+                    trigger_type,
+                    agent_type,
+                    model_override,
+                    space_id or "personal",
+                    save_mode if save_mode in ("preview", "auto_save") else "preview",
+                    status,
+                    json.dumps(sources or [], ensure_ascii=False),
+                    ts,
+                    ts,
+                ),
+            )
+            self.conn.commit()
+            row = self.conn.execute("SELECT * FROM experience_runs WHERE run_id = ?", (rid,)).fetchone()
+            return self._row_to_experience_run(row) if row else {}
+
+    def get_experience_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM experience_runs WHERE run_id = ?", (run_id,)).fetchone()
+            return self._row_to_experience_run(row) if row else None
+
+    def list_experience_runs(self, limit: int = 30) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM experience_runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (max(1, min(100, int(limit or 30))),),
+            ).fetchall()
+            return [self._row_to_experience_run(r) for r in rows]
+
+    def update_experience_run(self, run_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        col_map = {
+            "status": "status",
+            "scanned_sessions": "scanned_sessions",
+            "scanned_messages": "scanned_messages",
+            "summary_note": "summary_note",
+            "error_text": "error_text",
+            "watermark_to": "watermark_to",
+            "elapsed_ms": "elapsed_ms",
+            "save_mode": "save_mode",
+            "sources": "sources_json",
+            "draft_items": "draft_items_json",
+            "saved_memory_ids": "saved_memory_ids_json",
+        }
+        sets: List[str] = []
+        vals: List[Any] = []
+        for k, v in patch.items():
+            if k not in col_map:
+                continue
+            col = col_map[k]
+            if col.endswith("_json"):
+                v = json.dumps(v if isinstance(v, list) else [], ensure_ascii=False)
+            elif col in ("scanned_sessions", "scanned_messages", "elapsed_ms"):
+                v = int(v or 0)
+            sets.append(f"{col} = ?")
+            vals.append(v)
+        if not sets:
+            return self.get_experience_run(run_id)
+        sets.append("updated_at = ?")
+        vals.append(now_iso())
+        vals.append(run_id)
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE experience_runs SET {', '.join(sets)} WHERE run_id = ?",
+                tuple(vals),
+            )
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self.conn.execute("SELECT * FROM experience_runs WHERE run_id = ?", (run_id,)).fetchone()
+            return self._row_to_experience_run(row) if row else None
+
+    def delete_experience_run(self, run_id: str) -> bool:
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM experience_runs WHERE run_id = ?", (run_id,))
             self.conn.commit()
             return cur.rowcount > 0

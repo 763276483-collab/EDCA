@@ -28,6 +28,7 @@ import { FusionWorkbenchPage } from "./pages/FusionWorkbenchPage";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
 import { DeviceLinkPage } from "./pages/DeviceLinkPage";
 import { GroupChatPage } from "./pages/GroupChatPage";
+import { ExperiencePage } from "./pages/ExperiencePage";
 import { SessionsPage } from "./pages/SessionsPage";
 import { SettingsPage, SettingsToolKey } from "./pages/SettingsPage";
 import { CuratorPage } from "./pages/CuratorPage";
@@ -36,6 +37,7 @@ import { ReCuratePage } from "./pages/ReCuratePage";
 const TOP_NAV = [
   ["starfield", "星海图谱"],
   ["groups", "群聊协作"],
+  ["experience", "经验总结"],
   ["device-link", "设备互联"],
   ["connections", "连接"],
   ["settings", "设置"],
@@ -1001,6 +1003,16 @@ export const App: React.FC = () => {
 
         {/* VIEW 2: Multi-Agent Group Chat */}
         {nav === "groups" && <GroupChatPage spaces={spaces} />}
+
+        {/* VIEW 2.2: Standalone Cross-Project Experience Distillation */}
+        {nav === "experience" && (
+          <ExperiencePage
+            spaces={spaces}
+            onMemoriesChanged={() => {
+              void refreshGraph();
+            }}
+          />
+        )}
 
         {/* VIEW 2.5: Desktop Device Link (Embedded Tailscale) */}
         {nav === "device-link" && <DeviceLinkPage />}

@@ -21,6 +21,7 @@ from .adapters.registry import AGENT_CATALOG, generate_copy_prompt_for_agent, ge
 from .auth import PairingManager, load_or_create_ipc_secret, verify_token
 from .curation import Curator, InvalidDraft
 from .db import DesktopDB, now_iso
+from .experience_service import ExperienceService
 from .group_chat import GroupChatService
 from .history_importer import import_agent_history, scan_agent_history
 from .paths import EDCAPaths, resolve_paths
@@ -84,6 +85,7 @@ class EDCACoreApp:
         self.curator = Curator(self)
         self.recurator = HistoricalReCurator(self)
         self.group_chat = GroupChatService(self)
+        self.experience = ExperienceService(self)
         # Voice assistant disabled by default (user requested removal 2026-12-19);
         # set EDCA_ENABLE_VOICE=1 only if explicitly re-enabling the archived module.
         self.voice = VoiceAssistantService(self) if os.environ.get("EDCA_ENABLE_VOICE") == "1" else None
@@ -141,6 +143,10 @@ class EDCACoreApp:
         self.curator.clear()
         try:
             self.group_chat.shutdown()
+        except Exception:
+            pass
+        try:
+            self.experience.shutdown()
         except Exception:
             pass
         self.shutdown_event.set()
@@ -989,6 +995,52 @@ class EDCACoreApp:
                 if method == "POST":
                     res = self.group_chat.save_message_to_memory(gid, msg_id)
                     return (200 if res.get("ok") else 404, res)
+
+        # ---- Standalone Cross-Project Experience Distillation API ----
+        if path == "/api/experience/overview" and method == "GET":
+            return (200, self.experience.get_overview())
+        if path == "/api/experience/config" and method == "PATCH":
+            return (200, {"ok": True, "config": self.experience.update_config(body)})
+        if path == "/api/experience/sources" and method == "GET":
+            lookback = int(query.get("lookback_hours", ["168"])[0] or "168")
+            limit = int(query.get("limit", ["60"])[0] or "60")
+            raw_src = query.get("sources", [""])[0]
+            src_list = [s.strip() for s in raw_src.split(",") if s.strip()] if raw_src else None
+            return (200, {"ok": True, "items": self.experience.discover_recent_sources(sources=src_list, lookback_hours=lookback, limit=limit)})
+        if path == "/api/experience/memories" and method == "GET":
+            sp = query.get("space", ["all"])[0]
+            q = query.get("q", [""])[0]
+            limit = int(query.get("limit", ["120"])[0] or "120")
+            return (200, {"ok": True, "items": self.experience.list_experience_memories(space_id=sp, query=q, limit=limit)})
+        if path == "/api/experience/run" and method == "POST":
+            res = self.experience.start_run(
+                trigger_type="manual",
+                agent_type=body.get("agent_type"),
+                model_override=body.get("model_override"),
+                space_id=body.get("space_id"),
+                sources=body.get("sources"),
+                lookback_hours=body.get("lookback_hours"),
+                incremental_only=body.get("incremental_only"),
+                save_mode=body.get("save_mode"),
+                selected_item_ids=body.get("selected_item_ids"),
+                custom_focus=body.get("custom_focus"),
+            )
+            return (200 if res.get("ok") else 400, res)
+        if path == "/api/experience/cancel" and method == "POST":
+            return (200, self.experience.cancel_active_run())
+        if path.startswith("/api/experience/runs/"):
+            eparts = [unquote(p) for p in path.strip("/").split("/")]
+            if len(eparts) == 4 and method == "DELETE":
+                rid = eparts[3]
+                return (200, {"ok": self.active_db.delete_experience_run(rid), "run_id": rid})
+            if len(eparts) == 5 and method == "POST":
+                rid, action = eparts[3], eparts[4]
+                if action == "apply":
+                    res = self.experience.apply_run_drafts(rid, items=body.get("items"))
+                    return (200 if res.get("ok") else 400, res)
+                if action == "discard":
+                    res = self.experience.discard_run_drafts(rid)
+                    return (200 if res.get("ok") else 400, res)
 
         return (404, {"error": f"Unknown route {method} {path}"})
 

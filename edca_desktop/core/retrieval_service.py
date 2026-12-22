@@ -637,6 +637,11 @@ class RetrievalAndMemoryService:
                 for idx, s_val in zip(valid_idx, sims):
                     sem_scores[idx] = s_val
 
+        asking_experience = bool(re.search(
+            r"(经验|踩坑|避坑|教训|复盘|报错|异常|失败|bug|故障|排查|解决|修复|架构|选型|方案|优化|怎么解决|为什么会|注意事项|最佳实践|套路|坑)",
+            query,
+            re.IGNORECASE,
+        ))
         ranked: List[Dict[str, Any]] = []
         for i, m in enumerate(visible_mems):
             ls, clues = lex_scores[i]
@@ -644,6 +649,14 @@ class RetrievalAndMemoryService:
             score = (0.65 * ss + 0.35 * ls) if ss is not None else ls
             if score <= 0.0:
                 continue
+            cat = str(m.get("category") or "").strip()
+            if cat == "项目经验":
+                if asking_experience:
+                    score = min(1.0, score + 0.08)
+                elif score >= 0.25:
+                    score = min(1.0, score + 0.015)
+            elif asking_experience and cat in ("项目约定", "项目决策") and score >= 0.20:
+                score = min(1.0, score + 0.03)
             body_text = m["verbatim_quote"]
             if "curation" in m:
                 c = m["curation"]
