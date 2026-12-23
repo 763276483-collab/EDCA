@@ -317,75 +317,77 @@ class HistoricalReCurator:
         vectors_preserved = 0
         vectors_recomputed = 0
 
-        for item in preview["previews"]:
-            mid = item["memory_id"]
-            raw_row = self.db.conn.execute("SELECT * FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (mid,)).fetchone()
-            if not raw_row:
-                continue
-            # Save full rollback snapshot first
+        with self.db._lock:
+            for item in preview["previews"]:
+                mid = item["memory_id"]
+                raw_row = self.db.conn.execute("SELECT * FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (mid,)).fetchone()
+                if not raw_row:
+                    continue
+                # Save full rollback snapshot first
+                self.db.conn.execute(
+                    """
+                    INSERT INTO re_curation_snapshots (
+                        snapshot_id, job_id, batch_index, memory_id,
+                        prev_summary, prev_verbatim_quote, prev_keywords_json,
+                        prev_category, prev_importance, prev_confidence,
+                        prev_entities_json, prev_curation_status,
+                        prev_vector_json, prev_vector_model, prev_status, prev_supersedes_id,
+                        created_at, rolled_back_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        new_id("rcs"), job_id, batch_index, mid,
+                        raw_row["summary"], raw_row["verbatim_quote"], raw_row["keywords_json"],
+                        raw_row["category"] or "", raw_row["importance"], raw_row["confidence"],
+                        raw_row["entities_json"] or "[]", raw_row["curation_status"] or "pending_semantic",
+                        raw_row["vector_json"], raw_row["vector_model"], raw_row["status"], raw_row["supersedes_id"],
+                        ts,
+                    ),
+                )
+
+                after = item["after"]
+                new_vec = None
+                new_vmodel = None
+                if item["summary_changed"]:
+                    if self.app.bge_holder.status == "ready" and self.app.bge_holder.adapter is not None:
+                        vecs, _ = self.app.bge_holder.adapter.encode_memories([after["summary"]])
+                        new_vec, new_vmodel = vecs[0], self.app.bge_holder.adapter.model_path
+                        vectors_recomputed += 1
+                else:
+                    vectors_preserved += 1
+
+                self.db.update_memory_metadata(
+                    mid,
+                    summary=after["summary"] if item["summary_changed"] else None,
+                    keywords=after["keywords"],
+                    category=after["category"],
+                    importance=after["importance"],
+                    confidence=after["confidence"],
+                    entities=after["entities"],
+                    curation_status=after["curation_status"],
+                    vector=new_vec,
+                    vector_model=new_vmodel,
+                    commit=False,
+                )
+                applied_ids.append(mid)
+
+            new_offset = int(job["cursor_offset"]) + (int(job["batch_size"]) if advance_cursor else 0)
+            total = int(job["total_candidates"])
+            new_offset = min(total, new_offset)
+            new_processed = min(total, int(job["processed_count"]) + len(applied_ids))
+            new_applied = int(job["applied_count"]) + len(applied_ids)
+            new_status = "completed" if new_offset >= total else "running"
+
             self.db.conn.execute(
                 """
-                INSERT INTO re_curation_snapshots (
-                    snapshot_id, job_id, batch_index, memory_id,
-                    prev_summary, prev_verbatim_quote, prev_keywords_json,
-                    prev_category, prev_importance, prev_confidence,
-                    prev_entities_json, prev_curation_status,
-                    prev_vector_json, prev_vector_model, prev_status, prev_supersedes_id,
-                    created_at, rolled_back_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                UPDATE re_curation_jobs
+                SET cursor_offset = ?, processed_count = ?, applied_count = ?, status = ?, updated_at = ?
+                WHERE job_id = ?
                 """,
-                (
-                    new_id("rcs"), job_id, batch_index, mid,
-                    raw_row["summary"], raw_row["verbatim_quote"], raw_row["keywords_json"],
-                    raw_row["category"] or "", raw_row["importance"], raw_row["confidence"],
-                    raw_row["entities_json"] or "[]", raw_row["curation_status"] or "pending_semantic",
-                    raw_row["vector_json"], raw_row["vector_model"], raw_row["status"], raw_row["supersedes_id"],
-                    ts,
-                ),
+                (new_offset, new_processed, new_applied, new_status, ts, job_id),
             )
-
-            after = item["after"]
-            new_vec = None
-            new_vmodel = None
-            if item["summary_changed"]:
-                if self.app.bge_holder.status == "ready" and self.app.bge_holder.adapter is not None:
-                    vecs, _ = self.app.bge_holder.adapter.encode_memories([after["summary"]])
-                    new_vec, new_vmodel = vecs[0], self.app.bge_holder.adapter.model_path
-                    vectors_recomputed += 1
-            else:
-                vectors_preserved += 1
-
-            self.db.update_memory_metadata(
-                mid,
-                summary=after["summary"] if item["summary_changed"] else None,
-                keywords=after["keywords"],
-                category=after["category"],
-                importance=after["importance"],
-                confidence=after["confidence"],
-                entities=after["entities"],
-                curation_status=after["curation_status"],
-                vector=new_vec,
-                vector_model=new_vmodel,
-                commit=False,
-            )
-            applied_ids.append(mid)
-
-        new_offset = int(job["cursor_offset"]) + (int(job["batch_size"]) if advance_cursor else 0)
-        total = int(job["total_candidates"])
-        new_offset = min(total, new_offset)
-        new_processed = min(total, int(job["processed_count"]) + len(applied_ids))
-        new_applied = int(job["applied_count"]) + len(applied_ids)
-        new_status = "completed" if new_offset >= total else "running"
-
-        self.db.conn.execute(
-            """
-            UPDATE re_curation_jobs
-            SET cursor_offset = ?, processed_count = ?, applied_count = ?, status = ?, updated_at = ?
-            WHERE job_id = ?
-            """,
-            (new_offset, new_processed, new_applied, new_status, ts, job_id),
-        )
-        self.db.conn.commit()
+            self.db.conn.commit()
+            self.db.mark_memories_dirty()
         return {
             "ok": True,
             "job": self.get_job(job_id),
@@ -418,37 +420,39 @@ class HistoricalReCurator:
 
         ts = now_iso()
         restored_ids: List[str] = []
-        for s in snaps:
-            self.db.conn.execute(
-                """
-                UPDATE memories
-                SET summary = ?, verbatim_quote = ?, keywords_json = ?,
-                    category = ?, importance = ?, confidence = ?,
-                    entities_json = ?, curation_status = ?,
-                    vector_json = ?, vector_model = ?, status = ?, supersedes_id = ?
-                WHERE memory_id = ? AND deleted_at IS NULL
-                """,
-                (
-                    s["prev_summary"], s["prev_verbatim_quote"], s["prev_keywords_json"],
-                    s["prev_category"], s["prev_importance"], s["prev_confidence"],
-                    s["prev_entities_json"], s["prev_curation_status"],
-                    s["prev_vector_json"], s["prev_vector_model"], s["prev_status"], s["prev_supersedes_id"],
-                    s["memory_id"],
-                ),
-            )
-            self.db.conn.execute(
-                "UPDATE re_curation_snapshots SET rolled_back_at = ? WHERE snapshot_id = ?",
-                (ts, s["snapshot_id"]),
-            )
-            restored_ids.append(s["memory_id"])
+        with self.db._lock:
+            for s in snaps:
+                self.db.conn.execute(
+                    """
+                    UPDATE memories
+                    SET summary = ?, verbatim_quote = ?, keywords_json = ?,
+                        category = ?, importance = ?, confidence = ?,
+                        entities_json = ?, curation_status = ?,
+                        vector_json = ?, vector_model = ?, status = ?, supersedes_id = ?
+                    WHERE memory_id = ? AND deleted_at IS NULL
+                    """,
+                    (
+                        s["prev_summary"], s["prev_verbatim_quote"], s["prev_keywords_json"],
+                        s["prev_category"], s["prev_importance"], s["prev_confidence"],
+                        s["prev_entities_json"], s["prev_curation_status"],
+                        s["prev_vector_json"], s["prev_vector_model"], s["prev_status"], s["prev_supersedes_id"],
+                        s["memory_id"],
+                    ),
+                )
+                self.db.conn.execute(
+                    "UPDATE re_curation_snapshots SET rolled_back_at = ? WHERE snapshot_id = ?",
+                    (ts, s["snapshot_id"]),
+                )
+                restored_ids.append(s["memory_id"])
 
-        new_applied = max(0, int(job["applied_count"]) - len(restored_ids))
-        new_offset = max(0, int(job["cursor_offset"]) - int(job["batch_size"]))
-        self.db.conn.execute(
-            "UPDATE re_curation_jobs SET applied_count = ?, cursor_offset = ?, status = 'paused', updated_at = ? WHERE job_id = ?",
-            (new_applied, new_offset, ts, job_id),
-        )
-        self.db.conn.commit()
+            new_applied = max(0, int(job["applied_count"]) - len(restored_ids))
+            new_offset = max(0, int(job["cursor_offset"]) - int(job["batch_size"]))
+            self.db.conn.execute(
+                "UPDATE re_curation_jobs SET applied_count = ?, cursor_offset = ?, status = 'paused', updated_at = ? WHERE job_id = ?",
+                (new_applied, new_offset, ts, job_id),
+            )
+            self.db.conn.commit()
+            self.db.mark_memories_dirty()
         return {
             "ok": True,
             "job": self.get_job(job_id),

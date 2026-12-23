@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
+import json
+import os
 import queue
 import re
 import sys
@@ -10,6 +13,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
 
 _RELEASE_ROOT = Path(__file__).resolve().parent.parent.parent
 for _sub in ("edca_v08_m1_3", "edca_v08_m1_2", "edca_v08"):
@@ -20,10 +25,12 @@ for _sub in ("edca_v08_m1_3", "edca_v08_m1_2", "edca_v08"):
 from edca.ingest import detect_kind_and_modality
 from edca.tokenizer import lexical_coverage, tokenize_terms
 from edca_m12.models_adapter import FrozenBGEAdapter, batch_cosine_non_negative
-from edca_m12.temporal import iso_lte, resolve_temporal_perspective
+from edca_m12.question_parser import parse_question
+from edca_m12.temporal import iso_lte, parse_iso_dt, resolve_temporal_perspective
 from edca_m13.packer import evaluate_common_trigger, pack_candidates_shared_prefix
 
-from .db import DesktopDB, now_iso
+from .db import DesktopDB, LockBudgetExceeded, memory_version_sig, now_iso
+from .memory_index import MemoryIndexManager, SpaceMemorySnapshot, normalize_model_key
 from .privacy import AGENT_DATA_BOUNDARY_NOTICE, is_curation_exchange, sanitize_for_agent_boundary
 from .semantic import (
     CURATION_STATUS_LABELS,
@@ -282,16 +289,34 @@ class SharedUIEHolder:
         }
 
 
+_ASKING_PRIOR_RE = re.compile(r"(之前|原来|此前|以前|原先|改之前)")
+_ANAPHORA_CUE_RE = re.compile(r"(那次|那个|上次|之前|它)")
+_ASKING_EXPERIENCE_RE = re.compile(
+    r"(经验|踩坑|避坑|教训|复盘|报错|异常|失败|bug|故障|排查|解决|修复|架构|选型|方案|优化|怎么解决|为什么会|注意事项|最佳实践|套路|坑)",
+    re.IGNORECASE,
+)
+_EARLY_CLOSE_INTENTS = frozenset({"greeting", "bare_topic", "general_knowledge", "recent_sufficient"})
+
+
+def _env_flag_enabled(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
 class RetrievalAndMemoryService:
     def __init__(
         self,
         db: DesktopDB,
         bge_holder: Optional[SharedBGEHolder] = None,
         uie_holder: Optional[SharedUIEHolder] = None,
+        memory_index: Optional[MemoryIndexManager] = None,
     ) -> None:
         self.db = db
         self.bge = bge_holder or SharedBGEHolder()
         self.uie = uie_holder or SharedUIEHolder()
+        self.memory_index = memory_index
 
     def ingest_turn_event(
         self, connection_id: str, agent_type: str, session_id: str, space_id: str,
@@ -563,42 +588,124 @@ class RetrievalAndMemoryService:
             },
         })
 
-    def retrieve_k2_pack(
+    def _retrieve_mode_label(self) -> str:
+        return "hybrid_bge_lexical" if self.bge.status == "ready" else "lexical_only"
+
+    def _timeout_busy_response(
+        self,
+        t0: float,
+        mode_lbl: str,
+        *,
+        bge_encoded: bool = False,
+        valid_vectors_scored: int = 0,
+        reason: str = "lock_budget_exceeded",
+    ) -> Dict[str, Any]:
+        return {
+            "status": "timeout_busy",
+            "timed_out": True,
+            "close_reason": reason,
+            "retrieval_mode": mode_lbl,
+            "records_text": "",
+            "boundary_notice": "",
+            "items": [],
+            "sent_count": 0,
+            "delivery_recorded": False,
+            "bge_encoded": bge_encoded,
+            "valid_vectors_scored": valid_vectors_scored,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            "within_hot_timeout": False,
+        }
+
+    def _retrieve_isolated_when_in_transaction(
+        self, query: str, allowed_spaces: Sequence[str],
+        connection_id: Optional[str], agent_type: str, session_id: str,
+        recent_history: Sequence[str], query_time: Optional[str], explicit_as_of: Optional[str],
+        max_k: Optional[int], budget_chars: int, record_delivery: bool,
+        include_superseded_for_history: bool, explicit_search: bool,
+        t0: float, deadline: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Serve committed state via an isolated mode=ro connection without touching caller's transaction."""
+        ro_view = self.db.open_committed_readonly_view() if hasattr(self.db, "open_committed_readonly_view") else None
+        if ro_view is None:
+            return {
+                "status": "busy_transaction",
+                "retrieval_mode": self._retrieve_mode_label(),
+                "records_text": "",
+                "boundary_notice": "",
+                "items": [],
+                "sent_count": 0,
+                "delivery_recorded": False,
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            }
+        try:
+            ro_svc = RetrievalAndMemoryService(ro_view, self.bge, self.uie, memory_index=None)  # type: ignore[arg-type]
+            res = ro_svc._retrieve_k2_pack_legacy(
+                query, allowed_spaces, connection_id, agent_type, session_id,
+                recent_history, query_time, explicit_as_of, max_k, budget_chars,
+                False, include_superseded_for_history, explicit_search, t0=t0, deadline=deadline,
+            )
+            res["delivery_recorded"] = False
+            if record_delivery and connection_id is not None:
+                res["delivery_deferred_reason"] = "caller_transaction_active"
+            return res
+        finally:
+            ro_view.close()
+
+    def _retrieve_k2_pack_legacy(
         self, query: str, allowed_spaces: Sequence[str],
         connection_id: Optional[str] = None, agent_type: str = "ui_search", session_id: str = "ui",
         recent_history: Sequence[str] = (), query_time: Optional[str] = None, explicit_as_of: Optional[str] = None,
         max_k: Optional[int] = None, budget_chars: int = 256, record_delivery: bool = False,
         include_superseded_for_history: bool = True, explicit_search: bool = False,
+        t0: Optional[float] = None, deadline: Optional[float] = None, _attempt: int = 0,
     ) -> Dict[str, Any]:
-        t0 = time.perf_counter()
-        st = self.db.get_settings()
-        timeout_ms = float(st.get("hot_retrieval_timeout_ms", 800))
+        """Original unindexed SQLite retrieval path retained for fallback and A/B equivalence checks."""
+        t0 = time.perf_counter() if t0 is None else t0
+        boot_dl = deadline if deadline is not None else (t0 + 0.8)
+        mode_lbl = self._retrieve_mode_label()
+        try:
+            if not getattr(self.db, "_is_readonly_view", False) and hasattr(self.db, "is_in_transaction") and self.db.is_in_transaction(deadline=boot_dl):
+                return self._retrieve_isolated_when_in_transaction(
+                    query, allowed_spaces, connection_id, agent_type, session_id,
+                    recent_history, query_time, explicit_as_of, max_k, budget_chars,
+                    record_delivery, include_superseded_for_history, explicit_search, t0, deadline=deadline,
+                )
+            st = self.db.get_settings(deadline=boot_dl)
+            timeout_ms = float(st.get("hot_retrieval_timeout_ms", 800))
+            if deadline is None:
+                deadline = t0 + max(0.0, timeout_ms / 1000.0)
+        except LockBudgetExceeded:
+            return self._timeout_busy_response(t0, mode_lbl, reason="settings_lock_budget_exceeded")
 
         if connection_id is not None and st.get("private_mode"):
             return {"status": "blocked_private_mode", "retrieval_mode": self.bge.info()["retrieval_mode"], "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
 
         effective_spaces = list(allowed_spaces)
-        if connection_id is not None:
-            conn = self.db.get_connection(connection_id)
-            if conn is None or not conn["authorized"] or conn["status"] in ("paused", "disconnected") or not conn["perms"].get("allow_read", True):
-                return {"status": "unauthorized_or_paused", "retrieval_mode": self.bge.info()["retrieval_mode"], "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
-            granted = set(conn["allowed_spaces"])
-            effective_spaces = [s for s in effective_spaces if s in granted] if effective_spaces else list(granted)
+        try:
+            if connection_id is not None:
+                conn = self.db.get_connection(connection_id, deadline=deadline)
+                if conn is None or not conn["authorized"] or conn["status"] in ("paused", "disconnected") or not conn["perms"].get("allow_read", True):
+                    return {"status": "unauthorized_or_paused", "retrieval_mode": self.bge.info()["retrieval_mode"], "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
+                granted = set(conn["allowed_spaces"])
+                effective_spaces = [s for s in effective_spaces if s in granted] if effective_spaces else list(granted)
 
-        all_sp = {s["space_id"]: s for s in self.db.list_spaces()}
+            all_sp = {s["space_id"]: s for s in self.db.list_spaces(deadline=deadline)}
+        except LockBudgetExceeded:
+            return self._timeout_busy_response(t0, mode_lbl, reason="auth_lock_budget_exceeded")
         effective_spaces = [s for s in effective_spaces if s in all_sp and not all_sp[s]["excluded"]]
 
         qtime = query_time or now_iso()
         temporal = resolve_temporal_perspective(query, qtime, explicit_as_of=explicit_as_of)
         k_cutoff = temporal.knowledge_cutoff
-        asking_prior = bool(re.search(r"(之前|原来|此前|以前|原先|改之前)", query))
+        asking_prior = bool(_ASKING_PRIOR_RE.search(query))
+        hide_superseded_or_hist = (temporal.mode == "current" and not asking_prior)
 
         visible_mems: List[Dict[str, Any]] = []
         for sp_id in effective_spaces:
             for m in self.db.list_memories(space_id=sp_id, include_superseded=include_superseded_for_history):
                 if m["status"] == "deleted" or not iso_lte(m["recorded_at"], k_cutoff):
                     continue
-                if (m["status"] == "superseded" or m["modality"] == "historical") and temporal.mode == "current" and not asking_prior:
+                if (m["status"] == "superseded" or m["modality"] == "historical") and hide_superseded_or_hist:
                     continue
                 visible_mems.append(m)
 
@@ -628,20 +735,20 @@ class RetrievalAndMemoryService:
             lex_scores.append(((1.0 - a_w) * lq + a_w * lh, sorted(q_terms & d_terms)[:8]))
 
         use_bge = (self.bge.status == "ready" and self.bge.adapter is not None and ((time.perf_counter() - t0) * 1000.0) < timeout_ms * 0.6)
+        bge_encoded = False
+        valid_vectors_scored = 0
         sem_scores: List[Optional[float]] = [None] * len(visible_mems)
         if use_bge and self.bge.adapter is not None:
             q_vecs, _ = self.bge.adapter.encode_queries([query])
+            bge_encoded = True
             valid_idx = [i for i, m in enumerate(visible_mems) if m.get("_vector")]
             if valid_idx:
                 sims = batch_cosine_non_negative(q_vecs[0], [visible_mems[i]["_vector"] for i in valid_idx], use_numpy=True)
+                valid_vectors_scored = len(valid_idx)
                 for idx, s_val in zip(valid_idx, sims):
                     sem_scores[idx] = s_val
 
-        asking_experience = bool(re.search(
-            r"(经验|踩坑|避坑|教训|复盘|报错|异常|失败|bug|故障|排查|解决|修复|架构|选型|方案|优化|怎么解决|为什么会|注意事项|最佳实践|套路|坑)",
-            query,
-            re.IGNORECASE,
-        ))
+        asking_experience = bool(_ASKING_EXPERIENCE_RE.search(query))
         ranked: List[Dict[str, Any]] = []
         for i, m in enumerate(visible_mems):
             ls, clues = lex_scores[i]
@@ -665,6 +772,20 @@ class RetrievalAndMemoryService:
                 body_text = f"[旧计划/已被修订] {body_text}"
             elif m.get("previous_version") and "curation" not in m:
                 body_text = f"[当前有效/已修订] {body_text}"
+            v_sig = memory_version_sig(
+                space_id=m["space_id"],
+                status=m["status"],
+                modality=m["modality"],
+                summary=m["summary"],
+                verbatim_quote=m["verbatim_quote"],
+                keywords_json=m.get("keywords", []),
+                entities_json=m.get("entities", []),
+                category=m.get("category", ""),
+                recorded_at=m["recorded_at"],
+                effective_at=m["effective_at"],
+                supersedes_id=m.get("supersedes_id"),
+                curation_json=m["curation"] if "curation" in m else None,
+            )
             ranked.append({
                 "source_turn_id": m["memory_id"], "memory_id": m["memory_id"], "space_id": m["space_id"],
                 "actor": m["speaker"], "curated": "curation" in m,
@@ -673,6 +794,7 @@ class RetrievalAndMemoryService:
                 "raw_score": round(score, 4), "lexical_score": round(ls, 4),
                 "semantic_score": round(ss, 4) if ss is not None else None,
                 "match_clues": clues, "source_agent": m["source_agent"], "previous_version": m.get("previous_version"),
+                "_version_sig": v_sig,
             })
 
         ranked.sort(key=lambda x: (-x["raw_score"], x["recorded_at"] or "", x["memory_id"]))
@@ -682,13 +804,13 @@ class RetrievalAndMemoryService:
 
         ranked_by_id = {r["memory_id"]: r for r in ranked}
         delivered_items = []
+        expected_sigs: Dict[str, str] = {}
         for si in packed["sent_items"]:
             meta = ranked_by_id[si["source_turn_id"]]
-            # The legacy packer labels every non-assistant as a user. Keep the
-            # same character budget while preserving unknown/tool/report roles.
             if meta["curated"] and meta["actor"] != "user":
                 label = {"assistant": "助手原话", "tool": "工具"}.get(meta["actor"], "原文")
                 si["line"] = re.sub(r"^(\[[^|]+\|)[^|]+", lambda m: m[1] + label, si["line"], count=1)
+            expected_sigs[meta["memory_id"]] = meta["_version_sig"]
             delivered_items.append({
                 "short_id": si["short_id"], "memory_id": meta["memory_id"], "space_id": meta["space_id"],
                 "summary": meta["summary"], "excerpt": si["raw_excerpt"], "line": si["line"],
@@ -696,8 +818,48 @@ class RetrievalAndMemoryService:
                 "status": meta["status"], "match_clues": meta["match_clues"], "raw_score": meta["raw_score"],
                 "previous_version": meta["previous_version"],
             })
-            if record_delivery and connection_id is not None:
-                self.db.record_delivery(meta["memory_id"], connection_id, agent_type, meta["space_id"], session_id, query, si["line"], meta["match_clues"], meta["raw_score"])
+
+        if delivered_items or bge_encoded:
+            if time.perf_counter() >= deadline:
+                return self._timeout_busy_response(t0, mode_lbl, bge_encoded=bge_encoded, valid_vectors_scored=valid_vectors_scored, reason="delivery_lock_budget_exceeded")
+            ver = self.db.verify_and_record_deliveries(
+                connection_id=connection_id,
+                agent_type=agent_type,
+                session_id=session_id,
+                query=query,
+                requested_spaces=allowed_spaces,
+                delivered_items=delivered_items,
+                expected_sigs=expected_sigs,
+                record_delivery=record_delivery,
+                k_cutoff_iso=k_cutoff,
+                hide_superseded_or_hist=hide_superseded_or_hist,
+                include_superseded_for_history=include_superseded_for_history,
+                deadline=deadline,
+            )
+            if ver["outcome"] == "timeout":
+                return self._timeout_busy_response(t0, mode_lbl, bge_encoded=bge_encoded, valid_vectors_scored=valid_vectors_scored, reason="delivery_lock_budget_exceeded")
+            if ver["outcome"] == "blocked":
+                bs = ver["blocked_status"]
+                if bs == "empty" and connection_id is not None and not explicit_search:
+                    return {"status": "skipped_by_trigger", "close_reason": "empty_visible_store", "retrieval_mode": self._retrieve_mode_label(), "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "bge_encoded": bge_encoded, "valid_vectors_scored": valid_vectors_scored, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
+                return {"status": bs, "retrieval_mode": self._retrieve_mode_label(), "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "bge_encoded": bge_encoded, "valid_vectors_scored": valid_vectors_scored, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
+            if ver["outcome"] == "caller_in_transaction":
+                return self._retrieve_isolated_when_in_transaction(
+                    query, allowed_spaces, connection_id, agent_type, session_id,
+                    recent_history, qtime, explicit_as_of, max_k, budget_chars,
+                    record_delivery, include_superseded_for_history, explicit_search, t0, deadline=deadline,
+                )
+            if ver["outcome"] == "retry":
+                if _attempt < 1:
+                    if time.perf_counter() >= deadline:
+                        return self._timeout_busy_response(t0, mode_lbl, bge_encoded=bge_encoded, valid_vectors_scored=valid_vectors_scored, reason="retry_budget_exceeded")
+                    return self._retrieve_k2_pack_legacy(
+                        query, allowed_spaces, connection_id, agent_type, session_id,
+                        recent_history, qtime, explicit_as_of, max_k, budget_chars,
+                        record_delivery, include_superseded_for_history, explicit_search,
+                        t0=t0, deadline=deadline, _attempt=_attempt + 1,
+                    )
+                return {"status": "empty", "retrieval_mode": self._retrieve_mode_label(), "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "bge_encoded": bge_encoded, "valid_vectors_scored": valid_vectors_scored, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
 
         records_text = "\n".join(item["line"] for item in delivered_items)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -709,6 +871,392 @@ class RetrievalAndMemoryService:
             "sent_count": packed["sent_count"], "budget_chars": budget_chars,
             "total_records_chars": len(records_text),
             "items": delivered_items, "all_hits_count": len(ranked),
+            "bge_encoded": bge_encoded, "valid_vectors_scored": valid_vectors_scored,
+            "elapsed_ms": elapsed_ms, "within_hot_timeout": elapsed_ms <= timeout_ms,
+        }
+
+    def retrieve_k2_pack(
+        self, query: str, allowed_spaces: Sequence[str],
+        connection_id: Optional[str] = None, agent_type: str = "ui_search", session_id: str = "ui",
+        recent_history: Sequence[str] = (), query_time: Optional[str] = None, explicit_as_of: Optional[str] = None,
+        max_k: Optional[int] = None, budget_chars: int = 256, record_delivery: bool = False,
+        include_superseded_for_history: bool = True, explicit_search: bool = False,
+        t0: Optional[float] = None, deadline: Optional[float] = None, _attempt: int = 0,
+    ) -> Dict[str, Any]:
+        t0 = time.perf_counter() if t0 is None else t0
+        boot_dl = deadline if deadline is not None else (t0 + 0.8)
+        mode_lbl = self._retrieve_mode_label()
+        try:
+            if not getattr(self.db, "_is_readonly_view", False) and hasattr(self.db, "is_in_transaction") and self.db.is_in_transaction(deadline=boot_dl):
+                return self._retrieve_isolated_when_in_transaction(
+                    query, allowed_spaces, connection_id, agent_type, session_id,
+                    recent_history, query_time, explicit_as_of, max_k, budget_chars,
+                    record_delivery, include_superseded_for_history, explicit_search, t0, deadline=deadline,
+                )
+        except LockBudgetExceeded:
+            return self._timeout_busy_response(t0, mode_lbl, reason="tx_check_lock_budget_exceeded")
+        use_index = self.memory_index is not None and _env_flag_enabled("EDCA_ENABLE_MEMORY_INDEX", True)
+        use_early_trigger = _env_flag_enabled("EDCA_ENABLE_EARLY_TRIGGER", True)
+
+        if not use_index and not use_early_trigger:
+            return self._retrieve_k2_pack_legacy(
+                query, allowed_spaces, connection_id, agent_type, session_id,
+                recent_history, query_time, explicit_as_of, max_k, budget_chars,
+                record_delivery, include_superseded_for_history, explicit_search, t0=t0, deadline=deadline,
+            )
+
+        try:
+            st = self.db.get_settings(deadline=boot_dl)
+        except LockBudgetExceeded:
+            return self._timeout_busy_response(t0, mode_lbl, reason="settings_lock_budget_exceeded")
+        timeout_ms = float(st.get("hot_retrieval_timeout_ms", 800))
+        if deadline is None:
+            deadline = t0 + max(0.0, timeout_ms / 1000.0)
+
+        # 1. Privacy & connection authorization checks ALWAYS run first.
+        if connection_id is not None and st.get("private_mode"):
+            return {"status": "blocked_private_mode", "retrieval_mode": mode_lbl, "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
+
+        effective_spaces = list(allowed_spaces)
+        try:
+            if connection_id is not None:
+                conn = self.db.get_connection(connection_id, deadline=deadline)
+                if conn is None or not conn["authorized"] or conn["status"] in ("paused", "disconnected") or not conn["perms"].get("allow_read", True):
+                    return {"status": "unauthorized_or_paused", "retrieval_mode": mode_lbl, "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
+                granted = set(conn["allowed_spaces"])
+                effective_spaces = [s for s in effective_spaces if s in granted] if effective_spaces else list(granted)
+
+            all_sp = {s["space_id"]: s for s in self.db.list_spaces(deadline=deadline)}
+        except LockBudgetExceeded:
+            return self._timeout_busy_response(t0, mode_lbl, reason="auth_lock_budget_exceeded")
+        # Deduplicate space IDs preserving caller order so a space is never scanned twice.
+        seen_sp = set()
+        dedup_spaces: List[str] = []
+        for s in effective_spaces:
+            if s in all_sp and not all_sp[s]["excluded"] and s not in seen_sp:
+                seen_sp.add(s)
+                dedup_spaces.append(s)
+        effective_spaces = dedup_spaces
+
+        qtime = query_time or now_iso()
+
+        # 2. Early trigger gate: avoid loading DB/index on clearly non-memory queries
+        #    (explicit_search=True from MCP edca_search_memory always bypasses this gate).
+        temporal = None
+        if use_early_trigger and connection_id is not None and not explicit_search:
+            parsed = parse_question(
+                query=query,
+                history_turns=recent_history,
+                query_time=qtime,
+                explicit_as_of=explicit_as_of,
+                mode="enhanced",
+                is_pending_followup=False,
+            )
+            if not parsed.get("needs_memory", True):
+                itype = parsed.get("intent_type", "not_needed")
+                if itype in _EARLY_CLOSE_INTENTS:
+                    return {
+                        "status": "skipped_by_trigger",
+                        "close_reason": f"common_trigger_{itype}",
+                        "retrieval_mode": mode_lbl,
+                        "records_text": "",
+                        "boundary_notice": "",
+                        "items": [],
+                        "sent_count": 0,
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                    }
+            # Reuse temporal perspective already computed by parse_question (avoid double parsing).
+            temporal = resolve_temporal_perspective(query, qtime, explicit_as_of=explicit_as_of)
+
+        if not effective_spaces:
+            if connection_id is not None and not explicit_search:
+                return {"status": "skipped_by_trigger", "close_reason": "empty_visible_store", "retrieval_mode": mode_lbl, "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
+            return {"status": "empty", "retrieval_mode": mode_lbl, "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
+
+        if not use_index or self.memory_index is None:
+            return self._retrieve_k2_pack_legacy(
+                query, allowed_spaces, connection_id, agent_type, session_id,
+                recent_history, qtime, explicit_as_of, max_k, budget_chars,
+                record_delivery, include_superseded_for_history, explicit_search, t0=t0, deadline=deadline,
+            )
+
+        # 3. Acquire verified immutable snapshots for each authorized non-excluded space.
+        snapshots: List[SpaceMemorySnapshot] = []
+        try:
+            for sp_id in effective_spaces:
+                snap = self.memory_index.get_snapshot(self.db, sp_id, deadline=deadline)
+                if time.perf_counter() >= deadline:
+                    return self._timeout_busy_response(t0, mode_lbl, reason="index_build_budget_exceeded")
+                if snap is None:
+                    return self._retrieve_k2_pack_legacy(
+                        query, allowed_spaces, connection_id, agent_type, session_id,
+                        recent_history, qtime, explicit_as_of, max_k, budget_chars,
+                        record_delivery, include_superseded_for_history, explicit_search, t0=t0, deadline=deadline,
+                    )
+                snapshots.append(snap)
+        except LockBudgetExceeded:
+            return self._timeout_busy_response(t0, mode_lbl, reason="index_lock_budget_exceeded")
+        except Exception:
+            if time.perf_counter() >= deadline:
+                return self._timeout_busy_response(t0, mode_lbl, reason="index_lock_budget_exceeded")
+            return self._retrieve_k2_pack_legacy(
+                query, allowed_spaces, connection_id, agent_type, session_id,
+                recent_history, qtime, explicit_as_of, max_k, budget_chars,
+                record_delivery, include_superseded_for_history, explicit_search, t0=t0, deadline=deadline,
+            )
+
+        if temporal is None:
+            temporal = resolve_temporal_perspective(query, qtime, explicit_as_of=explicit_as_of)
+        k_cutoff_dt = parse_iso_dt(temporal.knowledge_cutoff)
+        asking_prior = bool(_ASKING_PRIOR_RE.search(query))
+        hide_superseded_or_hist = (temporal.mode == "current" and not asking_prior)
+
+        # Filter visible entries across space snapshots (keeping snapshot index for fast vector lookup).
+        visible_refs: List[Tuple[int, int, Any]] = []
+        visible_per_snap: List[List[Tuple[int, int]]] = [[] for _ in snapshots]
+        for s_idx, snap in enumerate(snapshots):
+            v_bucket = visible_per_snap[s_idx]
+            for e_idx, e in enumerate(snap.entries):
+                if e.status == "deleted":
+                    continue
+                if not include_superseded_for_history and e.status == "superseded":
+                    continue
+                e_dt = e.recorded_at_dt
+                if e_dt is None:
+                    if not iso_lte(e.recorded_at, temporal.knowledge_cutoff):
+                        continue
+                elif e_dt > k_cutoff_dt:
+                    continue
+                if hide_superseded_or_hist and (e.status == "superseded" or e.modality == "historical"):
+                    continue
+                vis_pos = len(visible_refs)
+                visible_refs.append((s_idx, e_idx, e))
+                v_bucket.append((e_idx, vis_pos))
+
+        if connection_id is not None and not explicit_search and not use_early_trigger:
+            fake_snap = {"user_memory_opt_out": False, "unresolved_temporal_reason": None, "visible_count": len(visible_refs)}
+            trig = evaluate_common_trigger(query, recent_history, qtime, fake_snap)
+            if not trig["allow_memory"]:
+                return {
+                    "status": "skipped_by_trigger",
+                    "close_reason": trig["close_reason"],
+                    "retrieval_mode": mode_lbl,
+                    "records_text": "",
+                    "boundary_notice": "",
+                    "items": [],
+                    "sent_count": 0,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                }
+
+        if not visible_refs:
+            if connection_id is not None and not explicit_search:
+                return {"status": "skipped_by_trigger", "close_reason": "empty_visible_store", "retrieval_mode": mode_lbl, "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
+            return {"status": "empty", "retrieval_mode": mode_lbl, "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
+
+        # 4. Pre-tokenized lexical scoring (zero doc tokenization on hot path).
+        q_terms = tokenize_terms(query)
+        q_len = len(q_terms)
+        has_anaphora = bool(_ANAPHORA_CUE_RE.search(query))
+        weighted_h_terms: List[Tuple[float, Any]] = []
+        if has_anaphora and recent_history:
+            for j, h in enumerate(reversed(recent_history[-6:]), start=1):
+                ht = tokenize_terms(h)
+                if ht:
+                    weighted_h_terms.append((0.80 ** (j - 1), ht))
+
+        lex_vals: List[float] = [0.0] * len(visible_refs)
+        if q_len > 0 or weighted_h_terms:
+            for pos, (_s_idx, _e_idx, e) in enumerate(visible_refs):
+                d_terms = e.d_terms
+                if not d_terms:
+                    continue
+                if q_len > 0:
+                    lq = sum(1 for tok in q_terms if tok in d_terms) / q_len
+                else:
+                    lq = 0.0
+                if weighted_h_terms:
+                    lh = 0.0
+                    for w, ht in weighted_h_terms:
+                        h_cov = sum(1 for tok in ht if tok in d_terms) / len(ht)
+                        val = w * h_cov
+                        if val > lh:
+                            lh = val
+                    if lh > 0.0:
+                        lex_vals[pos] = 0.65 * lq + 0.35 * lh
+                    else:
+                        lex_vals[pos] = lq
+                else:
+                    lex_vals[pos] = lq
+
+        # 5. Vectorized pre-normalized float32 dot-product semantic scoring.
+        use_bge = (self.bge.status == "ready" and self.bge.adapter is not None and ((time.perf_counter() - t0) * 1000.0) < timeout_ms * 0.6)
+        bge_encoded = False
+        valid_vectors_scored = 0
+        model_mismatch_skipped = 0
+        dim_mismatch_skipped = 0
+        sem_scores: List[Optional[float]] = [None] * len(visible_refs)
+        if use_bge and self.bge.adapter is not None:
+            q_vecs, _ = self.bge.adapter.encode_queries([query])
+            bge_encoded = True
+            if q_vecs and q_vecs[0]:
+                q64 = np.asarray(q_vecs[0], dtype=np.float64)
+                if q64.ndim == 1 and q64.size > 0 and np.all(np.isfinite(q64)):
+                    q_norm = float(np.linalg.norm(q64))
+                    if np.isfinite(q_norm) and q_norm > 1e-12:
+                        q32 = np.asarray(q64 / q_norm, dtype=np.float32)
+                        q_dim = int(q32.shape[0])
+                        active_model_key = normalize_model_key(getattr(self.bge.adapter, "model_path", ""))
+                        for s_idx, snap in enumerate(snapshots):
+                            if not snap.vector_groups or not visible_per_snap[s_idx]:
+                                continue
+                            vis_map = dict(visible_per_snap[s_idx])
+                            for grp in snap.vector_groups:
+                                # Strict dim match and reject labeled vectors from different embedding models.
+                                if grp.dim != q_dim:
+                                    dim_mismatch_skipped += sum(1 for e_idx in grp.entry_indices.tolist() if e_idx in vis_map)
+                                    continue
+                                if grp.model_key and active_model_key and grp.model_key != active_model_key:
+                                    model_mismatch_skipped += sum(1 for e_idx in grp.entry_indices.tolist() if e_idx in vis_map)
+                                    continue
+                                sims = np.maximum(0.0, grp.matrix @ q32)
+                                for row_pos, e_idx in enumerate(grp.entry_indices.tolist()):
+                                    vis_pos = vis_map.get(e_idx)
+                                    if vis_pos is not None:
+                                        sem_scores[vis_pos] = float(sims[row_pos])
+                                        valid_vectors_scored += 1
+
+        # 6. Hybrid scoring & lightweight top-K selection (deferring sanitization and DB lookups to top-K).
+        asking_experience = bool(_ASKING_EXPERIENCE_RE.search(query))
+        eff_k = max_k if max_k is not None else (3 if st.get("experimental_k3_enabled") else 2)
+        scored_tuples: List[Tuple[float, str, str, int, float, Optional[float]]] = []
+        for pos, (_s_idx, _e_idx, e) in enumerate(visible_refs):
+            ls = lex_vals[pos]
+            ss = sem_scores[pos]
+            score = (0.65 * ss + 0.35 * ls) if ss is not None else ls
+            if score <= 0.0:
+                continue
+            cat = e.category.strip()
+            if cat == "项目经验":
+                if asking_experience:
+                    score = min(1.0, score + 0.08)
+                elif score >= 0.25:
+                    score = min(1.0, score + 0.015)
+            elif asking_experience and cat in ("项目约定", "项目决策") and score >= 0.20:
+                score = min(1.0, score + 0.03)
+            scored_tuples.append((-round(score, 4), e.recorded_at, e.memory_id, pos, ls, ss))
+
+        all_hits_count = len(scored_tuples)
+        top_tuples = heapq.nsmallest(eff_k, scored_tuples, key=lambda x: (x[0], x[1], x[2]))
+
+        ranked_top: List[Dict[str, Any]] = []
+        for neg_rscore, _rec_at, _mid, pos, ls, ss in top_tuples:
+            _s_idx, _e_idx, e = visible_refs[pos]
+            body_text = e.verbatim_quote
+            if e.curated:
+                body_text = f"[{e.curation_topic} · {e.curation_status_field}] {e.summary}"
+            if e.status == "superseded":
+                body_text = f"[旧计划/已被修订] {body_text}"
+            elif e.has_previous_version and not e.curated:
+                body_text = f"[当前有效/已修订] {body_text}"
+            clues = sorted(q_terms & e.d_terms)[:8] if (q_terms and e.d_terms) else []
+            if e.has_previous_version and time.perf_counter() >= deadline:
+                return self._timeout_busy_response(t0, mode_lbl, bge_encoded=bge_encoded, valid_vectors_scored=valid_vectors_scored, reason="prev_lookup_budget_exceeded")
+            prev_ver = self.db.get_previous_version_brief(e.supersedes_id) if e.has_previous_version else None
+            ranked_top.append({
+                "source_turn_id": e.memory_id,
+                "memory_id": e.memory_id,
+                "space_id": e.space_id,
+                "actor": e.speaker,
+                "curated": e.curated,
+                "recorded_at": e.recorded_at,
+                "effective_at": e.curation_effective_at if e.curated else e.effective_at,
+                "status": e.status,
+                "summary": e.summary,
+                "body": sanitize_for_agent_boundary(body_text),
+                "raw_score": -neg_rscore,
+                "lexical_score": round(ls, 4),
+                "semantic_score": round(ss, 4) if ss is not None else None,
+                "match_clues": clues,
+                "source_agent": e.source_agent,
+                "previous_version": prev_ver,
+                "_version_sig": e.version_sig,
+            })
+
+        req_seed = hashlib.sha256(f"{query}|{qtime}|{all_hits_count}".encode("utf-8")).hexdigest()[:12]
+        packed = pack_candidates_shared_prefix(ranked_top, query, max_k=eff_k, budget_chars=budget_chars, request_seed=req_seed)
+
+        ranked_by_id = {r["memory_id"]: r for r in ranked_top}
+        delivered_items = []
+        expected_sigs: Dict[str, str] = {}
+        for si in packed["sent_items"]:
+            meta = ranked_by_id[si["source_turn_id"]]
+            if meta["curated"] and meta["actor"] != "user":
+                label = {"assistant": "助手原话", "tool": "工具"}.get(meta["actor"], "原文")
+                si["line"] = re.sub(r"^(\[[^|]+\|)[^|]+", lambda m: m[1] + label, si["line"], count=1)
+            expected_sigs[meta["memory_id"]] = meta["_version_sig"]
+            delivered_items.append({
+                "short_id": si["short_id"], "memory_id": meta["memory_id"], "space_id": meta["space_id"],
+                "summary": meta["summary"], "excerpt": si["raw_excerpt"], "line": si["line"],
+                "source_agent": meta["source_agent"], "recorded_at": meta["recorded_at"], "effective_at": meta["effective_at"],
+                "status": meta["status"], "match_clues": meta["match_clues"], "raw_score": meta["raw_score"],
+                "previous_version": meta["previous_version"],
+            })
+
+        if delivered_items or bge_encoded:
+            if time.perf_counter() >= deadline:
+                return self._timeout_busy_response(t0, mode_lbl, bge_encoded=bge_encoded, valid_vectors_scored=valid_vectors_scored, reason="delivery_lock_budget_exceeded")
+            ver = self.db.verify_and_record_deliveries(
+                connection_id=connection_id,
+                agent_type=agent_type,
+                session_id=session_id,
+                query=query,
+                requested_spaces=allowed_spaces,
+                delivered_items=delivered_items,
+                expected_sigs=expected_sigs,
+                record_delivery=record_delivery,
+                k_cutoff_iso=temporal.knowledge_cutoff,
+                hide_superseded_or_hist=hide_superseded_or_hist,
+                include_superseded_for_history=include_superseded_for_history,
+                deadline=deadline,
+            )
+            if ver["outcome"] == "timeout":
+                return self._timeout_busy_response(t0, mode_lbl, bge_encoded=bge_encoded, valid_vectors_scored=valid_vectors_scored, reason="delivery_lock_budget_exceeded")
+            if ver["outcome"] == "blocked":
+                bs = ver["blocked_status"]
+                if bs == "empty" and connection_id is not None and not explicit_search:
+                    return {"status": "skipped_by_trigger", "close_reason": "empty_visible_store", "retrieval_mode": mode_lbl, "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "bge_encoded": bge_encoded, "valid_vectors_scored": valid_vectors_scored, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
+                return {"status": bs, "retrieval_mode": mode_lbl, "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "bge_encoded": bge_encoded, "valid_vectors_scored": valid_vectors_scored, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
+            if ver["outcome"] == "caller_in_transaction":
+                return self._retrieve_isolated_when_in_transaction(
+                    query, allowed_spaces, connection_id, agent_type, session_id,
+                    recent_history, qtime, explicit_as_of, max_k, budget_chars,
+                    record_delivery, include_superseded_for_history, explicit_search, t0, deadline=deadline,
+                )
+            if ver["outcome"] == "retry":
+                if _attempt < 1:
+                    if time.perf_counter() >= deadline:
+                        return self._timeout_busy_response(t0, mode_lbl, bge_encoded=bge_encoded, valid_vectors_scored=valid_vectors_scored, reason="retry_budget_exceeded")
+                    return self.retrieve_k2_pack(
+                        query, allowed_spaces, connection_id, agent_type, session_id,
+                        recent_history, qtime, explicit_as_of, max_k, budget_chars,
+                        record_delivery, include_superseded_for_history, explicit_search,
+                        t0=t0, deadline=deadline, _attempt=_attempt + 1,
+                    )
+                return {"status": "empty", "retrieval_mode": mode_lbl, "records_text": "", "boundary_notice": "", "items": [], "sent_count": 0, "bge_encoded": bge_encoded, "valid_vectors_scored": valid_vectors_scored, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3)}
+
+        records_text = "\n".join(item["line"] for item in delivered_items)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        return {
+            "status": "ok" if not packed["budget_blocked"] else "budget_blocked",
+            "retrieval_mode": "hybrid_bge_lexical" if (use_bge and valid_vectors_scored > 0) else "lexical_only",
+            "temporal": temporal.to_dict(), "records_text": records_text,
+            "boundary_notice": AGENT_DATA_BOUNDARY_NOTICE if packed["records_text"] else "",
+            "sent_count": packed["sent_count"], "budget_chars": budget_chars,
+            "total_records_chars": len(records_text),
+            "items": delivered_items, "all_hits_count": all_hits_count,
+            "bge_encoded": bge_encoded, "valid_vectors_scored": valid_vectors_scored,
+            "model_mismatch_skipped_vectors": model_mismatch_skipped,
+            "dim_mismatch_skipped_vectors": dim_mismatch_skipped,
             "elapsed_ms": elapsed_ms, "within_hot_timeout": elapsed_ms <= timeout_ms,
         }
 

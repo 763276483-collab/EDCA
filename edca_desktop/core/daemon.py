@@ -28,6 +28,7 @@ from .paths import EDCAPaths, resolve_paths
 from .recuration import HistoricalReCurator
 from .remote_mcp_server import RemoteMCPManager
 from .device_link import DeviceLink
+from .memory_index import MemoryIndexManager
 from .retrieval_service import RetrievalAndMemoryService, SharedBGEHolder, SharedUIEHolder, seed_isolated_demo_db
 from .semantic import sanitize_semantic_tags
 from .voice import VoiceAssistantService
@@ -73,6 +74,7 @@ class EDCACoreApp:
         self.demo_db = DesktopDB(self.paths.demo_db_path)
         self.bge_holder = SharedBGEHolder()
         self.uie_holder = SharedUIEHolder()
+        self.memory_index = MemoryIndexManager()
         self.pairing = PairingManager(ttl_seconds=600)
         self.remote_mcp = RemoteMCPManager(
             str(self.paths.root_data_dir),
@@ -237,7 +239,12 @@ class EDCACoreApp:
         return self.demo_db if self.main_db.get_settings().get("active_db_mode", "main") == "demo" else self.main_db
 
     def service(self) -> RetrievalAndMemoryService:
-        return RetrievalAndMemoryService(self.active_db, self.bge_holder, self.uie_holder)
+        return RetrievalAndMemoryService(
+            self.active_db,
+            self.bge_holder,
+            self.uie_holder,
+            memory_index=getattr(self, "memory_index", None),
+        )
 
     def close(self) -> None:
         self.device_link.close()
@@ -265,6 +272,9 @@ class EDCACoreApp:
                 self.paths.runtime_port_file.unlink()
             except Exception:
                 pass
+        if hasattr(self, "memory_index"):
+            self.memory_index.invalidate_db(self.main_db)
+            self.memory_index.invalidate_db(self.demo_db)
         self.main_db.close()
         self.demo_db.close()
 
@@ -418,9 +428,11 @@ class EDCACoreApp:
         ts = now_iso()
         combined_quote = " / ".join(f"({idx + 1}) [{s['source_agent']}] {s['verbatim_quote']}" for idx, s in enumerate(sources))
         if strategy == "supersede_sources":
-            for s in sources:
-                self.active_db.conn.execute("UPDATE memories SET status = 'superseded', valid_to = ? WHERE memory_id = ? AND deleted_at IS NULL", (ts, s["memory_id"]))
-            self.active_db.conn.commit()
+            with self.active_db._lock:
+                for s in sources:
+                    self.active_db.conn.execute("UPDATE memories SET status = 'superseded', valid_to = ? WHERE memory_id = ? AND deleted_at IS NULL", (ts, s["memory_id"]))
+                self.active_db.conn.commit()
+                self.active_db.mark_memories_dirty()
         vec, v_model = None, None
         if self.bge_holder.status == "ready" and self.bge_holder.adapter is not None:
             try:
@@ -468,7 +480,8 @@ class EDCACoreApp:
         if method == "GET" and path == "/api/health":
             st = self.main_db.get_settings()
             is_client = hasattr(self, "device_link") and self.device_link.is_client_mode()
-            return (200, {"ok": True, "version": "0.9.1", "started_at": self.started_at, "device_role": "client" if is_client else "host", "remote_target_host": self.device_link.role_config.get("target_host", "") if hasattr(self, "device_link") else "", "active_db_mode": st.get("active_db_mode", "main"), "is_paused": st.get("is_paused", False), "private_mode": st.get("private_mode", False), "paused_until": st.get("paused_until"), "bge": self.bge_holder.info(), "uie": self.uie_holder.info(), "migration_backup_path": self.main_db.last_migration_backup_path, "paths": {"data_dir": str(self.paths.root_data_dir), "main_db": str(self.paths.main_db_path), "models_dir": str(self.paths.models_dir)}})
+            idx_stats = self.memory_index.stats() if hasattr(self, "memory_index") else None
+            return (200, {"ok": True, "version": "0.9.1", "started_at": self.started_at, "device_role": "client" if is_client else "host", "remote_target_host": self.device_link.role_config.get("target_host", "") if hasattr(self, "device_link") else "", "active_db_mode": st.get("active_db_mode", "main"), "is_paused": st.get("is_paused", False), "private_mode": st.get("private_mode", False), "paused_until": st.get("paused_until"), "bge": self.bge_holder.info(), "uie": self.uie_holder.info(), "memory_index": idx_stats, "migration_backup_path": self.main_db.last_migration_backup_path, "paths": {"data_dir": str(self.paths.root_data_dir), "main_db": str(self.paths.main_db_path), "models_dir": str(self.paths.models_dir)}})
 
         if method == "POST" and path == "/api/demo/enter":
             if len(self.demo_db.list_memories()) == 0:
@@ -477,6 +490,8 @@ class EDCACoreApp:
             return (200, {"mode": "demo", "memories": len(self.demo_db.list_memories())})
 
         if method == "POST" and path == "/api/demo/clear":
+            if hasattr(self, "memory_index"):
+                self.memory_index.invalidate_db(self.demo_db)
             self.demo_db.close()
             if self.paths.demo_db_path.exists():
                 self.paths.demo_db_path.unlink()
@@ -834,6 +849,10 @@ class EDCACoreApp:
             conn = self.active_db.get_connection(body["connection_id"])
             if not conn or not conn["authorized"]:
                 return (403, {"ok": False, "reason": "unauthorized_connection"})
+            if conn["status"] == "paused":
+                return (403, {"ok": False, "reason": "connection_paused", "status": "paused"})
+            if conn["status"] == "disconnected":
+                return (403, {"ok": False, "reason": "connection_disconnected", "status": "disconnected"})
             self.active_db.mark_connection_handshake(body["connection_id"])
             return (200, {"ok": True, "connection_id": body["connection_id"], "allowed_spaces": conn["allowed_spaces"], "retrieval_mode": self.bge_holder.info()["retrieval_mode"]})
         if method == "POST" and path == "/api/agent/retrieve":
