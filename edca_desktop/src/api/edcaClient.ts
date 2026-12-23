@@ -681,6 +681,17 @@ export const edcaApi = {
     req<DeviceLinkStatus>("POST", "/api/device-link/grant", { peer_id, scopes }),
   deviceLinkConfig: (auto_start: boolean) =>
     req<DeviceLinkStatus>("POST", "/api/device-link/config", { auto_start }),
+  deviceLinkSetRole: (payload: {
+    role?: "host" | "client";
+    client_transport?: "tsnet" | "direct";
+    target_host?: string;
+    target_hostname?: string;
+    target_port?: number;
+    local_hostname?: string;
+  }) => req<DeviceLinkStatus>("POST", "/api/device-link/role", payload),
+  deviceLinkProbeHost: () => req<DeviceLinkStatus>("POST", "/api/device-link/probe-host", {}),
+  deviceLinkExportClientKit: () =>
+    req<DeviceLinkClientKitResult>("POST", "/api/device-link/export-client-kit", {}),
   // Cross-Project Experience Distillation API
   experienceOverview: () => req<ExperienceOverview>("GET", "/api/experience/overview"),
   experienceUpdateConfig: (patch: Partial<ExperienceConfig>) =>
@@ -735,10 +746,31 @@ export interface DeviceLinkPeer {
   os?: string;
 }
 
+export interface DeviceLinkProbeResult {
+  ok: boolean;
+  status_code?: number;
+  mcp_ready: boolean;
+  memory_ready: boolean;
+  connected_needs_mcp: boolean;
+  scopes: string[];
+  allowed_spaces: string[];
+  retrieval_mode: string;
+  latency_ms: number;
+  error: string;
+  checked_at: string;
+}
+
 export interface DeviceLinkStatus {
   ok: boolean;
   available: boolean;
   auto_start: boolean;
+  role?: "host" | "client";
+  client_transport?: "tsnet" | "direct";
+  target_host?: string;
+  target_hostname?: string;
+  target_port?: number;
+  local_hostname?: string;
+  last_probe?: DeviceLinkProbeResult | null;
   state: "stopped" | "starting" | "needs_login" | "running" | "error" | string;
   mode: string;
   hostname: string;
@@ -748,6 +780,17 @@ export interface DeviceLinkStatus {
   grants?: Record<string, string[]>;
   can_login: boolean;
   business_connected: boolean;
+}
+
+export interface DeviceLinkClientKitResult {
+  ok: boolean;
+  zip_path: string;
+  folder_path: string;
+  host_hostname: string;
+  host_ips: string[];
+  target_host: string;
+  proto_port: number;
+  size_bytes: number;
 }
 
 export interface GroupPolicy {

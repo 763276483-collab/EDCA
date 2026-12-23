@@ -1,0 +1,454 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EDCA 远程电脑接入（副机控制台）</title>
+  <style>
+    :root {
+      --bg: #0f1220;
+      --panel: #171c2f;
+      --panel-2: #111526;
+      --border: #2a3252;
+      --ink: #eef1ff;
+      --muted: #9aa3c2;
+      --accent: #7c66f5;
+      --accent-2: #5b45d6;
+      --ok: #30c48d;
+      --ok-bg: rgba(48, 196, 141, 0.14);
+      --warn: #f5a524;
+      --warn-bg: rgba(245, 165, 36, 0.14);
+      --err: #f35b6a;
+      --err-bg: rgba(243, 91, 106, 0.14);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.55;
+      padding: 24px 16px 60px;
+    }
+    .wrap { max-width: 900px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    .header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+    .header h1 { margin: 0; font-size: 21px; font-weight: 700; }
+    .header p { margin: 4px 0 0; font-size: 13px; color: var(--muted); }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .between { justify-content: space-between; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
+    .chip {
+      border-radius: 9px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+    }
+    .chip.ok { border-color: var(--ok); background: var(--ok-bg); color: var(--ok); }
+    .chip.warn { border-color: var(--warn); background: var(--warn-bg); color: var(--warn); }
+    .chip.err { border-color: var(--err); background: var(--err-bg); color: var(--err); }
+    .chip .k { font-size: 11.5px; color: var(--muted); display: block; }
+    .chip .v { font-size: 14px; font-weight: 600; }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--ink);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      cursor: pointer;
+      font-weight: 500;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--accent); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-2); }
+    .btn-danger { border-color: var(--err); color: var(--err); background: var(--err-bg); }
+    .pill {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--muted);
+    }
+    .pill.ok { border-color: var(--ok); background: var(--ok-bg); color: var(--ok); }
+    .pill.warn { border-color: var(--warn); background: var(--warn-bg); color: var(--warn); }
+    input[type="text"], input[type="number"], select {
+      background: var(--panel-2);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+    .mono { font-family: Consolas, "Cascadia Mono", monospace; }
+    .banner {
+      padding: 10px 14px;
+      border-radius: 9px;
+      font-size: 13px;
+      border: 1px solid var(--border);
+    }
+    .banner.ok { border-color: var(--ok); background: var(--ok-bg); color: var(--ok); }
+    .banner.warn { border-color: var(--warn); background: var(--warn-bg); color: var(--warn); }
+    .banner.err { border-color: var(--err); background: var(--err-bg); color: var(--err); }
+    .peer-item, .agent-item {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      border-radius: 9px;
+      padding: 11px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .peer-item.selected { border-color: var(--accent); }
+    .agent-item.connected { border-color: var(--ok); }
+    pre {
+      margin: 0;
+      background: #0b0e19;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 12px;
+      overflow-x: auto;
+      color: #d6ddff;
+    }
+    .small { font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div>
+        <h1>EDCA 远程电脑接入（副机控制台）</h1>
+        <p>通过主电脑的 Tailscale 私网加密互联，零本地大模型即可让本机 AI 工具读写主电脑 EDCA 记忆库。</p>
+      </div>
+      <div class="row">
+        <button class="btn" onclick="refreshAll()">刷新状态</button>
+        <button class="btn btn-danger" onclick="shutdownRelay()">退出后台服务</button>
+      </div>
+    </div>
+
+    <div id="msgBox" style="display:none"></div>
+
+    <!-- Step 1: Network Mode & Host Target -->
+    <section class="card">
+      <div class="row between">
+        <strong>1. 连接模式与主电脑目标</strong>
+        <span class="small mono" id="localInfo">加载中…</span>
+      </div>
+
+      <div class="grid-3">
+        <div class="chip" id="chipEngine">
+          <span class="k">连接通道</span>
+          <span class="v" id="valEngine">-</span>
+        </div>
+        <div class="chip" id="chipTarget">
+          <span class="k">目标主电脑</span>
+          <span class="v mono" id="valTarget">-</span>
+        </div>
+        <div class="chip" id="chipAuth">
+          <span class="k">主电脑 MCP 授权</span>
+          <span class="v" id="valAuth">尚未检测</span>
+        </div>
+      </div>
+
+      <div class="row" style="margin-top:4px">
+        <label class="small">通道模式：</label>
+        <select id="modeSelect" onchange="saveConfig()">
+          <option value="tsnet">内嵌 Tailscale（免装客户端，推荐）</option>
+          <option value="direct">系统 Tailscale 直连（本机已安装并登录 Tailscale）</option>
+        </select>
+        <label class="small">主电脑 IP / 域名：</label>
+        <input type="text" id="targetHost" placeholder="例如 100.115.202.67" style="width:190px" />
+        <label class="small">端口：</label>
+        <input type="number" id="targetPort" value="47841" style="width:86px" />
+        <button class="btn" onclick="saveConfig()">保存目标</button>
+      </div>
+
+      <div class="row" id="tsnetControls">
+        <button class="btn btn-primary" id="btnStart" onclick="engineAction('start')">启动内嵌 Tailscale</button>
+        <button class="btn btn-danger" id="btnStop" onclick="engineAction('stop')">停止引擎</button>
+        <button class="btn" id="btnLogin" onclick="engineAction('login')">打开 Tailscale 登录授权</button>
+      </div>
+
+      <div class="row">
+        <button class="btn btn-primary" id="btnProbe" onclick="probeHost()">测试连接 / 请求主电脑授权</button>
+        <span class="small" id="probeDetail">点击后会向主电脑发送探测请求；如未授权，主电脑「设备互联」页会高亮提示「最近 20 秒有请求」。</span>
+      </div>
+
+      <div id="peersBox" style="display:none; margin-top:4px">
+        <div class="small" style="margin-bottom:6px">私网内已发现的主机（点击可直接选为目标主电脑）：</div>
+        <div id="peersList" style="display:flex; flex-direction:column; gap:6px"></div>
+      </div>
+    </section>
+
+    <!-- Step 2: One-Click Local AI Agent Integration -->
+    <section class="card">
+      <div class="row between">
+        <strong>2. 一键接入本机 AI 工具（MCP 读写主电脑记忆库）</strong>
+        <label class="small row" style="gap:6px; cursor:pointer">
+          <input type="checkbox" id="writeRulesChk" checked /> 同时写入记忆读写规则文件
+        </label>
+      </div>
+      <div class="small">
+        点击「一键接入」会自动备份原配置，并把 <span class="mono">edca-memory</span> MCP 指向本目录的 <span class="mono">edca-link.exe mcp</span>（零 Python 依赖）。接入后重启对应 AI 客户端即可生效。
+      </div>
+      <div id="agentsList" style="display:flex; flex-direction:column; gap:8px">加载中…</div>
+    </section>
+  </div>
+
+  <script>
+    const TOKEN = window.__RELAY_TOKEN__ || "";
+    let currentStatus = null;
+
+    async function api(method, path, body) {
+      const res = await fetch(path, {
+        method,
+        headers: { "Content-Type": "application/json", "X-EDCA-Relay-Token": TOKEN },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+      return data;
+    }
+
+    function showMsg(kind, text) {
+      const el = document.getElementById("msgBox");
+      el.style.display = "block";
+      el.className = "banner " + kind;
+      el.textContent = text;
+    }
+
+    function renderStatus(st) {
+      currentStatus = st;
+      const cfg = st.config || {};
+      const eng = st.engine || {};
+      const probe = st.last_probe || null;
+
+      document.getElementById("modeSelect").value = cfg.mode || "tsnet";
+      if (document.activeElement !== document.getElementById("targetHost")) {
+        document.getElementById("targetHost").value = cfg.target_host || "";
+      }
+      if (document.activeElement !== document.getElementById("targetPort")) {
+        document.getElementById("targetPort").value = cfg.target_port || 47841;
+      }
+
+      const ips = (eng.tailscale_ips || []).filter(ip => !ip.includes(":"));
+      document.getElementById("localInfo").textContent =
+        cfg.mode === "direct"
+          ? "模式：系统 Tailscale 直连"
+          : ("本机节点：" + (cfg.local_hostname || "-") + (ips.length ? (" · " + ips[0]) : ""));
+
+      const tsControls = document.getElementById("tsnetControls");
+      tsControls.style.display = cfg.mode === "direct" ? "none" : "flex";
+
+      const chipEng = document.getElementById("chipEngine");
+      const valEng = document.getElementById("valEngine");
+      if (cfg.mode === "direct") {
+        chipEng.className = "chip ok";
+        valEng.textContent = "系统 Tailscale 直连";
+      } else {
+        const s = eng.state || "stopped";
+        const labels = { running: "内嵌 Tailscale 在线", needs_login: "待浏览器登录授权", starting: "正在启动…", error: "引擎异常", stopped: "未启动" };
+        chipEng.className = "chip " + (s === "running" ? "ok" : (s === "needs_login" || s === "starting" ? "warn" : (s === "error" ? "err" : "")));
+        valEng.textContent = labels[s] || s;
+        document.getElementById("btnStart").style.display = (s === "running" || s === "starting" || s === "needs_login") ? "none" : "inline-block";
+        document.getElementById("btnStop").style.display = (s === "running" || s === "starting" || s === "needs_login") ? "inline-block" : "none";
+        document.getElementById("btnLogin").disabled = !st.can_login;
+      }
+
+      document.getElementById("valTarget").textContent = (cfg.target_host || "未设置") + ":" + (cfg.target_port || 47841);
+      document.getElementById("chipTarget").className = "chip " + (cfg.target_host ? "ok" : "warn");
+
+      const chipAuth = document.getElementById("chipAuth");
+      const valAuth = document.getElementById("valAuth");
+      const detail = document.getElementById("probeDetail");
+      if (!probe) {
+        chipAuth.className = "chip";
+        valAuth.textContent = "待测试连接";
+      } else if (probe.mcp_ready) {
+        chipAuth.className = "chip ok";
+        valAuth.textContent = "已授权 MCP 读写";
+        const sp = (probe.allowed_spaces || []).join("、") || "personal";
+        detail.textContent = "连接正常（耗时 " + probe.latency_ms + " ms）· 已授权空间：" + sp + (probe.retrieval_mode ? (" · 检索：" + probe.retrieval_mode) : "");
+      } else if (probe.status_code === 403 || probe.connected_needs_mcp) {
+        chipAuth.className = "chip warn";
+        valAuth.textContent = "待主电脑勾选 MCP 授权";
+        detail.textContent = "已触达主电脑！请到主电脑 EDCA「设备互联」页，找到标有「最近 20 秒有请求」的本机，勾选「允许远程电脑 AI 接入（MCP 读写记忆库）」，然后再次点击测试。";
+      } else {
+        chipAuth.className = "chip err";
+        valAuth.textContent = "连接失败";
+        detail.textContent = probe.error || "无法连接目标主电脑，请检查主电脑 EDCA 设备互联是否在线。";
+      }
+
+      const peers = eng.peers || [];
+      const peersBox = document.getElementById("peersBox");
+      const peersList = document.getElementById("peersList");
+      if (cfg.mode !== "direct" && peers.length > 0) {
+        peersBox.style.display = "block";
+        peersList.innerHTML = peers.map(p => {
+          const ipv4 = (p.tailscale_ips || []).find(x => !x.includes(":")) || (p.tailscale_ips || [])[0] || "";
+          const selected = ipv4 && ipv4 === cfg.target_host;
+          return `<div class="peer-item ${selected ? "selected" : ""}">
+            <div class="row between">
+              <div>
+                <strong>${esc(p.hostname || p.dns_name || "未命名")}</strong>
+                <span class="pill ${p.online ? "ok" : ""}" style="margin-left:6px">${p.online ? "在线" : "离线"}</span>
+                <div class="small mono">${esc(ipv4)} ${p.os ? ("· " + esc(p.os)) : ""}</div>
+              </div>
+              <button class="btn" onclick="selectHost('${escAttr(ipv4)}', '${escAttr(p.hostname || "")}')">${selected ? "当前目标" : "选为主电脑"}</button>
+            </div>
+          </div>`;
+        }).join("");
+      } else {
+        peersBox.style.display = "none";
+      }
+    }
+
+    function esc(s) {
+      return String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    }
+    function escAttr(s) { return esc(s).replace(/\\/g, "\\\\"); }
+
+    async function saveConfig() {
+      try {
+        const st = await api("POST", "/api/config", {
+          mode: document.getElementById("modeSelect").value,
+          target_host: document.getElementById("targetHost").value.trim(),
+          target_port: parseInt(document.getElementById("targetPort").value || "47841", 10),
+        });
+        renderStatus(st);
+        showMsg("ok", "已保存连接配置。");
+      } catch (e) { showMsg("err", e.message); }
+    }
+
+    async function selectHost(ip, hostname) {
+      document.getElementById("targetHost").value = ip;
+      try {
+        const st = await api("POST", "/api/config", {
+          mode: document.getElementById("modeSelect").value,
+          target_host: ip,
+          target_hostname: hostname,
+          target_port: parseInt(document.getElementById("targetPort").value || "47841", 10),
+        });
+        renderStatus(st);
+        await probeHost();
+      } catch (e) { showMsg("err", e.message); }
+    }
+
+    async function engineAction(act) {
+      try {
+        const st = await api("POST", "/api/engine/" + act, {});
+        renderStatus(st);
+        if (act === "login") showMsg("ok", "已打开系统浏览器登录 Tailscale，请登录与主电脑相同的账号。");
+      } catch (e) { showMsg("err", e.message); }
+    }
+
+    async function probeHost() {
+      const btn = document.getElementById("btnProbe");
+      btn.disabled = true;
+      btn.textContent = "正在探测…";
+      try {
+        const st = await api("POST", "/api/probe", {});
+        renderStatus(st);
+        if (st.last_probe && st.last_probe.mcp_ready) {
+          showMsg("ok", "主电脑已授权本机 MCP 读写！现在可以在下方一键接入本机 AI 工具。");
+        } else if (st.last_probe && (st.last_probe.status_code === 403 || st.last_probe.connected_needs_mcp)) {
+          showMsg("warn", "已向主电脑发出请求！请去主电脑 EDCA「设备互联」页勾选本机的「允许远程电脑 AI 接入（MCP）」权限。");
+        } else {
+          showMsg("err", (st.last_probe && st.last_probe.error) || "探测失败");
+        }
+      } catch (e) {
+        showMsg("err", e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "测试连接 / 请求主电脑授权";
+      }
+    }
+
+    function renderAgents(agents) {
+      const box = document.getElementById("agentsList");
+      box.innerHTML = agents.map((a, idx) => {
+        return `<div class="agent-item ${a.config_has_edca ? "connected" : ""}">
+          <div class="row between">
+            <div>
+              <strong>${esc(a.display_name)}</strong>
+              <span class="pill" style="margin-left:6px">${esc(a.category)}</span>
+              ${a.config_has_edca ? '<span class="pill ok" style="margin-left:6px">已写入 MCP 配置</span>' : (a.detected ? '<span class="pill warn" style="margin-left:6px">已检测到安装</span>' : '')}
+              <div class="small">${esc(a.detect_reason)}</div>
+              <div class="small mono">${esc(a.config_path)}</div>
+            </div>
+            <div class="row">
+              <button class="btn ${a.config_has_edca ? "" : "btn-primary"}" onclick="connectAgent('${escAttr(a.agent_type)}')">${a.config_has_edca ? "重新写入" : "一键接入"}</button>
+              ${a.config_has_edca ? `<button class="btn btn-danger" onclick="disconnectAgent('${escAttr(a.agent_type)}')">移除配置</button>` : ""}
+              <button class="btn" onclick="toggleSnippet(${idx})">手动配置</button>
+            </div>
+          </div>
+          <div id="snip-${idx}" style="display:none">
+            <pre class="mono">${esc(a.manual_snippet)}</pre>
+          </div>
+        </div>`;
+      }).join("");
+    }
+
+    function toggleSnippet(idx) {
+      const el = document.getElementById("snip-" + idx);
+      el.style.display = el.style.display === "none" ? "block" : "none";
+    }
+
+    async function connectAgent(agentType) {
+      try {
+        const writeRules = document.getElementById("writeRulesChk").checked;
+        const res = await api("POST", "/api/agents/connect", { agent_type: agentType, write_rules: writeRules });
+        showMsg("ok", `已为 ${res.display_name} 写入远程 EDCA MCP 配置！${res.restart_hint}`);
+        await loadAgents();
+      } catch (e) { showMsg("err", e.message); }
+    }
+
+    async function disconnectAgent(agentType) {
+      try {
+        await api("POST", "/api/agents/disconnect", { agent_type: agentType });
+        showMsg("ok", "已移除该客户端的 EDCA MCP 配置。");
+        await loadAgents();
+      } catch (e) { showMsg("err", e.message); }
+    }
+
+    async function loadAgents() {
+      const data = await api("GET", "/api/agents/scan");
+      renderAgents(data.agents || []);
+    }
+
+    async function refreshAll() {
+      try {
+        const st = await api("GET", "/api/status");
+        renderStatus(st);
+        await loadAgents();
+      } catch (e) { showMsg("err", e.message); }
+    }
+
+    async function shutdownRelay() {
+      if (!confirm("确认退出 EDCA 远程接入后台服务？退出后本机 AI 将暂时无法读写主电脑记忆库。")) return;
+      try { await api("POST", "/api/shutdown", {}); } catch (_) {}
+      showMsg("warn", "后台服务已退出，可关闭此标签页。");
+    }
+
+    refreshAll();
+    setInterval(async () => {
+      try {
+        const st = await api("GET", "/api/status");
+        renderStatus(st);
+      } catch (_) {}
+    }, 3500);
+  </script>
+</body>
+</html>

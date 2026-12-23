@@ -1,14 +1,28 @@
 param(
   [int]$Port = 47821,
-  [string]$DataDir = "D:\EDCA_Desktop_Data",
+  [string]$DataDir = "",
   [string]$PythonExe = "D:\edca_v08_venv\Scripts\python.exe",
   [switch]$NoBrowser
 )
 
 $ErrorActionPreference = "Stop"
 $AppRoot = Split-Path -Parent $PSScriptRoot
+if (-not $DataDir) {
+  if ($env:EDCA_DATA_DIR) {
+    $DataDir = $env:EDCA_DATA_DIR
+  } elseif (Test-Path "D:\") {
+    $DataDir = "D:\EDCA_Desktop_Data"
+  } else {
+    $DataDir = Join-Path $env:LOCALAPPDATA "EDCA_Desktop_Data"
+  }
+}
 if (-not (Test-Path $PythonExe)) {
-  $PythonExe = (Get-Command python -ErrorAction Stop).Source
+  $localVenv = Join-Path $AppRoot ".venv\Scripts\python.exe"
+  if (Test-Path $localVenv) {
+    $PythonExe = $localVenv
+  } else {
+    $PythonExe = (Get-Command python -ErrorAction Stop).Source
+  }
 }
 $PythonwExe = Join-Path (Split-Path -Parent $PythonExe) "pythonw.exe"
 $DaemonExe = if (Test-Path $PythonwExe) { $PythonwExe } else { $PythonExe }

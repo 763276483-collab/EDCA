@@ -13,7 +13,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from .adapters.auto_connect import one_click_connect_agent, one_click_disconnect_agent, scan_local_agents
 from .adapters.config_patcher import apply_config_patch, preview_config_patch, rollback_config_patch
@@ -116,20 +116,121 @@ class EDCACoreApp:
                     )
                 if st.get("auto_connect_enabled", True) and c.get("status") != "paused":
                     self.main_db.set_connection_status(c["connection_id"], "connected", authorized=True)
-        if auto_load_models and os.environ.get("EDCA_DISABLE_MODEL_AUTOLOAD") != "1":
+        self._auto_load_models = bool(auto_load_models)
+        self.device_link = DeviceLink(
+            self.paths.root_data_dir,
+            self.handle_request,
+            sync_mcp_peer=self._sync_device_link_mcp_peer,
+        )
+        self.device_link.restore()
+        if not self.device_link.is_client_mode():
+            self._ensure_local_models_loaded()
+
+    def _ensure_local_models_loaded(self) -> None:
+        if not self._auto_load_models or os.environ.get("EDCA_DISABLE_MODEL_AUTOLOAD") == "1":
+            return
+        st = self.main_db.get_settings()
+        if self.bge_holder.status not in ("ready", "loading"):
             bge_dir = st.get("bge_model_dir") or _discover_bundled_model("bge-small-zh-v1.5", self.paths.models_dir)
             if bge_dir:
                 if not st.get("bge_model_dir"):
                     self.main_db.update_settings({"bge_model_dir": bge_dir})
                 self.bge_holder.load_async(bge_dir)
+        if self.uie_holder.status not in ("ready", "loading"):
             uie_dir = st.get("uie_model_dir") or _discover_bundled_model("uie-nano", self.paths.models_dir)
             if uie_dir:
                 if not st.get("uie_model_dir"):
                     self.main_db.update_settings({"uie_model_dir": uie_dir})
                 self.uie_holder.load_async(uie_dir)
 
-        self.device_link = DeviceLink(self.paths.root_data_dir, self.handle_request)
-        self.device_link.restore()
+    def _proxy_client_mode_request(self, method: str, path: str, query: Dict[str, Any], body: Dict[str, Any]) -> Any:
+        """When this PC is in secondary-PC ('client') mode, forward Agent MCP & memory requests to Host PC."""
+        is_agent_route = method == "POST" and path in (
+            "/api/agent/handshake",
+            "/api/agent/retrieve",
+            "/api/agent/fragment",
+            "/api/agent/ingest",
+        )
+        is_spaces_route = method == "GET" and path == "/api/spaces"
+        is_memory_route = (
+            path == "/api/memories"
+            or path.startswith("/api/memories/")
+        )
+        if not (is_agent_route or is_spaces_route or is_memory_route):
+            return None
+
+        qs = urlencode(query, doseq=True) if query else ""
+        full_path = f"{path}?{qs}" if qs else path
+
+        if is_agent_route:
+            code, resp = self.device_link.call_host(method, full_path, body, timeout=35.0)
+            if code == 403 and isinstance(resp, dict) and resp.get("error") in ("device_not_authorized", "operation_not_allowed"):
+                return (403, {
+                    "ok": False,
+                    "error": "remote_mcp_not_authorized",
+                    "reason": "主电脑尚未授权本机的远程 MCP 权限：请到主电脑 EDCA「设备互联」页勾选本机的「允许远程电脑 AI 接入（MCP 读写记忆库）」。",
+                })
+            return (code, resp)
+
+        # Spaces & Memory UI routes in client mode
+        if not self.device_link.role_config.get("target_host"):
+            if is_spaces_route:
+                return (200, {"spaces": [{"space_id": "personal", "name": "个人（待连接主电脑）", "kind": "personal", "excluded": 0}], "remote_pending": True})
+            if path == "/api/memories/graph":
+                return (200, {"nodes": [], "edges": [], "suggestions": [], "spaces": [], "stats": {"memory_count": 0, "fused_count": 0, "edge_count": 0, "fusion_edge_count": 0, "suggestion_count": 0}, "remote_pending": True})
+            if path == "/api/memories":
+                return (200, {"memories": [], "remote_pending": True})
+            return (503, {"ok": False, "error": "remote_host_not_configured", "hint": "请先在「设备互联」副电脑模式中设置目标主电脑。"})
+
+        code, resp = self.device_link.call_host(method, full_path, body, timeout=25.0)
+        if code == 403 and isinstance(resp, dict) and resp.get("error") in ("device_not_authorized", "operation_not_allowed"):
+            return (403, {
+                **resp,
+                "remote_client_mode": True,
+                "hint": "当前为副电脑模式，主电脑尚未勾选本机的「允许访问记忆库」权限；若仅需 AI 读写，勾选「允许远程电脑 AI 接入（MCP）」即可，如需在本机界面浏览主电脑星海图谱请同时勾选「允许访问记忆库」。",
+            })
+        return (code, resp)
+
+    def _sync_device_link_mcp_peer(
+        self, peer_id: str, enabled: bool, peer_meta: Optional[Dict[str, Any]] = None
+    ) -> None:
+        from .link_gateway import peer_connection_id
+
+        cid = peer_connection_id(peer_id)
+        existing = self.active_db.get_connection(cid)
+        if not enabled:
+            if existing is not None:
+                self.active_db.set_connection_status(cid, "disconnected", authorized=False)
+            return
+        active_spaces = [
+            s["space_id"] for s in self.active_db.list_spaces() if not s.get("excluded")
+        ] or ["personal"]
+        hostname = ""
+        if isinstance(peer_meta, dict):
+            hostname = str(peer_meta.get("hostname") or peer_meta.get("dns_name") or "").strip()
+        display_name = (
+            (existing.get("display_name") if existing else None)
+            or (f"远程电脑 ({hostname})" if hostname else f"远程电脑 ({peer_id[:12]})")
+        )
+        if existing is not None and existing.get("authorized") and existing.get("status") == "connected":
+            if set(existing.get("allowed_spaces") or []) != set(active_spaces):
+                self.active_db.upsert_connection(
+                    cid, "remote_pc", display_name,
+                    "device-link-tsnet", "connected", True, active_spaces,
+                    existing.get("perms"), existing.get("capabilities"), existing.get("config_backup_path"),
+                )
+            return
+        self.active_db.upsert_connection(
+            connection_id=cid,
+            agent_type="remote_pc",
+            display_name=display_name,
+            client_version="device-link-tsnet",
+            status="connected",
+            authorized=True,
+            allowed_spaces=active_spaces,
+            perms={"allow_read": True, "save_user": True, "save_assistant": True, "auto_extract": True},
+            capabilities={"search_memory": "已授权", "explicit_save": "已授权", "remote_tailscale": "已授权"},
+        )
 
     @property
     def active_db(self) -> DesktopDB:
@@ -342,7 +443,15 @@ class EDCACoreApp:
 
     def handle_request(self, method: str, path: str, query: Dict[str, Any], body: Dict[str, Any]) -> Any:
         if path.startswith("/api/device-link/"):
-            return self.device_link.handle(method, path[len("/api/device-link/"):], body)
+            action = path[len("/api/device-link/"):]
+            code, resp = self.device_link.handle(method, action, body)
+            if action == "role" and code == 200 and not self.device_link.is_client_mode() and hasattr(self, "_auto_load_models"):
+                self._ensure_local_models_loaded()
+            return (code, resp)
+        if hasattr(self, "device_link") and self.device_link.is_client_mode():
+            proxied = self._proxy_client_mode_request(method, path, query, body)
+            if proxied is not None:
+                return proxied
         if method == "POST" and path.startswith("/api/curation/"):
             try:
                 return 200, self.curator.handle(path[len("/api/curation/"):], body)
@@ -358,7 +467,8 @@ class EDCACoreApp:
 
         if method == "GET" and path == "/api/health":
             st = self.main_db.get_settings()
-            return (200, {"ok": True, "version": "0.9.1", "started_at": self.started_at, "active_db_mode": st.get("active_db_mode", "main"), "is_paused": st.get("is_paused", False), "private_mode": st.get("private_mode", False), "paused_until": st.get("paused_until"), "bge": self.bge_holder.info(), "uie": self.uie_holder.info(), "migration_backup_path": self.main_db.last_migration_backup_path, "paths": {"data_dir": str(self.paths.root_data_dir), "main_db": str(self.paths.main_db_path), "models_dir": str(self.paths.models_dir)}})
+            is_client = hasattr(self, "device_link") and self.device_link.is_client_mode()
+            return (200, {"ok": True, "version": "0.9.1", "started_at": self.started_at, "device_role": "client" if is_client else "host", "remote_target_host": self.device_link.role_config.get("target_host", "") if hasattr(self, "device_link") else "", "active_db_mode": st.get("active_db_mode", "main"), "is_paused": st.get("is_paused", False), "private_mode": st.get("private_mode", False), "paused_until": st.get("paused_until"), "bge": self.bge_holder.info(), "uie": self.uie_holder.info(), "migration_backup_path": self.main_db.last_migration_backup_path, "paths": {"data_dir": str(self.paths.root_data_dir), "main_db": str(self.paths.main_db_path), "models_dir": str(self.paths.models_dir)}})
 
         if method == "POST" and path == "/api/demo/enter":
             if len(self.demo_db.list_memories()) == 0:

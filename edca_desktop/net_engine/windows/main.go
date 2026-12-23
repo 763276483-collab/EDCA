@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"edca.local/tsnet-helper/internal/engine"
+	"edca.local/tsnet-helper/internal/remote"
 )
 
 const (
@@ -134,6 +135,36 @@ func newIPCMux(eng engine.NetworkEngine, token string, triggerShutdown func()) h
 		writeJSON(w, code, result)
 	}))
 
+	mux.HandleFunc("/v1/call-peer", requireToken(token, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+			return
+		}
+		var req struct {
+			TargetHost string         `json:"target_host"`
+			TargetPort int            `json:"target_port"`
+			Method     string         `json:"method"`
+			Path       string         `json:"path"`
+			Body       map[string]any `json:"body"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 128<<10)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON body"})
+			return
+		}
+		if strings.TrimSpace(req.TargetHost) == "" || strings.TrimSpace(req.Path) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "target_host and path are required"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+		defer cancel()
+		result := eng.CallPeer(ctx, req.TargetHost, req.TargetPort, engine.BusinessRequest{
+			Method: req.Method,
+			Path:   req.Path,
+			Body:   req.Body,
+		})
+		writeJSON(w, http.StatusOK, result)
+	}))
+
 	mux.HandleFunc("/v1/shutdown", requireToken(token, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
@@ -147,6 +178,17 @@ func newIPCMux(eng engine.NetworkEngine, token string, triggerShutdown func()) h
 }
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "relay":
+			remote.RunRelay(os.Args[2:])
+			return
+		case "mcp":
+			remote.RunMCP(os.Args[2:])
+			return
+		}
+	}
+
 	var (
 		stateDir   = flag.String("state-dir", "", "directory for tsnet state")
 		hostname   = flag.String("hostname", "edca-desktop-proto", "node hostname on the tailnet")

@@ -39,6 +39,11 @@ python -m unittest discover -s tests -p "test_*.py" -v
 wscript.exe scripts\launch_edca_silent.vbs
 ```
 
+### Multi-PC Host / Secondary PC Mode (Tailscale Device Link)
+Every PC running EDCA Desktop from this repo can switch roles anytime inside **Device Link (`设备互联`)**:
+- **Host PC (`主电脑模式`)**: Hosts the local SQLite memory DB + BGE/UIE models, starts embedded Tailscale (`edca-desktop:47841`), and grants per-device scopes (`memory` / `chat` / `mcp`).
+- **Secondary PC (`副电脑模式`)**: Requires only standard Python 3.9+ (**no PyTorch, PaddlePaddle, or local models needed**). Run `启动EDCA桌面端.bat`, switch role to **副电脑**, connect via embedded Tailscale or existing system Tailscale, and once authorized on the Host PC, every AI client connected on the secondary PC transparently reads and writes the Host PC's EDCA memory library.
+
 ## Documentation
 - Agent deployment & operations guide: [`edca_desktop/AGENT_USAGE_AND_DEPLOY.md`](edca_desktop/AGENT_USAGE_AND_DEPLOY.md)
 - External Agent MCP/Hook connection guide: [`edca_desktop/docs/AGENT_CONNECT_GUIDE.md`](edca_desktop/docs/AGENT_CONNECT_GUIDE.md)

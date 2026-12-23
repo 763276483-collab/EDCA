@@ -81,6 +81,7 @@ type NetworkEngine interface {
 	Status() Status
 	Peers() []PeerInfo
 	PingPeer(ctx context.Context, targetURL string, message string) PingResult
+	CallPeer(ctx context.Context, targetHost string, targetPort int, req BusinessRequest) BusinessResponse
 }
 
 // BuildProtoHandler returns an isolated, read-only/echo prototype HTTP handler.

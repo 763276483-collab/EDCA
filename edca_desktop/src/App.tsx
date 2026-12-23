@@ -342,13 +342,26 @@ export const App: React.FC = () => {
         </nav>
 
         <div className="obs-topbar-action" style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <span
-            className="obs-status-badge"
-            title={health?.is_paused ? "已暂停写入新记忆，可随时恢复" : "本机 127.0.0.1 记忆服务正常运行中"}
-          >
-            <span className={`obs-status-dot ${health?.is_paused ? "paused" : ""}`} />
-            {health?.is_paused ? "已暂停记录" : "本机运行中"}
-          </span>
+          {health?.device_role === "client" ? (
+            <button
+              type="button"
+              className="obs-status-badge"
+              style={{ cursor: "pointer", borderColor: "var(--accent)", color: "var(--accent)" }}
+              title="当前为副电脑模式，点击切换角色或查看主电脑连接状态"
+              onClick={() => setNav("device-link")}
+            >
+              <span className="obs-status-dot" />
+              {health?.remote_target_host ? `副电脑 → ${health.remote_target_host}` : "副电脑模式（待选主电脑）"}
+            </button>
+          ) : (
+            <span
+              className="obs-status-badge"
+              title={health?.is_paused ? "已暂停写入新记忆，可随时恢复" : "本机 127.0.0.1 记忆服务正常运行中"}
+            >
+              <span className={`obs-status-dot ${health?.is_paused ? "paused" : ""}`} />
+              {health?.is_paused ? "已暂停记录" : "本机运行中"}
+            </span>
+          )}
           <button
             className="btn btn-primary"
             style={{ height: 34, fontSize: 13 }}
@@ -1014,8 +1027,15 @@ export const App: React.FC = () => {
           />
         )}
 
-        {/* VIEW 2.5: Desktop Device Link (Embedded Tailscale) */}
-        {nav === "device-link" && <DeviceLinkPage />}
+        {/* VIEW 2.5: Desktop Device Link (Embedded Tailscale, Host & Client Dual-Role) */}
+        {nav === "device-link" && (
+          <DeviceLinkPage
+            onRoleChanged={() => {
+              void refreshAll();
+            }}
+            onOpenConnections={() => setNav("connections")}
+          />
+        )}
 
         {/* VIEW 3: Connections */}
         {nav === "connections" && <ConnectionsPage />}

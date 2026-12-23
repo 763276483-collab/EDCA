@@ -320,6 +320,28 @@ class TsnetHelperClient:
     def ping_peer(self, target_url: str, message: str = "ping from edca-desktop") -> Dict[str, Any]:
         return self._request("POST", "/v1/ping-peer", {"target_url": target_url, "message": message})
 
+    def call_peer(
+        self,
+        target_host: str,
+        target_port: int,
+        method: str,
+        path: str,
+        body: Optional[Dict[str, Any]] = None,
+        timeout: float = 35.0,
+    ) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/call-peer",
+            {
+                "target_host": target_host,
+                "target_port": int(target_port or DEFAULT_PROTO_PORT),
+                "method": method,
+                "path": path,
+                "body": body or {},
+            },
+            timeout=timeout,
+        )
+
     def shutdown(self) -> None:
         if self.is_running():
             try:

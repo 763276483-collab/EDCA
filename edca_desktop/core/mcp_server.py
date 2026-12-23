@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import http.client
 import json
 import sys
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 from .auth import read_ipc_secret
 from .paths import resolve_paths
@@ -107,6 +109,46 @@ class LocalDaemonClient:
             return {"ok": False, "error": "edca_core_timeout"}
         except (OSError, ValueError, http.client.HTTPException) as exc:
             return {"ok": False, "error": "edca_ipc_unreachable", "type": type(exc).__name__}
+        finally:
+            conn.close()
+
+
+class RemoteLinkClient:
+    """Calls a remote EDCA Host PC over its Tailscale Device Link (/edca-link/request)."""
+
+    def __init__(self, remote_url: str, timeout_sec: float = 15.0) -> None:
+        parsed = urlsplit(remote_url.strip())
+        if parsed.scheme != "http" or not parsed.hostname:
+            raise ValueError("remote_link_url must be http://<host>:<port>")
+        self.host = parsed.hostname
+        self.port = parsed.port or 47841
+        self.timeout_sec = timeout_sec
+
+    def call(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_sec)
+        try:
+            envelope = json.dumps(
+                {"method": method, "path": path, "body": payload or {}},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            conn.request(
+                "POST",
+                "/edca-link/request",
+                envelope,
+                {"Content-Type": "application/json", "Accept-Encoding": "gzip"},
+            )
+            resp = conn.getresponse()
+            raw = resp.read()
+            if (resp.getheader("Content-Encoding") or "").lower() == "gzip":
+                raw = gzip.decompress(raw)
+            obj = json.loads(raw.decode("utf-8")) if raw else {}
+            if resp.status >= 300:
+                return {"ok": False, "error": obj.get("reason") or obj.get("error") or f"edca_remote_http_{resp.status}"}
+            return obj
+        except TimeoutError:
+            return {"ok": False, "error": "edca_remote_timeout"}
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            return {"ok": False, "error": "edca_remote_unreachable", "type": type(exc).__name__}
         finally:
             conn.close()
 
@@ -238,9 +280,13 @@ def main() -> None:
     ap.add_argument("--connection-id", required=True)
     ap.add_argument("--agent-type", default="generic_mcp")
     ap.add_argument("--data-dir", default=None)
+    ap.add_argument("--remote-link-url", default=None, help="Connect to remote EDCA Host over Tailscale Device Link (e.g. http://100.x.y.z:47841)")
     args = ap.parse_args()
     # Interactive MCP calls may include a cold first write. Hooks keep their separate budget.
-    client = LocalDaemonClient(data_dir=args.data_dir, timeout_sec=15.0)
+    if args.remote_link_url:
+        client: Any = RemoteLinkClient(args.remote_link_url, timeout_sec=20.0)
+    else:
+        client = LocalDaemonClient(data_dir=args.data_dir, timeout_sec=15.0)
     serve_stdio(args.connection_id, args.agent_type, client, sys.stdin.buffer, sys.stdout.buffer)
 
 

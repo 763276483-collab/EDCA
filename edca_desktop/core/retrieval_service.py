@@ -531,7 +531,7 @@ class RetrievalAndMemoryService:
             {**c, "text": sanitize_for_agent_boundary(c.get("text", ""))}
             for c in src_info.get("session_context", [])
         ]
-        is_remote = conn.get("agent_type") == "chatgpt_web"
+        is_remote = conn.get("agent_type") in ("chatgpt_web", "remote_pc") or str(connection_id).startswith("conn_link_")
         return (200, {
             "ok": True,
             "boundary_notice": AGENT_DATA_BOUNDARY_NOTICE,

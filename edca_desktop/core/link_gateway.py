@@ -7,11 +7,29 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 
+VALID_SCOPES = ("memory", "chat", "mcp")
+
+
+def peer_connection_id(peer_id: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", str(peer_id or "")).strip("_")
+    if not safe:
+        safe = "unknown"
+    return f"conn_link_{safe[:36]}"
+
+
+def _sanitize_remote_agent(raw_agent: object) -> str:
+    raw = str(raw_agent or "remote_pc").strip()
+    safe = re.sub(r"[^A-Za-z0-9_.:-]", "_", raw)[:48].strip("_") or "remote_pc"
+    if not safe.startswith("remote:"):
+        safe = f"remote:{safe}"
+    return safe
+
 
 class Gateway:
-    def __init__(self, directory, dispatch):
+    def __init__(self, directory, dispatch, sync_mcp_peer=None):
         self.file = directory / "permissions.json"
         self.dispatch = dispatch
+        self.sync_mcp_peer = sync_mcp_peer
         self.server = None
         self.recent = {}
         self.grants = {}
@@ -20,19 +38,21 @@ class Gateway:
                 saved = json.loads(self.file.read_text("utf8"))
                 if isinstance(saved, dict):
                     self.grants = {k: v for k, v in saved.items()
-                                   if isinstance(v, list) and all(x in ("memory", "chat") for x in v)}
+                                   if isinstance(v, list) and all(x in VALID_SCOPES for x in v)}
             except (ValueError, OSError):
                 pass
 
     def grant(self, body, status):
         peer, scopes = body.get("peer_id"), body.get("scopes")
         if not isinstance(peer, str) or not peer or not isinstance(scopes, list) or any(
-                s not in ("memory", "chat") for s in scopes):
+                s not in VALID_SCOPES for s in scopes):
             raise ValueError("bad grant")
+        peer_meta = None
         updated = self.grants.copy()
         if scopes:
-            if status.get("mode") != "tsnet" or not any(
-                    p.get("id") == peer for p in status.get("peers") or []):
+            peers = status.get("peers") or []
+            peer_meta = next((p for p in peers if p.get("id") == peer), None)
+            if status.get("mode") != "tsnet" or peer_meta is None:
                 raise ValueError("unknown device")
             updated[peer] = sorted(set(scopes))
         else:
@@ -42,6 +62,8 @@ class Gateway:
         tmp.write_text(json.dumps(updated), "utf8")
         tmp.replace(self.file)
         self.grants = updated
+        if self.sync_mcp_peer is not None:
+            self.sync_mcp_peer(peer, "mcp" in updated.get(peer, []), peer_meta)
 
     def active(self, peer):
         stamp = self.recent.get(peer)
@@ -62,10 +84,54 @@ class Gateway:
         url = urlsplit(raw)
         path = url.path
         if method == "GET" and path == "/api/health":
-            return 200, {"ok": True, "scopes": scopes}
+            return 200, {"ok": True, "scopes": scopes, "mcp_ready": "mcp" in scopes}
+        if "mcp" in scopes:
+            if method == "GET" and path == "/api/spaces":
+                return self.dispatch("GET", "/api/spaces", {}, {})
+            if method == "POST" and path in (
+                "/api/agent/handshake",
+                "/api/agent/retrieve",
+                "/api/agent/fragment",
+                "/api/agent/ingest",
+            ):
+                cid = peer_connection_id(peer)
+                if self.sync_mcp_peer is not None:
+                    self.sync_mcp_peer(peer, True, None)
+                safe_agent = _sanitize_remote_agent(body.get("agent_type"))
+                if path == "/api/agent/handshake":
+                    return self.dispatch("POST", path, {}, {"connection_id": cid})
+                if path == "/api/agent/retrieve":
+                    allowed_keys = ("query", "spaces", "recent_history", "session_id", "explicit_search", "query_time", "as_of")
+                    clean = {k: body[k] for k in allowed_keys if k in body}
+                    clean["connection_id"] = cid
+                    clean["agent_type"] = safe_agent
+                    return self.dispatch("POST", path, {}, clean)
+                if path == "/api/agent/fragment":
+                    return self.dispatch("POST", path, {}, {
+                        "connection_id": cid,
+                        "agent_type": safe_agent,
+                        "memory_id": str(body.get("memory_id") or ""),
+                    })
+                if path == "/api/agent/ingest":
+                    allowed_keys = (
+                        "session_id", "space_id", "turn_key", "role", "text", "msg_version",
+                        "keywords", "category", "importance", "confidence", "entities", "curation_status",
+                    )
+                    clean = {k: body[k] for k in allowed_keys if k in body}
+                    clean["connection_id"] = cid
+                    clean["agent_type"] = safe_agent
+                    ch = str(body.get("source_channel") or "mcp").strip()
+                    clean["source_channel"] = ch if ch in ("mcp", "hook") else "mcp"
+                    return self.dispatch("POST", path, {}, clean)
         if "memory" in scopes and (
-            (method == "GET" and path in ("/api/spaces", "/api/memories", "/api/memories/manifest")) or
-            (method == "POST" and path in ("/api/memories", "/api/memories/batch")) or
+            (method == "GET" and (
+                path in ("/api/spaces", "/api/memories", "/api/memories/manifest", "/api/memories/graph") or
+                re.fullmatch(r"/api/memories/[\w-]+", path)
+            )) or
+            (method == "POST" and (
+                path in ("/api/memories", "/api/memories/batch", "/api/memories/fuse") or
+                re.fullmatch(r"/api/memories/[\w-]+/pin", path)
+            )) or
             (method == "PATCH" and re.fullmatch(r"/api/memories/[\w-]+/metadata", path)) or
             (method == "DELETE" and re.fullmatch(r"/api/memories/[\w-]+", path))
         ):
