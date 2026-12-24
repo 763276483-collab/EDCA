@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import "../styles/pages-devicelink.css";
 import {
   AlertTriangle,
   ArrowRight,
@@ -394,67 +395,22 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
     2
   );
 
-  const cardStyle: React.CSSProperties = {
-    background: "var(--bg-panel)",
-    border: "1px solid var(--border-hairline)",
-    borderRadius: 12,
-    padding: "18px 20px",
-    display: "flex",
-    flexDirection: "column",
-    gap: 14,
-  };
-
-  const chipStyle = (tone: "ok" | "warn" | "err" | "neutral"): React.CSSProperties => {
-    const map = {
-      ok: { border: "var(--status-ok)", bg: "var(--status-ok-bg)", color: "var(--status-ok)" },
-      warn: { border: "var(--status-warn)", bg: "var(--status-warn-bg)", color: "var(--status-warn)" },
-      err: { border: "var(--status-err)", bg: "var(--status-err-bg)", color: "var(--status-err)" },
-      neutral: { border: "var(--border-hairline)", bg: "var(--bg-app)", color: "var(--ink-primary)" },
-    }[tone];
-    return {
-      border: `1px solid ${map.border}`,
-      background: map.bg,
-      color: map.color,
-      borderRadius: 9,
-      padding: "10px 12px",
-      display: "flex",
-      flexDirection: "column",
-      gap: 3,
-    };
-  };
-
-  const roleCardStyle = (selected: boolean): React.CSSProperties => ({
-    flex: "1 1 280px",
-    textAlign: "left",
-    padding: "14px 16px",
-    borderRadius: 10,
-    border: selected ? "1.5px solid var(--accent)" : "1px solid var(--border-hairline)",
-    background: selected ? "rgba(124, 102, 245, 0.10)" : "var(--bg-app)",
-    color: "var(--ink-primary)",
-    cursor: busyAction !== null || backendOutdated ? "not-allowed" : "pointer",
-    display: "flex",
-    flexDirection: "column",
-    gap: 6,
-    transition: "border-color 0.15s ease",
-  });
-
   return (
-    <div style={{ flex: 1, overflowY: "auto", padding: "24px 28px" }}>
-      <div style={{ maxWidth: 880, margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
+    <div className="dl-scroll">
+      <div className="dl-page">
         {/* Header */}
-        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
+        <div className="dl-head">
           <div>
-            <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, display: "flex", alignItems: "center", gap: 8 }}>
+            <h2 className="dl-title">
               <Wifi size={20} color="var(--accent)" />
               设备互联（主/副电脑与手机私网互通）
             </h2>
-            <p style={{ margin: "6px 0 0", fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
+            <p className="dl-sub">
               同一份 EDCA 软件包，可在每台电脑上自由选择担任<strong>主电脑（托管记忆库）</strong>或<strong>副电脑（接入主电脑记忆库）</strong>，全程走 Tailscale 私网加密通道。
             </p>
           </div>
           <button
-            className="btn"
-            style={{ height: 34, fontSize: 12.5 }}
+            className="btn dl-btn"
             disabled={loading || busyAction !== null}
             onClick={() => void fetchStatus(false)}
           >
@@ -466,16 +422,10 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
         {/* Outdated Backend Banner */}
         {backendOutdated && (
           <div
-            style={{
-              ...cardStyle,
-              flexDirection: "row",
-              alignItems: "flex-start",
-              borderColor: "var(--status-warn)",
-              background: "var(--status-warn-bg)",
-            }}
+            className="card dl-card dl-card-warn"
           >
-            <AlertTriangle size={18} color="var(--status-warn)" style={{ flexShrink: 0, marginTop: 2 }} />
-            <div style={{ fontSize: 13, lineHeight: 1.65, color: "var(--ink-primary)" }}>
+            <AlertTriangle size={18} color="var(--status-warn)" className="dl-icon" />
+            <div className="dl-text">
               <strong>服务待更新：</strong>
               当前运行中的 EDCA 后台尚未包含新版设备互联接口。请重启 EDCA 以加载新版本。
             </div>
@@ -485,49 +435,32 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
         {/* Error / Notice */}
         {errorMsg && (
           <div
-            style={{
-              padding: "10px 14px",
-              borderRadius: 10,
-              border: "1px solid var(--status-err)",
-              background: "var(--status-err-bg)",
-              color: "var(--status-err)",
-              fontSize: 13,
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-            }}
+            className="dl-alert err"
           >
-            <WifiOff size={15} style={{ flexShrink: 0 }} />
+            <WifiOff size={15} className="dl-noshrink" />
             <span>{errorMsg}</span>
           </div>
         )}
         {noticeMsg && (
           <div
-            style={{
-              padding: "10px 14px",
-              borderRadius: 10,
-              border: "1px solid var(--status-ok)",
-              background: "var(--status-ok-bg)",
-              color: "var(--status-ok)",
-              fontSize: 13,
-            }}
+            className="dl-alert ok"
           >
             {noticeMsg}
           </div>
         )}
 
         {/* Role Selector Card (Built directly into EDCA Desktop!) */}
-        <section style={cardStyle}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-            <strong style={{ fontSize: 14.5 }}>本机角色选择</strong>
-            <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+        <section className="card dl-card">
+          <div className="dl-between wrap">
+            <strong className="dl-card-title">本机角色选择</strong>
+            <span className="dl-muted">
               随时可切换；切换后已连接的本机 AI 工具无需修改任何配置
             </span>
           </div>
-          <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+          <div className="dl-roles">
             <button
               type="button"
-              style={roleCardStyle(role === "host")}
+              className={`dl-role ${(role === "host") ? "selected" : ""}`}
               disabled={busyAction !== null || backendOutdated}
               onClick={() => {
                 if (role !== "host") {
@@ -535,34 +468,27 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                 }
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <span style={{ fontWeight: 700, fontSize: 14, display: "inline-flex", alignItems: "center", gap: 7 }}>
+              <div className="dl-between">
+                <span className="dl-role-name">
                   <Server size={15} color={role === "host" ? "var(--accent)" : "var(--ink-secondary)"} />
                   主电脑（共享本机记忆库）
                 </span>
                 {role === "host" && (
                   <span
-                    style={{
-                      fontSize: 11,
-                      padding: "1px 8px",
-                      borderRadius: 999,
-                      background: "var(--accent)",
-                      color: "#fff",
-                      fontWeight: 600,
-                    }}
+                    className="dl-chip solid"
                   >
                     当前角色
                   </span>
                 )}
               </div>
-              <span style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
+              <span className="dl-text">
                 本机保存 SQLite 记忆主库并运行 BGE/UIE 检索模型，供手机端 EDCA 与其他副电脑安全接入。
               </span>
             </button>
 
             <button
               type="button"
-              style={roleCardStyle(role === "client")}
+              className={`dl-role ${(role === "client") ? "selected" : ""}`}
               disabled={busyAction !== null || backendOutdated}
               onClick={() => {
                 if (role !== "client") {
@@ -573,27 +499,20 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                 }
               }}
             >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <span style={{ fontWeight: 700, fontSize: 14, display: "inline-flex", alignItems: "center", gap: 7 }}>
+              <div className="dl-between">
+                <span className="dl-role-name">
                   <Monitor size={15} color={role === "client" ? "var(--accent)" : "var(--ink-secondary)"} />
                   副电脑（接入主电脑记忆库）
                 </span>
                 {role === "client" && (
                   <span
-                    style={{
-                      fontSize: 11,
-                      padding: "1px 8px",
-                      borderRadius: 999,
-                      background: "var(--accent)",
-                      color: "#fff",
-                      fontWeight: 600,
-                    }}
+                    className="dl-chip solid"
                   >
                     当前角色
                   </span>
                 )}
               </div>
-              <span style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
+              <span className="dl-text">
                 本机无需下载 BGE/UIE 大模型，将本机所有 AI 工具的记忆读写透明转发至主电脑的 EDCA 记忆库。
               </span>
             </button>
@@ -603,10 +522,10 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
         {/* ================= CLIENT (SECONDARY PC) VIEW ================= */}
         {role === "client" ? (
           <>
-            <section style={cardStyle}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                <strong style={{ fontSize: 14.5 }}>副电脑连接主电脑</strong>
-                <span className="meta-line" style={{ fontSize: 12 }}>
+            <section className="card dl-card">
+              <div className="dl-between wrap">
+                <strong className="dl-card-title">副电脑连接主电脑</strong>
+                <span className="meta-line dl-meta">
                   <span>本机节点：<span className="mono">{status?.local_hostname || "edca-pc"}</span></span>
                   {ips.length > 0 && (
                     <>
@@ -618,9 +537,9 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
               </div>
 
               {/* 3-Layer Client Status */}
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10 }}>
+              <div className="dl-steps">
                 <div
-                  style={chipStyle(
+                  className={`dl-step ${
                     clientTransport === "direct"
                       ? "ok"
                       : isRunning
@@ -630,10 +549,10 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                       : status?.state === "error"
                       ? "err"
                       : "neutral"
-                  )}
+                  }`}
                 >
-                  <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>1. 私网通道</span>
-                  <strong style={{ fontSize: 14.5 }}>
+                  <span className="dl-step-label">1. 私网通道</span>
+                  <strong className="dl-card-title">
                     {clientTransport === "direct"
                       ? "系统 Tailscale 直连"
                       : loading
@@ -642,15 +561,15 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                   </strong>
                 </div>
 
-                <div style={chipStyle(status?.target_host ? "ok" : "warn")}>
-                  <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>2. 目标主电脑</span>
-                  <strong className="mono" style={{ fontSize: 13.5 }}>
+                <div className={`dl-step ${status?.target_host ? "ok" : "warn"}`}>
+                  <span className="dl-step-label">2. 目标主电脑</span>
+                  <strong className="mono dl-step-value sm">
                     {status?.target_host ? `${status.target_host}:${status.target_port ?? 47841}` : "尚未选择"}
                   </strong>
                 </div>
 
                 <div
-                  style={chipStyle(
+                  className={`dl-step ${
                     lastProbe?.mcp_ready
                       ? "ok"
                       : lastProbe?.connected_needs_mcp || lastProbe?.status_code === 403
@@ -658,10 +577,10 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                       : lastProbe && !lastProbe.ok
                       ? "err"
                       : "neutral"
-                  )}
+                  }`}
                 >
-                  <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>3. 主电脑授权</span>
-                  <strong style={{ fontSize: 14 }}>
+                  <span className="dl-step-label">3. 主电脑授权</span>
+                  <strong className="dl-step-value">
                     {!lastProbe
                       ? "待测试连接"
                       : lastProbe.mcp_ready
@@ -676,12 +595,11 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
               </div>
 
               {/* Transport Mode Selector */}
-              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-                <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>连接方式：</span>
+              <div className="dl-actions">
+                <span className="dl-label">连接方式：</span>
                 <button
                   type="button"
-                  className={`btn ${clientTransport === "tsnet" ? "btn-primary" : ""}`}
-                  style={{ height: 32, fontSize: 12.5 }}
+                  className={`btn btn-sm ${clientTransport === "tsnet" ? "btn-primary" : ""}`}
                   disabled={busyAction !== null}
                   onClick={() =>
                     void handleSetRoleConfig(
@@ -694,8 +612,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                 </button>
                 <button
                   type="button"
-                  className={`btn ${clientTransport === "direct" ? "btn-primary" : ""}`}
-                  style={{ height: 32, fontSize: 12.5 }}
+                  className={`btn btn-sm ${clientTransport === "direct" ? "btn-primary" : ""}`}
                   disabled={busyAction !== null}
                   onClick={() =>
                     void handleSetRoleConfig(
@@ -710,11 +627,10 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
 
               {/* Embedded tsnet controls when transport === tsnet */}
               {clientTransport === "tsnet" && (
-                <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+                <div className="dl-actions">
                   {!canStop ? (
                     <button
-                      className="btn btn-primary"
-                      style={{ height: 36, fontSize: 13 }}
+                      className="btn btn-primary dl-btn"
                       disabled={backendOutdated || !status?.available || busyAction !== null}
                       onClick={() => void handleAction("start")}
                     >
@@ -723,8 +639,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                     </button>
                   ) : (
                     <button
-                      className="btn btn-danger"
-                      style={{ height: 36, fontSize: 13 }}
+                      className="btn btn-danger dl-btn"
                       disabled={backendOutdated || busyAction !== null}
                       onClick={() => void handleAction("stop")}
                     >
@@ -734,8 +649,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                   )}
 
                   <button
-                    className="btn"
-                    style={{ height: 36, fontSize: 13 }}
+                    className="btn dl-btn"
                     disabled={backendOutdated || !status?.can_login || busyAction !== null}
                     onClick={() => void handleAction("login")}
                   >
@@ -747,58 +661,35 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
 
               {/* Target Host Input & Probe */}
               <div
-                className="quote-box"
-                style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", padding: "12px 14px" }}
+                className="quote-box dl-actions pad"
               >
-                <div style={{ display: "flex", alignItems: "center", gap: 6, flex: "1 1 220px" }}>
-                  <span style={{ fontSize: 12.5, color: "var(--ink-secondary)", whiteSpace: "nowrap" }}>主电脑 IP：</span>
+                <div className="dl-field">
+                  <span className="dl-label nowrap">主电脑 IP：</span>
                   <input
                     type="text"
-                    className="mono"
+                    className="mono dl-input"
                     value={targetHostInput}
                     placeholder="例如 100.115.202.67"
                     onChange={(e) => {
                       setTargetHostInput(e.target.value);
                       setDirtyTarget(true);
                     }}
-                    style={{
-                      flex: 1,
-                      minWidth: 140,
-                      height: 32,
-                      padding: "0 10px",
-                      borderRadius: 7,
-                      border: "1px solid var(--border-hairline)",
-                      background: "var(--bg-panel)",
-                      color: "var(--ink-primary)",
-                      fontSize: 12.5,
-                    }}
                   />
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>端口：</span>
+                <div className="dl-row">
+                  <span className="dl-label">端口：</span>
                   <input
                     type="number"
-                    className="mono"
+                    className="mono dl-input port"
                     value={targetPortInput}
                     onChange={(e) => {
                       setTargetPortInput(e.target.value);
                       setDirtyTarget(true);
                     }}
-                    style={{
-                      width: 82,
-                      height: 32,
-                      padding: "0 8px",
-                      borderRadius: 7,
-                      border: "1px solid var(--border-hairline)",
-                      background: "var(--bg-panel)",
-                      color: "var(--ink-primary)",
-                      fontSize: 12.5,
-                    }}
                   />
                 </div>
                 <button
-                  className="btn"
-                  style={{ height: 32, fontSize: 12.5 }}
+                  className="btn btn-sm"
                   disabled={busyAction !== null}
                   onClick={() =>
                     void handleSetRoleConfig(
@@ -813,8 +704,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                   保存地址
                 </button>
                 <button
-                  className="btn btn-primary"
-                  style={{ height: 32, fontSize: 12.5 }}
+                  className="btn btn-primary btn-sm"
                   disabled={busyAction !== null || (!targetHostInput.trim() && !status?.target_host)}
                   onClick={() => void handleProbeHost()}
                 >
@@ -824,7 +714,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
               </div>
 
               {lastProbe && (
-                <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
+                <div className="dl-text">
                   {lastProbe.mcp_ready ? (
                     <span>
                       最近探测（{lastProbe.checked_at}，{lastProbe.latency_ms} ms）：已授权空间{" "}
@@ -833,11 +723,11 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                       {lastProbe.memory_ready ? " · 可直接在本机「星海图谱」浏览主电脑记忆" : " · 如需在本机浏览星海图谱，可在主电脑同时勾选「允许访问记忆库」"}
                     </span>
                   ) : lastProbe.connected_needs_mcp || lastProbe.status_code === 403 ? (
-                    <span style={{ color: "var(--status-warn)" }}>
+                    <span className="dl-warn">
                       已触达主电脑！请到主电脑 EDCA「设备互联」页找到标有<strong>「最近 20 秒有请求」</strong>的本机，勾选<strong>「允许远程电脑 AI 接入（MCP 读写记忆库）」</strong>，再点击「测试连接」。
                     </span>
                   ) : (
-                    <span style={{ color: "var(--status-err)" }}>探测失败：{lastProbe.error}</span>
+                    <span className="dl-err">探测失败：{lastProbe.error}</span>
                   )}
                 </div>
               )}
@@ -845,21 +735,11 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
               {/* Auto-start toggle for tsnet */}
               {clientTransport === "tsnet" && (
                 <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    padding: "10px 12px",
-                    borderRadius: 9,
-                    border: "1px solid var(--border-hairline)",
-                    background: "var(--bg-app)",
-                    cursor: "pointer",
-                  }}
+                  className="dl-toggle"
                 >
                   <div>
-                    <div style={{ fontSize: 13.5, fontWeight: 500 }}>随 EDCA 启动自动连接内嵌 Tailscale</div>
-                    <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                    <div className="dl-toggle-title">随 EDCA 启动自动连接内嵌 Tailscale</div>
+                    <div className="dl-muted">
                       开启后下次启动本机 EDCA 时会自动恢复与主电脑的私网通道。
                     </div>
                   </div>
@@ -868,7 +748,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                     checked={Boolean(status?.auto_start)}
                     disabled={!status || backendOutdated || busyAction !== null}
                     onChange={(e) => void handleToggleAutoStart(e.target.checked)}
-                    style={{ width: 17, height: 17, accentColor: "var(--accent)", flexShrink: 0 }}
+                    className="dl-checkbox lg"
                   />
                 </label>
               )}
@@ -876,20 +756,20 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
 
             {/* Discovered Tailnet Hosts (in tsnet client mode) */}
             {clientTransport === "tsnet" && (
-              <section style={cardStyle}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                  <strong style={{ fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 7 }}>
+              <section className="card dl-card">
+                <div className="dl-between">
+                  <strong className="dl-card-title icon">
                     <Laptop size={16} color="var(--accent)" />
                     私网中发现的主机（{peers.length}）
                   </strong>
-                  <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>点击「选为主电脑」自动填入并探测</span>
+                  <span className="dl-muted">点击「选为主电脑」自动填入并探测</span>
                 </div>
                 {peers.length === 0 ? (
-                  <div style={{ fontSize: 13, color: "var(--ink-muted)", padding: "8px 0" }}>
+                  <div className="dl-empty sm">
                     暂未发现私网主机。请先点击上方「启动内嵌 Tailscale」并登录与主电脑相同的账号（若本机已装系统 Tailscale，也可直接切换为「系统 Tailscale 直连」并填写主电脑 IP）。
                   </div>
                 ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div className="dl-list">
                     {peers.map((peer, idx) => {
                       const peerIp =
                         (peer.tailscale_ips || []).find((x) => !x.includes(":")) || (peer.tailscale_ips || [])[0] || "";
@@ -897,42 +777,24 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                       return (
                         <div
                           key={peer.id || peer.dns_name || idx}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 12,
-                            flexWrap: "wrap",
-                            padding: "11px 14px",
-                            borderRadius: 9,
-                            border: isTarget ? "1px solid var(--accent)" : "1px solid var(--border-hairline)",
-                            background: "var(--bg-app)",
-                          }}
+                          className={`dl-peer ${isTarget ? "target" : ""}`}
                         >
                           <div>
-                            <div style={{ fontWeight: 600, fontSize: 13.5, display: "flex", alignItems: "center", gap: 8 }}>
+                            <div className="dl-peer-name">
                               <span>{peer.hostname || peer.dns_name || "未命名设备"}</span>
                               <span
-                                style={{
-                                  fontSize: 11,
-                                  padding: "1px 8px",
-                                  borderRadius: 999,
-                                  border: `1px solid ${peer.online ? "var(--status-ok)" : "var(--border-hairline)"}`,
-                                  background: peer.online ? "var(--status-ok-bg)" : "var(--bg-panel)",
-                                  color: peer.online ? "var(--status-ok)" : "var(--ink-muted)",
-                                }}
+                                className={`dl-chip ${peer.online ? "ok" : ""}`}
                               >
                                 {peer.online ? "在线" : "离线"}
                               </span>
                             </div>
-                            <div className="mono" style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 2 }}>
+                            <div className="mono dl-mono">
                               {peerIp || "无 IP"}
                               {peer.os ? ` · ${peer.os}` : ""}
                             </div>
                           </div>
                           <button
-                            className={`btn ${isTarget ? "" : "btn-primary"}`}
-                            style={{ height: 30, fontSize: 12 }}
+                            className={`btn btn-sm ${isTarget ? "" : "btn-primary"}`}
                             disabled={!peerIp || busyAction !== null}
                             onClick={() =>
                               void handleSetRoleConfig(
@@ -957,16 +819,16 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
             )}
 
             {/* Next Step: Connect Local AI Agents */}
-            <section style={cardStyle}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+            <section className="card dl-card">
+              <div className="dl-between wrap">
                 <div>
-                  <strong style={{ fontSize: 14.5 }}>下一步：接入本机 AI 工具</strong>
-                  <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
+                  <strong className="dl-card-title">下一步：接入本机 AI 工具</strong>
+                  <p className="dl-sub">
                     副电脑模式下，直接去「连接」页一键接入本机的 Antigravity / Claude Code / Codex / Cursor 等工具。它们调用本机 EDCA 时，会自动通过 Tailscale 透明读写主电脑记忆库！
                   </p>
                 </div>
                 {onOpenConnections && (
-                  <button className="btn btn-primary" style={{ height: 36, fontSize: 13 }} onClick={onOpenConnections}>
+                  <button className="btn btn-primary dl-btn" onClick={onOpenConnections}>
                     前往「连接」页一键接入
                     <ArrowRight size={14} />
                   </button>
@@ -978,10 +840,10 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
           /* ================= HOST (PRIMARY PC) VIEW ================= */
           <>
             {/* Status Overview Card */}
-            <section style={cardStyle}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                <strong style={{ fontSize: 14.5 }}>主电脑连接状态总览</strong>
-                <span className="meta-line" style={{ fontSize: 12 }}>
+            <section className="card dl-card">
+              <div className="dl-between wrap">
+                <strong className="dl-card-title">主电脑连接状态总览</strong>
+                <span className="meta-line dl-meta">
                   <span>引擎文件：{status?.available ? "已就绪" : loading ? "检测中…" : status ? "未找到" : "暂无法检查"}</span>
                   <span className="meta-sep">·</span>
                   <span>互联端口：<span className="mono">{status?.proto_port ?? 47841}</span></span>
@@ -989,57 +851,56 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
               </div>
 
               {/* 3-Layer Clear Status Distinction */}
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10 }}>
+              <div className="dl-steps">
                 <div
-                  style={chipStyle(
+                  className={`dl-step ${
                     isRunning ? "ok" : isNeedsLogin || isStarting ? "warn" : status?.state === "error" ? "err" : "neutral"
-                  )}
+                  }`}
                 >
-                  <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>1. 网络引擎</span>
-                  <strong style={{ fontSize: 14.5 }}>
+                  <span className="dl-step-label">1. 网络引擎</span>
+                  <strong className="dl-card-title">
                     {loading ? "检测中…" : status ? getEngineStateLabel(status.state) : "状态未知"}
                   </strong>
                 </div>
 
-                <div style={chipStyle(peers.length > 0 ? "ok" : "neutral")}>
-                  <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>2. 设备发现</span>
-                  <strong style={{ fontSize: 14.5 }}>
+                <div className={`dl-step ${peers.length > 0 ? "ok" : "neutral"}`}>
+                  <span className="dl-step-label">2. 设备发现</span>
+                  <strong className="dl-card-title">
                     {peers.length > 0 ? `已发现 ${peers.length} 台设备` : "暂未发现设备"}
                   </strong>
                 </div>
 
-                <div style={chipStyle(grantedPeerCount > 0 ? "ok" : "warn")}>
-                  <span style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>3. 业务授权</span>
-                  <strong style={{ fontSize: 14.5 }}>
+                <div className={`dl-step ${grantedPeerCount > 0 ? "ok" : "warn"}`}>
+                  <span className="dl-step-label">3. 业务授权</span>
+                  <strong className="dl-card-title">
                     {grantedPeerCount > 0 ? `已授权 ${grantedPeerCount} 台设备` : "未授权设备"}
                   </strong>
                 </div>
               </div>
 
               {/* Desktop Identity */}
-              <div className="quote-box" style={{ display: "flex", flexWrap: "wrap", gap: "8px 24px", fontSize: 12.5 }}>
+              <div className="quote-box dl-facts">
                 <div>
-                  <span style={{ color: "var(--ink-secondary)" }}>主电脑名称：</span>
-                  <span className="mono" style={{ fontWeight: 600 }}>{status?.hostname || "edca-desktop"}</span>
+                  <span className="dl-ink-2">主电脑名称：</span>
+                  <span className="mono dl-strong">{status?.hostname || "edca-desktop"}</span>
                 </div>
                 <div>
-                  <span style={{ color: "var(--ink-secondary)" }}>私网 IP：</span>
-                  <span className="mono" style={{ fontWeight: 600 }}>
+                  <span className="dl-ink-2">私网 IP：</span>
+                  <span className="mono dl-strong">
                     {ips.length > 0 ? ips.join(", ") : "尚未分配"}
                   </span>
                 </div>
                 <div>
-                  <span style={{ color: "var(--ink-secondary)" }}>运行模式：</span>
+                  <span className="dl-ink-2">运行模式：</span>
                   <span className="mono">{status?.mode || "tsnet"}</span>
                 </div>
               </div>
 
               {/* Action Buttons */}
-              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+              <div className="dl-actions">
                 {!canStop ? (
                   <button
-                    className="btn btn-primary"
-                    style={{ height: 36, fontSize: 13 }}
+                    className="btn btn-primary dl-btn"
                     disabled={backendOutdated || !status?.available || busyAction !== null}
                     onClick={() => void handleAction("start")}
                   >
@@ -1048,8 +909,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                   </button>
                 ) : (
                   <button
-                    className="btn btn-danger"
-                    style={{ height: 36, fontSize: 13 }}
+                    className="btn btn-danger dl-btn"
                     disabled={backendOutdated || busyAction !== null}
                     onClick={() => void handleAction("stop")}
                   >
@@ -1059,8 +919,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                 )}
 
                 <button
-                  className="btn"
-                  style={{ height: 36, fontSize: 13 }}
+                  className="btn dl-btn"
                   disabled={backendOutdated || !status?.can_login || busyAction !== null}
                   onClick={() => void handleAction("login")}
                   title={status?.can_login ? "通过系统浏览器打开官方 Tailscale 授权页" : "当前无需或暂无可用授权地址"}
@@ -1072,22 +931,11 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
 
               {/* Auto-start Toggle */}
               <label
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  padding: "10px 12px",
-                  borderRadius: 9,
-                  border: "1px solid var(--border-hairline)",
-                  background: "var(--bg-app)",
-                  cursor: backendOutdated ? "not-allowed" : "pointer",
-                  opacity: backendOutdated ? 0.6 : 1,
-                }}
+                className={`dl-toggle ${backendOutdated ? "disabled" : ""}`}
               >
                 <div>
-                  <div style={{ fontSize: 13.5, fontWeight: 500 }}>随 EDCA 启动自动连接</div>
-                  <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                  <div className="dl-toggle-title">随 EDCA 启动自动连接</div>
+                  <div className="dl-muted">
                     默认关闭；开启后下次启动电脑端 EDCA 时会自动恢复内嵌网络引擎。
                   </div>
                 </div>
@@ -1096,22 +944,13 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                   checked={Boolean(status?.auto_start)}
                   disabled={!status || backendOutdated || busyAction !== null}
                   onChange={(e) => void handleToggleAutoStart(e.target.checked)}
-                  style={{ width: 17, height: 17, accentColor: "var(--accent)", flexShrink: 0 }}
+                  className="dl-checkbox lg"
                 />
               </label>
 
               {/* Explicit Scope Notice */}
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "flex-start",
-                  gap: 8,
-                  fontSize: 12.5,
-                  color: "var(--ink-secondary)",
-                  lineHeight: 1.6,
-                }}
-              >
-                <Shield size={15} color="var(--status-warn)" style={{ flexShrink: 0, marginTop: 2 }} />
+              <div className="dl-text dl-notice-row">
+                <Shield size={15} color="var(--status-warn)" className="dl-icon" />
                 <span>
                   手机或副电脑点击「测试连接」后，在下方找到<strong>最近 20 秒有请求</strong>的设备，核对私网 IP 后勾选所需权限（记忆库 / 群聊 / 远程 AI MCP）。同一设备上的系统 Tailscale 与 EDCA 内嵌引擎会显示为不同节点。
                 </span>
@@ -1119,21 +958,21 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
             </section>
 
             {/* Discovered Peers Card */}
-            <section style={cardStyle}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <strong style={{ fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 7 }}>
+            <section className="card dl-card">
+              <div className="dl-between">
+                <strong className="dl-card-title icon">
                   <Laptop size={16} color="var(--accent)" />
                   已发现设备（{peers.length}）
                 </strong>
-                <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>每 3 秒自动刷新</span>
+                <span className="dl-muted">每 3 秒自动刷新</span>
               </div>
 
               {peers.length === 0 ? (
-                <div style={{ fontSize: 13, color: "var(--ink-muted)", padding: "12px 0" }}>
+                <div className="dl-empty">
                   暂未发现私网设备。请先启动引擎并完成登录授权，再打开手机端或副电脑上的 EDCA 登录同一账号。
                 </div>
               ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div className="dl-list">
                   {peers.map((peer, idx) => {
                     const peerId = peer.id || "";
                     const active = peer.recent_request || peer.online;
@@ -1152,36 +991,20 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                     return (
                       <div
                         key={peerId || peer.dns_name || idx}
-                        style={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 10,
-                          padding: "12px 14px",
-                          borderRadius: 9,
-                          border: isGranted ? "1px solid var(--status-ok)" : "1px solid var(--border-hairline)",
-                          background: "var(--bg-app)",
-                        }}
+                        className={`dl-peer col ${isGranted ? "granted" : ""}`}
                       >
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                        <div className="dl-between wrap">
                           <div>
-                            <div style={{ fontWeight: 600, fontSize: 13.5, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                              {peer.recent_request && <strong style={{ color: "var(--status-ok)" }}>最近 20 秒有请求</strong>}
+                            <div className="dl-peer-name wrap">
+                              {peer.recent_request && <strong className="dl-ok">最近 20 秒有请求</strong>}
                               <span>{peer.hostname || peer.dns_name || "未命名设备"}</span>
                               <span
-                                style={{
-                                  fontSize: 11,
-                                  padding: "1px 8px",
-                                  borderRadius: 999,
-                                  border: `1px solid ${isGranted ? "var(--status-ok)" : "var(--border-hairline)"}`,
-                                  background: isGranted ? "var(--status-ok-bg)" : "var(--bg-panel)",
-                                  color: isGranted ? "var(--status-ok)" : "var(--ink-muted)",
-                                  fontWeight: 500,
-                                }}
+                                className={`dl-chip ${isGranted ? "ok" : ""}`}
                               >
                                 {isGranted ? `已授权：${peerScopes.map(formatScopeLabel).join(" / ")}` : "未授权"}
                               </span>
                             </div>
-                            <div className="mono" style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 2 }}>
+                            <div className="mono dl-mono">
                               {(peer.tailscale_ips && peer.tailscale_ips.length > 0
                                 ? peer.tailscale_ips[0]
                                 : peer.dns_name || "无 IP")}
@@ -1189,28 +1012,10 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                             </div>
                           </div>
                           <span
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 6,
-                              padding: "3px 10px",
-                              borderRadius: 999,
-                              fontSize: 12,
-                              fontWeight: 500,
-                              border: active
-                                ? "1px solid var(--status-ok)"
-                                : "1px solid var(--border-hairline)",
-                              background: active ? "var(--status-ok-bg)" : "var(--bg-panel)",
-                              color: active ? "var(--status-ok)" : "var(--ink-muted)",
-                            }}
+                            className={`dl-pill ${active ? "ok" : ""}`}
                           >
                             <span
-                              style={{
-                                width: 6,
-                                height: 6,
-                                borderRadius: "50%",
-                                background: "currentColor",
-                              }}
+                              className="dl-dot"
                             />
                             {peer.recent_request ? (isGranted ? "已授权" : "待授权") : peer.online ? "私网在线" : "未报告在线"}
                           </span>
@@ -1218,52 +1023,43 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
 
                         {/* Per-device independent business scope grants */}
                         <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 12,
-                            flexWrap: "wrap",
-                            paddingTop: 8,
-                            borderTop: "1px solid var(--border-hairline)",
-                          }}
+                          className="dl-between wrap"
                         >
-                          <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "center" }}>
-                            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: peerBusy ? "not-allowed" : "pointer" }}>
+                          <div className="dl-scopes-row">
+                            <label className={`dl-scope ${peerBusy ? "disabled" : ""}`}>
                               <input
                                 type="checkbox"
                                 checked={hasMemory}
                                 disabled={peerBusy}
                                 onChange={(e) => toggleScope("memory", e.target.checked)}
-                                style={{ width: 15, height: 15, accentColor: "var(--accent)" }}
+                                className="dl-checkbox"
                               />
                               <span>允许访问记忆库（含编辑和删除）</span>
                             </label>
-                            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: peerBusy ? "not-allowed" : "pointer" }}>
+                            <label className={`dl-scope ${peerBusy ? "disabled" : ""}`}>
                               <input
                                 type="checkbox"
                                 checked={hasChat}
                                 disabled={peerBusy}
                                 onChange={(e) => toggleScope("chat", e.target.checked)}
-                                style={{ width: 15, height: 15, accentColor: "var(--accent)" }}
+                                className="dl-checkbox"
                               />
                               <span>允许群聊协作（可调用电脑 Agent）</span>
                             </label>
-                            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: peerBusy ? "not-allowed" : "pointer" }}>
+                            <label className={`dl-scope ${peerBusy ? "disabled" : ""}`}>
                               <input
                                 type="checkbox"
                                 checked={hasMcp}
                                 disabled={peerBusy}
                                 onChange={(e) => toggleScope("mcp", e.target.checked)}
-                                style={{ width: 15, height: 15, accentColor: "var(--accent)" }}
+                                className="dl-checkbox"
                               />
                               <span>允许远程电脑 AI 接入（MCP 读写记忆库）</span>
                             </label>
                           </div>
                           {isGranted && (
                             <button
-                              className="btn btn-danger"
-                              style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+                              className="btn btn-danger btn-sm"
                               disabled={peerBusy}
                               onClick={() => void handleSetGrant(peerId, [])}
                             >
@@ -1279,7 +1075,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
             </section>
 
             {Object.keys(grants).filter((id) => !peers.some((p) => p.id === id)).map((id) => (
-              <section key={id} style={cardStyle}>
+              <section key={id} className="card dl-card">
                 <span>未发现的已授权设备 · {id} · {grants[id].map(formatScopeLabel).join(" / ")}</span>
                 <button className="btn btn-danger" disabled={busyAction !== null} onClick={() => void handleSetGrant(id, [])}>
                   撤销授权
@@ -1288,30 +1084,29 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
             ))}
 
             {/* Secondary PC Guide + Optional Portable Export */}
-            <section style={cardStyle}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                <strong style={{ fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 7 }}>
+            <section className="card dl-card">
+              <div className="dl-between wrap">
+                <strong className="dl-card-title icon">
                   <Monitor size={16} color="var(--accent)" />
                   另一台电脑如何接入本机？
                 </strong>
-                <span className="mono" style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                <span className="mono dl-muted">
                   本机地址：{primaryIPv4 ? `${primaryIPv4}:${status?.proto_port ?? 47841}` : "启动引擎后自动生成"}
                 </span>
               </div>
 
-              <div className="quote-box" style={{ fontSize: 13, lineHeight: 1.75 }}>
+              <div className="quote-box dl-quote">
                 <strong>方式 A（推荐）：另一台电脑同样从 GitHub 下载 EDCA Desktop</strong>
-                <ol style={{ margin: "6px 0 0", paddingLeft: 20, color: "var(--ink-secondary)" }}>
+                <ol className="dl-ol">
                   <li>在另一台电脑运行 EDCA Desktop（副电脑无需下载 BGE/UIE 大模型，标准 Python 即可启动），进入<strong>「设备互联」</strong>并切换为<strong>「副电脑（接入主电脑记忆库）」</strong>。</li>
                   <li>选择「内嵌 Tailscale」登录同一账号（或已装系统 Tailscale 时选「系统 Tailscale 直连」并填入 <span className="mono">{primaryIPv4 || "本机私网 IP"}</span>），点击「测试连接」。</li>
                   <li>回到本页勾选该副电脑的<strong>「允许远程电脑 AI 接入（MCP 读写记忆库）」</strong>（如需在副电脑界面浏览星海图谱可同时勾选「允许访问记忆库」），副电脑「连接」页接入的所有 AI 工具即可自动读写本机记忆库。</li>
                 </ol>
               </div>
 
-              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+              <div className="dl-actions">
                 <button
-                  className="btn"
-                  style={{ height: 34, fontSize: 12.5 }}
+                  className="btn dl-btn"
                   disabled={backendOutdated || !status?.available || busyAction !== null}
                   onClick={() => void handleExportClientKit()}
                 >
@@ -1320,8 +1115,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                 </button>
                 {exportedKit && (
                   <button
-                    className="btn"
-                    style={{ height: 34, fontSize: 12.5 }}
+                    className="btn dl-btn"
                     onClick={() => void edcaApi.fsOpen(exportedKit.zip_path, true)}
                   >
                     <FolderOpen size={14} />
@@ -1329,8 +1123,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                   </button>
                 )}
                 <button
-                  className="btn"
-                  style={{ height: 34, fontSize: 12.5 }}
+                  className="btn dl-btn"
                   onClick={() => setShowDirectSnippet((v) => !v)}
                 >
                   {showDirectSnippet ? "收起极简直连配置" : "查看极简直连 MCP 配置"}
@@ -1338,20 +1131,19 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
               </div>
 
               {exportedKit && (
-                <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                <div className="dl-muted">
                   已导出至：<span className="mono">{exportedKit.zip_path}</span>（已预置主电脑 <span className="mono">{exportedKit.target_host}:{exportedKit.proto_port}</span>）
                 </div>
               )}
 
               {showDirectSnippet && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                <div className="dl-list">
+                  <div className="dl-between">
+                    <span className="dl-muted">
                       若副机已装系统 Tailscale，也可直接在 MCP 配置中用 <span className="mono">--direct-host</span> 直连：
                     </span>
                     <button
-                      className="btn"
-                      style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+                      className="btn btn-sm"
                       onClick={() => {
                         void navigator.clipboard?.writeText(directSnippet);
                         setCopiedDirect(true);
@@ -1363,16 +1155,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                     </button>
                   </div>
                   <pre
-                    className="mono"
-                    style={{
-                      margin: 0,
-                      padding: "10px 12px",
-                      borderRadius: 9,
-                      border: "1px solid var(--border-hairline)",
-                      background: "var(--bg-app)",
-                      fontSize: 12,
-                      overflowX: "auto",
-                    }}
+                    className="mono dl-pre"
                   >
                     {directSnippet}
                   </pre>
@@ -1381,12 +1164,12 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
             </section>
 
             {/* Mobile Pairing Guide */}
-            <section style={cardStyle}>
-              <strong style={{ fontSize: 14.5, display: "inline-flex", alignItems: "center", gap: 7 }}>
+            <section className="card dl-card">
+              <strong className="dl-card-title icon">
                 <Smartphone size={16} color="var(--accent)" />
                 手机端配对指引
               </strong>
-              <ol style={{ margin: 0, paddingLeft: 20, fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.8 }}>
+              <ol className="dl-ol">
                 <li>在本页点击<strong>「启动设备互联」</strong>，状态变为「待登录授权」后点击<strong>「打开 Tailscale 登录授权」</strong>并在浏览器中完成授权。</li>
                 <li>打开手机端 EDCA，进入<strong>「设备互联」</strong>并选择「内嵌 Tailscale」，启动并登录同一账号。</li>
                 <li>在手机上选择这台电脑。在本页核对手机身份，按需开启记忆库和群聊权限，手机会自动刷新。</li>

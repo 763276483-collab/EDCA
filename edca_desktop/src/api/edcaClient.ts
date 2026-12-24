@@ -23,6 +23,7 @@ export interface Candidate {
 }
 
 export interface CuratorBatch {
+  space_id: string;
   handle: string;
   ttl_seconds: number;
   packet: {
@@ -275,30 +276,177 @@ let _baseUrl = "";
 let _token = "";
 
 export async function initEndpoint(): Promise<void> {
-  const w = window as unknown as { __EDCA_TOKEN__?: string };
-  if (typeof window !== "undefined" && window.location) {
+  const w = window as unknown as {
+    __EDCA_TOKEN__?: string;
+    __TAURI_INTERNALS__?: { invoke?: <T>(cmd: string) => Promise<T> };
+  };
+  if (typeof window === "undefined" || !window.location) return;
+  // Unified contract: daemon serves dist/ and injects window.__EDCA_TOKEN__ in memory.
+  if (w.__EDCA_TOKEN__) {
     _baseUrl = "";
-    if (w.__EDCA_TOKEN__) {
-      _token = w.__EDCA_TOKEN__;
+    _token = w.__EDCA_TOKEN__;
+    return;
+  }
+  const proto = window.location.protocol;
+  if (proto === "tauri:" || proto === "file:") {
+    // Do not fall back to a hardcoded port or plaintext env secret.
+    if (typeof w.__TAURI_INTERNALS__?.invoke === "function") {
+      const ep = await w.__TAURI_INTERNALS__.invoke<{ url?: string; token_ready?: boolean }>("get_core_endpoint");
+      if (ep?.url && /^http:\/\/127\.0\.0\.1:\d+$/.test(ep.url)) {
+        window.location.replace(`${ep.url}/`);
+        return;
+      }
     }
+    throw new Error("未检测到由本地 EDCA 后台托管的页面凭据，请通过专用启动入口打开。");
+  }
+  _baseUrl = "";
+}
+
+export interface SessionCandidate {
+  internal_session_id: string;
+  space_id: string;
+  connection_id: string;
+}
+
+export interface SessionTarget {
+  internal_session_id?: string | null;
+  session_id?: string | null;
+  space_id?: string | null;
+  connection_id?: string | null;
+}
+
+export interface SessionRecord {
+  internal_session_id?: string;
+  session_id: string;
+  space_id: string;
+  connection_id: string;
+  agent_type: string;
+  title: string;
+  excluded: number;
+  message_count?: number;
+  preview?: string;
+  updated_at: string;
+  deleted_at?: string | null;
+}
+
+export class EdcaApiError extends Error {
+  status: number;
+  code?: string;
+  candidates?: SessionCandidate[];
+  constructor(message: string, status: number, code?: string, candidates?: SessionCandidate[]) {
+    super(message);
+    this.name = "EdcaApiError";
+    this.status = status;
+    this.code = code;
+    this.candidates = candidates;
   }
 }
 
-async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+export function sessionRowKey(target: SessionTarget): string {
+  const isid = typeof target.internal_session_id === "string" ? target.internal_session_id.trim() : "";
+  if (isid) return isid;
+  return `${target.space_id || ""}\u001f${target.connection_id || ""}\u001f${target.session_id || ""}`;
+}
+
+export function canSafelyWriteSession(target: SessionTarget | null | undefined): boolean {
+  if (!target) return false;
+  const isid = typeof target.internal_session_id === "string" ? target.internal_session_id.trim() : "";
+  if (isid) {
+    return isid === target.internal_session_id && !isid.includes("/") && !isid.includes("\\") && !isid.includes("\u0000");
+  }
+  const sid = typeof target.session_id === "string" ? target.session_id : "";
+  const sp = typeof target.space_id === "string" ? target.space_id.trim() : "";
+  const cid = typeof target.connection_id === "string" ? target.connection_id.trim() : "";
+  if (!sid || sid !== sid.trim() || sid.includes("/") || sid.includes("\\") || sid.includes("\u0000")) {
+    return false;
+  }
+  return Boolean(sp && cid);
+}
+
+function resolveSessionRef(
+  target: string | SessionTarget,
+  opts: { requireScopeForLegacy?: boolean } = {}
+): { ref: string; space_id?: string; connection_id?: string; isInternal: boolean } {
+  if (typeof target === "string") {
+    const trimmed = target.trim();
+    if (!trimmed || target !== trimmed || trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("\u0000")) {
+      throw new EdcaApiError("无效或包含不安全字符的会话编号，已阻止请求。", 400, "invalid_session_route");
+    }
+    const isInternal = trimmed.startsWith("isess_");
+    if (!isInternal && opts.requireScopeForLegacy) {
+      throw new EdcaApiError("缺少内部会话编号或完整范围（空间与连接），已禁止写入操作。", 400, "unsafe_legacy_session_ref");
+    }
+    return { ref: trimmed, isInternal };
+  }
+  const rawIsid = typeof target.internal_session_id === "string" ? target.internal_session_id : "";
+  const space_id = typeof target.space_id === "string" && target.space_id.trim() ? target.space_id.trim() : undefined;
+  const connection_id =
+    typeof target.connection_id === "string" && target.connection_id.trim() ? target.connection_id.trim() : undefined;
+  if (rawIsid.trim()) {
+    if (rawIsid !== rawIsid.trim() || rawIsid.includes("/") || rawIsid.includes("\\") || rawIsid.includes("\u0000")) {
+      throw new EdcaApiError("无效的内部会话编号，已阻止请求。", 400, "invalid_session_route");
+    }
+    return { ref: rawIsid, space_id, connection_id, isInternal: true };
+  }
+  const rawSid = typeof target.session_id === "string" ? target.session_id : "";
+  if (!rawSid || rawSid !== rawSid.trim() || rawSid.includes("/") || rawSid.includes("\\") || rawSid.includes("\u0000")) {
+    throw new EdcaApiError("旧版会话编号无法安全放入请求路径，请升级后端后重试。", 400, "unsafe_legacy_session_ref");
+  }
+  if (opts.requireScopeForLegacy && (!space_id || !connection_id)) {
+    throw new EdcaApiError("旧版会话缺少空间或连接信息，已禁止写入操作。", 400, "unsafe_legacy_session_ref");
+  }
+  return { ref: rawSid, space_id, connection_id, isInternal: false };
+}
+
+function buildSessionPath(
+  ref: string,
+  suffix = "",
+  scope?: { space_id?: string; connection_id?: string }
+): string {
+  const base = `/api/sessions/${encodeURIComponent(ref)}${suffix}`;
+  const qs = new URLSearchParams();
+  if (scope?.space_id) qs.set("space_id", scope.space_id);
+  if (scope?.connection_id) qs.set("connection_id", scope.connection_id);
+  const s = qs.toString();
+  return s ? `${base}?${s}` : base;
+}
+
+async function req<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${_baseUrl}${path}`, {
     method,
     headers: { "Content-Type": "application/json", "X-EDCA-Token": _token },
     body: body ? JSON.stringify(body) : undefined,
+    signal,
   });
   if (!res.ok) {
     const detail = await res.json().catch(() => null);
     if (path.startsWith("/api/device-link/") && res.status === 404) {
-      throw new Error("unknown_device_link_action");
+      throw new EdcaApiError("unknown_device_link_action", res.status, "unknown_device_link_action");
     }
     if (path.startsWith("/api/curation/") && res.status === 404) {
-      throw new Error("请从设置中退出旧版后台服务，重新启动 EDCA。");
+      throw new EdcaApiError("请从设置中退出旧版后台服务，重新启动 EDCA。", res.status, "curation_not_found");
     }
-    throw new Error(detail?.error || `EDCA 核心请求失败 (${res.status})`);
+    const candidates: SessionCandidate[] | undefined = Array.isArray(detail?.candidates)
+      ? detail.candidates
+          .filter(
+            (c: any) =>
+              c &&
+              typeof c.internal_session_id === "string" &&
+              typeof c.space_id === "string" &&
+              typeof c.connection_id === "string"
+          )
+          .map((c: any) => ({
+            internal_session_id: c.internal_session_id,
+            space_id: c.space_id,
+            connection_id: c.connection_id,
+          }))
+      : undefined;
+    throw new EdcaApiError(
+      detail?.error || `EDCA 核心请求失败 (${res.status})`,
+      res.status,
+      detail?.code || detail?.error,
+      candidates
+    );
   }
   return (await res.json()) as T;
 }
@@ -325,8 +473,9 @@ export const edcaApi = {
   runCurator: (handle: string, port: number, model: string) =>
     req<{ result: string }>("POST", "/api/curation/run", { handle, port, model }),
   review: (handle: string, result: string) => req<Review>("POST", "/api/curation/review", { handle, result }),
-  saveReview: (handle: string, review_id: string, item_ids: string[]) =>
-    req<{ memory_ids: string[]; skipped: string[] }>("POST", "/api/curation/save", {
+  saveReview: (handle: string, review_id: string, item_ids: string[], expected_space_id: string) =>
+    req<{ memory_ids: string[]; skipped: string[]; space_id: string; space_name: string }>("POST", "/api/curation/save", {
+      expected_space_id,
       handle,
       review_id,
       item_ids,
@@ -416,15 +565,37 @@ export const edcaApi = {
       `/api/recuration/jobs/${job_id}/rollback`,
       batch_index !== undefined ? { batch_index } : {}
     ),
-  listSessions: (q = "", space = "all") =>
-    req<{ sessions: any[] }>(
+  listSessions: (q = "", space = "all", signal?: AbortSignal) =>
+    req<{ sessions: SessionRecord[] }>(
       "GET",
-      `/api/sessions?q=${encodeURIComponent(q)}${space === "all" ? "" : "&space=" + encodeURIComponent(space)}`
+      `/api/sessions?q=${encodeURIComponent(q)}${space === "all" ? "" : "&space=" + encodeURIComponent(space)}`,
+      undefined,
+      signal
     ),
-  getSessionMessages: (session_id: string) => req<{ messages: any[] }>("GET", `/api/sessions/${session_id}/messages`),
-  excludeSession: (session_id: string, excluded: boolean) =>
-    req<any>("POST", `/api/sessions/${session_id}/exclude`, { excluded }),
-  deleteSession: (session_id: string) => req<any>("DELETE", `/api/sessions/${session_id}`),
+  getSessionMessages: async (target: string | SessionTarget, signal?: AbortSignal) => {
+    const r = resolveSessionRef(target, { requireScopeForLegacy: false });
+    return req<{ messages: any[] }>(
+      "GET",
+      buildSessionPath(r.ref, "/messages", { space_id: r.space_id, connection_id: r.connection_id }),
+      undefined,
+      signal
+    );
+  },
+  excludeSession: async (target: string | SessionTarget, excluded: boolean) => {
+    const r = resolveSessionRef(target, { requireScopeForLegacy: true });
+    return req<any>("POST", buildSessionPath(r.ref, "/exclude"), {
+      excluded,
+      ...(r.space_id ? { space_id: r.space_id } : {}),
+      ...(r.connection_id ? { connection_id: r.connection_id } : {}),
+    });
+  },
+  deleteSession: async (target: string | SessionTarget) => {
+    const r = resolveSessionRef(target, { requireScopeForLegacy: true });
+    return req<any>(
+      "DELETE",
+      buildSessionPath(r.ref, "", { space_id: r.space_id, connection_id: r.connection_id })
+    );
+  },
   catalog: () => req<{ catalog: AgentCatalogSpec[]; connections: ConnectionRecord[] }>("GET", "/api/connections/catalog"),
   saveConnection: (payload: any) => req<any>("POST", "/api/connections", payload),
   pairingPrompt: (payload: any) =>
@@ -594,9 +765,24 @@ export const edcaApi = {
     content: string,
     target_member_id?: string,
     attachments?: GroupAttachment[],
-    opts?: { mode?: "dev" | "council" | "goal"; council_rounds?: number; max_steps?: number; budget_minutes?: number }
+    opts?: {
+      mode?: "dev" | "council" | "goal";
+      council_rounds?: number;
+      max_steps?: number;
+      budget_minutes?: number;
+      delivery_mode?: "queue" | "interject";
+    }
   ) =>
-    req<{ ok: boolean; run_id: string; message: GroupMessage }>("POST", `/api/groups/${group_id}/messages`, {
+    req<{
+      ok: boolean;
+      run_id?: string;
+      message?: GroupMessage;
+      queued?: boolean;
+      queued_followup?: boolean;
+      delivery_mode?: string;
+      queue_length?: number;
+      queued_messages?: QueuedGroupMessage[];
+    }>("POST", `/api/groups/${group_id}/messages`, {
       content,
       ...(target_member_id ? { target_member_id } : {}),
       ...(attachments && attachments.length > 0 ? { attachments } : {}),
@@ -604,11 +790,39 @@ export const edcaApi = {
       ...(opts?.council_rounds ? { council_rounds: opts.council_rounds } : {}),
       ...(opts?.max_steps ? { max_steps: opts.max_steps } : {}),
       ...(opts?.budget_minutes ? { budget_minutes: opts.budget_minutes } : {}),
+      ...(opts?.delivery_mode ? { delivery_mode: opts.delivery_mode } : {}),
     }),
+  groupDeleteQueuedMessage: (group_id: string, queue_id: string) =>
+    req<{ ok: boolean; queued_messages?: QueuedGroupMessage[]; error?: string }>(
+      "DELETE",
+      `/api/groups/${group_id}/queue/${queue_id}`
+    ),
+  groupPromoteQueuedMessage: (group_id: string, queue_id: string) =>
+    req<{ ok: boolean; run_id?: string; message?: GroupMessage; error?: string }>(
+      "POST",
+      `/api/groups/${group_id}/queue/${queue_id}/promote`,
+      {}
+    ),
+  groupClearQueuedMessages: (group_id: string) =>
+    req<{ ok: boolean; removed: number; queued_messages: QueuedGroupMessage[] }>(
+      "POST",
+      `/api/groups/${group_id}/queue/clear`,
+      {}
+    ),
   fsOpen: (path: string, reveal = false) =>
     req<{ ok: boolean; path?: string; error?: string }>("POST", "/api/fs/open", { path, reveal }),
   groupCancelRun: (group_id: string) => req<{ ok: boolean; cancelled: boolean }>("POST", `/api/groups/${group_id}/cancel`, {}),
   groupQuotas: () => req<{ quotas: AgentQuotaInfo[]; updated_at: string }>("GET", "/api/groups/quotas"),
+  usageReport: (params?: { year?: number; source?: UsageSourceKey; refresh?: boolean }) => {
+    const qs = new URLSearchParams();
+    if (params?.year) qs.set("year", String(params.year));
+    if (params?.source) qs.set("source", params.source);
+    if (params?.refresh) qs.set("refresh", "1");
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return req<UsageReport>("GET", `/api/usage/report${suffix}`);
+  },
+  usageRefresh: (payload?: { year?: number; source?: UsageSourceKey; rebuild?: boolean }) =>
+    req<UsageReport>("POST", "/api/usage/refresh", payload || {}),
   groupUpdatePolicy: (group_id: string, patch: Partial<GroupPolicy>) =>
     req<{ ok: boolean; policy: GroupPolicy }>("PATCH", `/api/groups/${group_id}/policy`, patch),
   groupCompactMember: (group_id: string, member_id: string) =>
@@ -636,9 +850,10 @@ export const edcaApi = {
     payload: {
       title?: string;
       prompt: string;
-      schedule_type: "daily" | "interval";
+      schedule_type: "daily" | "interval" | "once";
       daily_time?: string;
       interval_minutes?: number;
+      next_run_at?: string;
       target_member_id?: string;
       enabled?: boolean;
       advance_goals?: boolean;
@@ -647,7 +862,7 @@ export const edcaApi = {
   groupUpdateSchedule: (
     group_id: string,
     schedule_id: string,
-    patch: Partial<Pick<GroupSchedule, "title" | "prompt" | "schedule_type" | "daily_time" | "interval_minutes" | "target_member_id" | "enabled" | "advance_goals">>
+    patch: Partial<Pick<GroupSchedule, "title" | "prompt" | "schedule_type" | "daily_time" | "interval_minutes" | "next_run_at" | "target_member_id" | "enabled" | "advance_goals">>
   ) => req<{ ok: boolean; schedule?: GroupSchedule; error?: string }>("PATCH", `/api/groups/${group_id}/schedules/${schedule_id}`, patch),
   groupDeleteSchedule: (group_id: string, schedule_id: string) =>
     req<{ ok: boolean; schedule_id: string }>("DELETE", `/api/groups/${group_id}/schedules/${schedule_id}`),
@@ -801,6 +1016,109 @@ export interface GroupPolicy {
   watchdog_check_minutes?: number;
   full_access_confirmed: boolean;
   member_digests?: Record<string, string>;
+  quota_auto_wakeup?: boolean;
+  quota_wakeup_buffer_minutes?: number;
+  quota_fallback_wait_minutes?: number;
+}
+
+export type UsageSourceKey = "all" | "codex" | "antigravity" | "dsh";
+
+export interface UsageTotals {
+  total_tokens: number;
+  input_tokens: number;
+  cached_input_tokens: number;
+  cache_write_input_tokens: number;
+  output_tokens: number;
+  reasoning_output_tokens: number;
+  unsplit_tokens: number;
+  event_count: number;
+  active_days: number;
+  cost_usd: number;
+  cost_cny: number;
+  priced_tokens_ratio: number;
+}
+
+export interface UsageDailyPoint {
+  day: string;
+  tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  reasoning_tokens: number;
+  events: number;
+  cost_usd: number;
+  cost_cny: number;
+}
+
+export interface UsageModelRow {
+  model: string;
+  source: "codex" | "antigravity" | "dsh" | string;
+  source_label: string;
+  tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  reasoning_tokens: number;
+  events: number;
+  cost_usd: number;
+  cost_cny: number;
+}
+
+export interface UsageSourceSummary {
+  source: "codex" | "antigravity" | "dsh";
+  label: string;
+  tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  reasoning_tokens: number;
+  events: number;
+  active_days: number;
+  cost_usd: number;
+  cost_cny: number;
+  file_count: number;
+  available: boolean;
+}
+
+export interface UsageReport {
+  ok: boolean;
+  updated_at: string;
+  scan_stats: {
+    files_scanned?: number;
+    files_removed?: number;
+    files_total?: number;
+    scan_ms?: number;
+    by_source_files?: Record<string, number>;
+  };
+  available_years: number[];
+  year: number;
+  source: UsageSourceKey;
+  totals: UsageTotals;
+  daily: UsageDailyPoint[];
+  models: UsageModelRow[];
+  sources: UsageSourceSummary[];
+  dsh_account: {
+    available: boolean;
+    balance_cny?: number | null;
+    today_usage_cny?: number | null;
+    day_start_cny?: number | null;
+    date?: string;
+  };
+  dsh_split: {
+    available: boolean;
+    sessions?: number;
+    uncached_input_tokens?: number;
+    cache_read_tokens?: number;
+    cache_write_tokens?: number;
+    input_tokens?: number;
+    output_tokens?: number;
+    total_tokens?: number;
+    cache_hit_ratio?: number;
+  };
+  pricing_info: {
+    date: string;
+    note: string;
+  };
 }
 
 export interface AgentQuotaInfo {
@@ -811,6 +1129,9 @@ export interface AgentQuotaInfo {
   local_session_count: number;
   quota_available: boolean;
   quota_status: string;
+  quota_source?: string;
+  quota_stale?: boolean;
+  plan_type?: string;
   quota_rows?: Array<{ label: string; remaining: string; reset_at?: string }>;
 }
 
@@ -967,7 +1288,7 @@ export interface GroupSchedule {
   title: string;
   prompt: string;
   target_member_id: string;
-  schedule_type: "daily" | "interval";
+  schedule_type: "daily" | "interval" | "once";
   daily_time: string;
   interval_minutes: number;
   enabled: boolean;
@@ -1002,6 +1323,19 @@ export interface AgentGroupDetail {
   schedules?: GroupSchedule[];
   goals?: GroupGoal[];
   active_run: GroupActiveRun | null;
+  queued_messages?: QueuedGroupMessage[];
+}
+
+export interface QueuedGroupMessage {
+  queue_id: string;
+  content: string;
+  target_member_id?: string;
+  attachments?: GroupAttachment[];
+  mode?: "dev" | "council" | "goal" | string;
+  council_rounds?: number;
+  max_steps?: number;
+  budget_minutes?: number;
+  created_at: string;
 }
 
 export interface ExperienceSourceCatalogItem {

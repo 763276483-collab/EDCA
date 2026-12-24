@@ -114,7 +114,9 @@ class Gateway:
                     })
                 if path == "/api/agent/ingest":
                     allowed_keys = (
-                        "session_id", "space_id", "turn_key", "role", "text", "msg_version",
+                        "session_id", "space_id", "turn_key", "turn_key_source",
+                        "event_key", "event_key_source", "operation_id", "weak_identity",
+                        "role", "text", "msg_version",
                         "keywords", "category", "importance", "confidence", "entities", "curation_status",
                     )
                     clean = {k: body[k] for k in allowed_keys if k in body}
@@ -145,13 +147,42 @@ class Gateway:
         if "chat" in scopes:
             if method == "GET" and (
                 path == "/api/groups"
+                or path == "/api/groups/quotas"
+                or path == "/api/usage/report"
                 or re.fullmatch(r"/api/groups/grp_[\w-]+", path)
                 or re.fullmatch(r"/api/groups/grp_[\w-]+/(schedules|goals)", path)
             ):
                 return self.dispatch(method, path, parse_qs(url.query, max_num_fields=12), {})
+            if method == "POST" and path == "/api/usage/refresh":
+                clean_u = {k: body[k] for k in ("year", "source", "rebuild") if k in body}
+                return self.dispatch(method, path, {}, clean_u)
             if method == "POST" and re.fullmatch(r"/api/groups/grp_[\w-]+/(messages|cancel)", path):
-                allowed_msg_keys = ("content", "target_member_id", "mode", "council_rounds", "max_steps", "budget_minutes")
+                allowed_msg_keys = (
+                    "content",
+                    "target_member_id",
+                    "mode",
+                    "council_rounds",
+                    "max_steps",
+                    "budget_minutes",
+                    "delivery_mode",
+                )
                 return self.dispatch(method, path, {}, {k: body[k] for k in allowed_msg_keys if k in body})
+            if method == "PATCH" and re.fullmatch(r"/api/groups/grp_[\w-]+/wakeup-policy", path):
+                allowed_policy_keys = (
+                    "quota_auto_wakeup",
+                    "quota_wakeup_buffer_minutes",
+                    "quota_fallback_wait_minutes",
+                )
+                clean_p = {k: body[k] for k in allowed_policy_keys if k in body}
+                if not clean_p:
+                    return 400, {"error": "invalid_wakeup_policy"}
+                return self.dispatch(method, path, {}, clean_p)
+            if method == "POST" and re.fullmatch(r"/api/groups/grp_[\w-]+/queue/clear", path):
+                return self.dispatch(method, path, {}, {})
+            if method == "DELETE" and re.fullmatch(r"/api/groups/grp_[\w-]+/queue/gq_[\w-]+", path):
+                return self.dispatch(method, path, {}, {})
+            if method == "POST" and re.fullmatch(r"/api/groups/grp_[\w-]+/queue/gq_[\w-]+/promote", path):
+                return self.dispatch(method, path, {}, {})
             if method == "POST" and re.fullmatch(r"/api/groups/grp_[\w-]+/(schedules|goals)", path):
                 return self.dispatch(method, path, {}, body)
             if method in ("PATCH", "DELETE") and re.fullmatch(r"/api/groups/grp_[\w-]+/(schedules/gsched_[\w-]+|goals/ggoal_[\w-]+)", path):

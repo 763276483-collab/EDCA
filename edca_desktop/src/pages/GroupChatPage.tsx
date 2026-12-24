@@ -30,6 +30,7 @@ import {
   UserPlus,
   Users,
   X,
+  Zap,
 } from "lucide-react";
 import {
   AgentGroupDetail,
@@ -45,6 +46,7 @@ import {
   GroupTask,
   LocalAgentSession,
 } from "../api/edcaClient";
+import "../styles/pages-groupchat.css";
 
 interface GroupChatPageProps {
   spaces: Array<{ space_id: string; name: string }>;
@@ -155,18 +157,18 @@ const GroupAttachmentChip: React.FC<{
         <img
           src={thumbUrl}
           alt={att.name}
-          style={{ width: 64, height: 64, objectFit: "cover", borderRadius: 6, flexShrink: 0 }}
+          className="gc-s001"
         />
       ) : att.is_image ? (
-        <ImageIcon size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
+        <ImageIcon size={14} className="gc-s002" />
       ) : (
-        <FileText size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
+        <FileText size={14} className="gc-s002" />
       )}
       <span style={{ display: "flex", flexDirection: "column", minWidth: 0, paddingRight: att.is_image && thumbUrl ? 4 : 0 }}>
-        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: 500 }}>
+        <span className="gc-s003">
           {att.name}
         </span>
-        <span style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>{formatBytes(att.size)}</span>
+        <span className="gc-s004">{formatBytes(att.size)}</span>
       </span>
     </button>
   );
@@ -196,35 +198,13 @@ const RichMessageContent: React.FC<{
       out.push(
         <span
           key={`${keyPrefix}-p-${m.index}`}
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 4,
-            padding: "1px 6px",
-            margin: "1px 2px",
-            borderRadius: 6,
-            background: "var(--bg-elevated)",
-            border: "1px solid var(--border-strong)",
-            fontSize: "0.9em",
-            verticalAlign: "middle",
-          }}
+          className="gc-s005"
         >
           <button
             type="button"
             onClick={() => onOpenPath(raw, false)}
             title={`打开：${raw}`}
-            style={{
-              border: "none",
-              background: "transparent",
-              color: "var(--accent)",
-              padding: 0,
-              cursor: "pointer",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 3,
-              fontFamily: "var(--font-mono)",
-              fontSize: "inherit",
-            }}
+            className="gc-s006"
           >
             <ExternalLink size={11} />
             <span>{displayName}</span>
@@ -233,17 +213,7 @@ const RichMessageContent: React.FC<{
             type="button"
             onClick={() => onOpenPath(raw, true)}
             title={`在资源管理器中定位：${raw}`}
-            style={{
-              border: "none",
-              borderLeft: "1px solid var(--border-hairline)",
-              background: "transparent",
-              color: "var(--ink-secondary)",
-              padding: "0 0 0 4px",
-              cursor: "pointer",
-              display: "inline-flex",
-              alignItems: "center",
-              fontSize: "0.88em",
-            }}
+            className="gc-s007"
           >
             <FolderOpen size={11} />
           </button>
@@ -271,45 +241,22 @@ const RichMessageContent: React.FC<{
           return (
             <div
               key={`cb-${idx}`}
-              style={{
-                margin: "8px 0",
-                borderRadius: 10,
-                border: "1px solid var(--border-strong)",
-                background: "var(--bg-app)",
-                overflow: "hidden",
-              }}
+              className="gc-s008"
             >
               <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  padding: "4px 10px",
-                  borderBottom: "1px solid var(--border-hairline)",
-                  fontSize: 11,
-                  color: "var(--ink-muted)",
-                }}
+                className="gc-s009"
               >
-                <span style={{ fontFamily: "var(--font-mono)" }}>{lang || "code"}</span>
+                <span className="gc-s010">{lang || "code"}</span>
                 <button
                   type="button"
-                  className="btn btn-ghost"
-                  style={{ height: 20, padding: "0 6px", fontSize: 10.5 }}
+                  className="btn btn-ghost gc-s011"
                   onClick={() => onCopy(code, "已复制代码")}
-                >
+ >
                   <Copy size={10} /> 复制
                 </button>
               </div>
               <pre
-                style={{
-                  margin: 0,
-                  padding: "10px 12px",
-                  overflowX: "auto",
-                  fontFamily: "var(--font-mono)",
-                  fontSize: "0.9em",
-                  lineHeight: 1.5,
-                  whiteSpace: "pre",
-                }}
+                className="gc-s012"
               >
                 {code}
               </pre>
@@ -440,9 +387,10 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
   const [editingSchedule, setEditingSchedule] = useState<GroupSchedule | null>(null);
   const [schedTitle, setSchedTitle] = useState("");
   const [schedPrompt, setSchedPrompt] = useState("");
-  const [schedType, setSchedType] = useState<"daily" | "interval">("daily");
+  const [schedType, setSchedType] = useState<"daily" | "interval" | "once">("daily");
   const [schedDailyTime, setSchedDailyTime] = useState("09:00");
   const [schedIntervalMins, setSchedIntervalMins] = useState(180);
+  const [schedOnceAt, setSchedOnceAt] = useState("");
   const [schedTargetMemberId, setSchedTargetMemberId] = useState("");
   const [schedEnabled, setSchedEnabled] = useState(true);
   const [schedAdvanceGoals, setSchedAdvanceGoals] = useState(false);
@@ -508,6 +456,9 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
     setSchedType("daily");
     setSchedDailyTime("09:00");
     setSchedIntervalMins(180);
+    const soon = new Date(Date.now() + 60 * 60 * 1000);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    setSchedOnceAt(`${soon.getFullYear()}-${pad(soon.getMonth() + 1)}-${pad(soon.getDate())}T${pad(soon.getHours())}:${pad(soon.getMinutes())}`);
     setSchedTargetMemberId("");
     setSchedEnabled(true);
     setSchedAdvanceGoals(false);
@@ -518,9 +469,10 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
     setEditingSchedule(s);
     setSchedTitle(s.title);
     setSchedPrompt(s.prompt);
-    setSchedType(s.schedule_type === "daily" ? "daily" : "interval");
+    setSchedType(s.schedule_type === "daily" ? "daily" : s.schedule_type === "once" ? "once" : "interval");
     setSchedDailyTime(s.daily_time || "09:00");
     setSchedIntervalMins(s.interval_minutes || 180);
+    setSchedOnceAt(s.next_run_at ? s.next_run_at.slice(0, 16) : "");
     setSchedTargetMemberId(s.target_member_id || "");
     setSchedEnabled(Boolean(s.enabled));
     setSchedAdvanceGoals(Boolean(s.advance_goals));
@@ -539,6 +491,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
         schedule_type: schedType,
         daily_time: schedDailyTime || "09:00",
         interval_minutes: Math.max(5, Math.min(10080, Number(schedIntervalMins) || 180)),
+        ...(schedType === "once" && schedOnceAt ? { next_run_at: schedOnceAt } : {}),
         target_member_id: schedTargetMemberId,
         enabled: schedEnabled,
         advance_goals: schedAdvanceGoals,
@@ -1009,7 +962,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
     });
   }, []);
 
-  const handleSend = async () => {
+  const handleSend = async (deliveryMode: "queue" | "interject" = "queue") => {
     if (!detail || (!draft.trim() && pendingAttachments.length === 0) || sending || uploadingFiles) return;
     const text = draft.trim();
     const attsToSend: GroupAttachment[] = pendingAttachments.map(({ previewUrl: _p, ...rest }) => rest);
@@ -1017,7 +970,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
     setSending(true);
     setErrorMsg("");
     try {
-      await edcaApi.groupSendMessage(
+      const res = await edcaApi.groupSendMessage(
         detail.group.group_id,
         text,
         targetMemberId || undefined,
@@ -1027,6 +980,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
           council_rounds: councilRounds,
           max_steps: goalMaxSteps,
           budget_minutes: goalBudgetMins,
+          delivery_mode: deliveryMode,
         }
       );
       pendingAttachments.forEach((a) => {
@@ -1040,13 +994,52 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
       });
       setDraft("");
       setPendingAttachments([]);
-      if (midRun) flashToast("已追加到当前协作，Agent 将在下一步优先处理");
+      if (midRun) {
+        if (res.delivery_mode === "interject" || res.queued_followup) {
+          flashToast("已插话注入当前协作，Agent 将在下一步优先回应");
+        } else {
+          flashToast(`已加入待发送队列（共 ${res.queue_length ?? 1} 条），任务结束后自动发送`);
+        }
+      }
       await loadDetail(detail.group.group_id);
       await loadGroups(true);
     } catch (e: any) {
       setErrorMsg(e?.message || "发送失败");
     } finally {
       setSending(false);
+    }
+  };
+
+  const handlePromoteQueued = async (queueId: string) => {
+    if (!detail) return;
+    try {
+      await edcaApi.groupPromoteQueuedMessage(detail.group.group_id, queueId);
+      flashToast(isRunning ? "已转为插话，Agent 将在下一步优先处理" : "已立即发送");
+      await loadDetail(detail.group.group_id);
+      await loadGroups(true);
+    } catch (e: any) {
+      setErrorMsg(e?.message || "插话失败");
+    }
+  };
+
+  const handleDeleteQueued = async (queueId: string) => {
+    if (!detail) return;
+    try {
+      await edcaApi.groupDeleteQueuedMessage(detail.group.group_id, queueId);
+      await loadDetail(detail.group.group_id);
+    } catch (e: any) {
+      setErrorMsg(e?.message || "撤回失败");
+    }
+  };
+
+  const handleClearQueue = async () => {
+    if (!detail) return;
+    try {
+      await edcaApi.groupClearQueuedMessages(detail.group.group_id);
+      flashToast("已清空待发送队列");
+      await loadDetail(detail.group.group_id);
+    } catch (e: any) {
+      setErrorMsg(e?.message || "清空队列失败");
     }
   };
 
@@ -1075,7 +1068,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
   const installedCount = agents.filter((a) => a.installed).length;
 
   return (
-    <div style={{ flex: 1, display: "flex", minHeight: 0, overflow: "hidden", background: "var(--bg-app)", position: "relative" }}>
+    <div className="gc-root gc-s013">
       {/* Backdrop for overlay drawers on narrow windows */}
       {((isCompactLeft && leftDrawerOpen) || (isCompactRight && rightDrawerOpen)) && (
         <div
@@ -1083,12 +1076,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
             setLeftDrawerOpen(false);
             setRightDrawerOpen(false);
           }}
-          style={{
-            position: "absolute",
-            inset: 0,
-            background: "rgba(0, 0, 0, 0.45)",
-            zIndex: 35,
-          }}
+          className="gc-modal-backdrop gc-s014"
         />
       )}
 
@@ -1115,50 +1103,35 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
         }}
       >
         <div
-          style={{
-            padding: "14px 14px 12px",
-            borderBottom: "1px solid var(--border-hairline)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-          }}
+          className="gc-s015"
         >
           <div>
-            <div style={{ fontSize: 14, fontWeight: 650, display: "flex", alignItems: "center", gap: 6 }}>
-              <Users size={15} style={{ color: "var(--accent)" }} />
+            <div className="gc-s016">
+              <Users size={15} className="gc-s017" />
               Agent 协作群聊
             </div>
-            <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
+            <div className="gc-s018">
               本机已检测到 {installedCount}/3 款可调度 CLI
             </div>
           </div>
           <button
-            className="btn btn-primary"
-            style={{ height: 30, padding: "0 10px", fontSize: 12 }}
+            className="btn btn-primary gc-s019"
             onClick={() => {
               setNewSpaceId(spaces[0]?.space_id || "personal");
               setShowCreateModal(true);
             }}
-          >
+ >
             <Plus size={14} />
             建群
           </button>
         </div>
 
-        <div style={{ flex: 1, overflowY: "auto", padding: 10, display: "flex", flexDirection: "column", gap: 6 }}>
+        <div className="gc-s020">
           {loading ? (
-            <div style={{ padding: 14, fontSize: 12.5, color: "var(--ink-muted)" }}>加载群聊列表…</div>
+            <div className="gc-s021">加载群聊列表…</div>
           ) : groups.length === 0 ? (
             <div
-              style={{
-                padding: 16,
-                borderRadius: "var(--radius-md)",
-                border: "1px dashed var(--border-strong)",
-                fontSize: 12.5,
-                color: "var(--ink-secondary)",
-                lineHeight: 1.6,
-              }}
+              className="gc-s022"
             >
               还没有协作群聊。点击右上角「建群」，即可把 Codex、Antigravity、DeepSeek Harness 的特定聊天拉进同一个群分工写代码。
             </div>
@@ -1169,6 +1142,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               return (
                 <button
                   key={g.group_id}
+                  className="gc-sidebar-item"
                   onClick={() => setActiveGroupId(g.group_id)}
                   style={{
                     textAlign: "left",
@@ -1183,32 +1157,20 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                     gap: 4,
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                  <div className="gc-s023">
                     <span
-                      style={{
-                        fontSize: 13,
-                        fontWeight: 600,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
+                      className="gc-s024"
                     >
                       {g.name}
                     </span>
                     {running && (
                       <span
-                        style={{
-                          width: 8,
-                          height: 8,
-                          borderRadius: "50%",
-                          background: "var(--status-warn)",
-                          flexShrink: 0,
-                        }}
+                        className="gc-s025"
                         title="正在协作执行中"
                       />
                     )}
                   </div>
-                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)", display: "flex", gap: 8 }}>
+                  <div className="gc-s026">
                     <span>{g.member_count || 0} 成员</span>
                     <span>·</span>
                     <span>{g.access_mode === "read_only" ? "只读" : "读写代码"}</span>
@@ -1221,20 +1183,12 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
 
         {/* Agent CLI status footer */}
         <div
-          style={{
-            padding: "10px 12px",
-            borderTop: "1px solid var(--border-hairline)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 5,
-            fontSize: 11.5,
-          }}
+          className="gc-s027"
         >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--ink-muted)" }}>
+          <div className="gc-s028">
             <span>可拉入的本机 Agent</span>
             <button
-              className="btn btn-ghost"
-              style={{ height: 22, padding: "0 5px", fontSize: 11 }}
+              className="btn btn-ghost gc-s029"
               onClick={async () => {
                 const [res, qRes] = await Promise.all([
                   edcaApi.groupProbeAgents(true),
@@ -1245,64 +1199,77 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                 flashToast("已刷新本机 Agent 与订阅额度");
               }}
               title="重新检测本机 CLI"
-            >
+ >
               <RefreshCw size={11} />
             </button>
           </div>
           {agents.map((a) => {
             const q = quotas.find((x) => x.agent_type === a.agent_type);
             return (
-              <div key={a.agent_type} style={{ display: "flex", flexDirection: "column", gap: 1 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                  <span style={{ color: "var(--ink-secondary)" }}>{a.display_name}</span>
+              <div key={a.agent_type} className="gc-s030">
+                <div className="gc-s023">
+                  <span className="gc-s031">
+                    <span>{a.display_name}</span>
+                    {a.installed && q?.plan_type && (
+                      <span
+                        className="gc-s032"
+                      >
+                        {q.plan_type}
+                      </span>
+                    )}
+                  </span>
                   <span style={{ color: a.installed ? "var(--status-ok)" : "var(--ink-muted)", fontSize: 11 }}>
                     {a.installed ? "已就绪" : "未检测到 CLI"}
                   </span>
                 </div>
                 {a.installed && q && (
                   q.quota_available && q.quota_rows && q.quota_rows.length > 0 ? (
-                    <div
-                      style={{
-                        display: "grid",
-                        gridTemplateColumns: "1fr 1fr",
-                        gap: 4,
-                        marginTop: 3,
-                        marginBottom: 4,
-                      }}
-                    >
-                      {q.quota_rows.map((row, idx) => {
-                        const pct = parseInt(row.remaining, 10);
-                        const color =
-                          Number.isFinite(pct) && pct <= 20
-                            ? "var(--status-err)"
-                            : Number.isFinite(pct) && pct <= 50
-                            ? "var(--status-warn)"
-                            : "var(--accent)";
-                        return (
-                          <div
-                            key={idx}
-                            title={row.reset_at ? `重置时间：${row.reset_at}` : row.label}
-                            style={{
-                              padding: "2px 6px",
-                              borderRadius: 6,
-                              background: "var(--bg-app)",
-                              border: "1px solid var(--border-hairline)",
-                              fontSize: 10,
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                              gap: 4,
-                            }}
-                          >
-                            <span style={{ color: "var(--ink-muted)", whiteSpace: "nowrap" }}>{row.label}</span>
-                            <strong style={{ color, fontWeight: 600 }}>{row.remaining}</strong>
-                          </div>
-                        );
-                      })}
-                    </div>
+                    <>
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "1fr 1fr",
+                          gap: 4,
+                          marginTop: 3,
+                          marginBottom: q.quota_stale ? 2 : 4,
+                          opacity: q.quota_stale ? 0.72 : 1,
+                        }}
+                      >
+                        {q.quota_rows.map((row, idx) => {
+                          const pct = parseInt(row.remaining, 10);
+                          const color =
+                            Number.isFinite(pct) && pct <= 20
+                              ? "var(--status-err)"
+                              : Number.isFinite(pct) && pct <= 50
+                              ? "var(--status-warn)"
+                              : "var(--accent)";
+                          const tipParts = [row.label];
+                          if (q.quota_source) tipParts.push(q.quota_source);
+                          if (row.reset_at) tipParts.push(`重置时间：${row.reset_at}`);
+                          return (
+                            <div
+                              key={idx}
+                              title={tipParts.join(" · ")}
+                              className="gc-s033"
+                            >
+                              <span className="gc-s034">{row.label}</span>
+                              <strong style={{ color, fontWeight: 600 }}>{row.remaining}</strong>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      {q.quota_stale && q.quota_source && (
+                        <div
+                          className="gc-s035"
+                          title={q.quota_status}
+                        >
+                          {q.quota_source}
+                        </div>
+                      )}
+                    </>
                   ) : (
                     <div
-                      style={{ fontSize: 10.5, color: "var(--ink-muted)", display: "flex", alignItems: "center", gap: 4 }}
+                      className="gc-s036"
                       title={q.quota_status}
                     >
                       <Gauge size={10} />
@@ -1318,15 +1285,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
 
       {/* CENTER COLUMN: Chat Stream & Composer */}
       <main
-        style={{
-          flex: 1,
-          display: "flex",
-          flexDirection: "column",
-          minWidth: 0,
-          minHeight: 0,
-          overflow: "hidden",
-          position: "relative",
-        }}
+        className="gc-s037"
         onDragEnter={(e) => {
           if (!detail) return;
           e.preventDefault();
@@ -1360,54 +1319,26 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
         {/* Drag-and-drop overlay */}
         {dragActive && detail && (
           <div
-            style={{
-              position: "absolute",
-              inset: 10,
-              zIndex: 30,
-              borderRadius: 14,
-              border: "2px dashed var(--accent)",
-              background: "rgba(7, 16, 24, 0.82)",
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 10,
-              color: "var(--accent)",
-              pointerEvents: "none",
-            }}
+            className="gc-s038"
           >
             <Paperclip size={32} />
-            <div style={{ fontSize: 15, fontWeight: 600 }}>松开即可添加图片或文件到本条群聊消息</div>
-            <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>支持多选图片、代码、文档（单个最大 15 MB）</div>
+            <div className="gc-s039">松开即可添加图片或文件到本条群聊消息</div>
+            <div className="gc-s040">支持多选图片、代码、文档（单个最大 15 MB）</div>
           </div>
         )}
         {errorMsg && (
           <div
-            style={{
-              padding: "8px 14px",
-              background: "var(--status-err-bg)",
-              color: "var(--status-err)",
-              fontSize: 12.5,
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-            }}
+            className="gc-s041"
           >
             <span>{errorMsg}</span>
-            <button className="btn btn-ghost" style={{ height: 22, padding: "0 6px" }} onClick={() => setErrorMsg("")}>
+            <button className="btn btn-ghost gc-s042"  onClick={() => setErrorMsg("")}>
               <X size={13} />
             </button>
           </div>
         )}
         {toast && (
           <div
-            style={{
-              padding: "7px 14px",
-              background: "var(--accent-soft)",
-              color: "var(--accent)",
-              fontSize: 12.5,
-              fontWeight: 500,
-            }}
+            className="gc-s043"
           >
             {toast}
           </div>
@@ -1415,27 +1346,17 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
 
         {!detail ? (
           <div
-            style={{
-              flex: 1,
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 12,
-              padding: 32,
-              textAlign: "center",
-            }}
+            className="gc-s044"
           >
-            <Users size={38} style={{ color: "var(--accent)", opacity: 0.85 }} />
-            <div style={{ fontSize: 17, fontWeight: 650 }}>把多个 Agent 的具体聊天拉进同一个群协作</div>
-            <div style={{ fontSize: 13, color: "var(--ink-secondary)", maxWidth: 460, lineHeight: 1.65 }}>
+            <Users size={38} className="gc-s045" />
+            <div className="gc-s046">把多个 Agent 的具体聊天拉进同一个群协作</div>
+            <div className="gc-s047">
               支持从 <strong>Codex</strong>、<strong>Antigravity</strong>、<strong>DeepSeek Harness</strong> 中挑选某个已有聊天（或新建会话），指定 1 个<strong>主 Agent</strong> 负责拆解任务与验收，其余作为<strong>子 Agent</strong> 并行分工读写代码。
             </div>
             <button
-              className="btn btn-primary"
-              style={{ height: 36, padding: "0 16px", fontSize: 13 }}
+              className="btn btn-primary gc-s048"
               onClick={() => setShowCreateModal(true)}
-            >
+ >
               <MessageSquarePlus size={15} />
               新建第一个协作群聊
             </button>
@@ -1444,39 +1365,22 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
           <>
             {/* Group Header */}
             <div
-              style={{
-                padding: "10px 14px",
-                borderBottom: "1px solid var(--border-hairline)",
-                background: "var(--bg-panel)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                flexWrap: "wrap",
-                gap: 8,
-                minWidth: 0,
-              }}
+              className="gc-s049"
             >
-              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: "1 1 220px" }}>
+              <div className="gc-s050">
                 {isCompactLeft && (
                   <button
-                    className="btn btn-ghost"
-                    style={{ height: 28, padding: "0 7px", flexShrink: 0 }}
+                    className="btn btn-ghost gc-s051"
                     title="展开群聊列表"
                     onClick={() => setLeftDrawerOpen(true)}
-                  >
+ >
                     <PanelLeftOpen size={14} />
                   </button>
                 )}
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                <div className="gc-s052">
+                  <div className="gc-s053">
                     <strong
-                      style={{
-                        fontSize: 15,
-                        whiteSpace: "nowrap",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        maxWidth: "100%",
-                      }}
+                      className="gc-s054"
                     >
                       {detail.group.name}
                     </strong>
@@ -1517,94 +1421,65 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                         ? "完全权限"
                         : "工作区读写"}
                     </span>
-                    <span style={{ fontSize: 11.5, color: "var(--ink-muted)", whiteSpace: "nowrap", flexShrink: 0 }}>
+                    <span className="gc-s055">
                       最多 {detail.group.max_rounds} 轮分工
                     </span>
                   </div>
                   <div
-                    style={{
-                      fontSize: 11.5,
-                      color: "var(--ink-muted)",
-                      marginTop: 2,
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 5,
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
+                    className="gc-s056"
                     title={detail.group.workspace_dir}
                   >
-                    <FolderOpen size={12} style={{ flexShrink: 0 }} />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                    <FolderOpen size={12} className="gc-s057" />
+                    <span className="gc-s058">
                       {detail.group.workspace_dir || "默认工作目录"}
                     </span>
                   </div>
                 </div>
               </div>
 
-              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
+              <div className="gc-s059">
                 {/* Adjustable Font Size Control */}
                 <div
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    border: "1px solid var(--border-hairline)",
-                    borderRadius: 8,
-                    background: "var(--bg-elevated)",
-                    height: 30,
-                    overflow: "hidden",
-                  }}
+                  className="gc-s060"
                   title="调节群聊字体大小"
                 >
                   <button
                     type="button"
-                    className="btn btn-ghost"
-                    style={{ height: 28, padding: "0 7px", fontSize: 11.5, border: "none", borderRadius: 0 }}
+                    className="btn btn-ghost gc-s061"
                     onClick={() => adjustFontSize(-1)}
                     disabled={chatFontSize <= 8}
                     title="缩小字体"
-                  >
+ >
                     A-
                   </button>
                   <span
-                    style={{
-                      fontSize: 11,
-                      color: "var(--ink-secondary)",
-                      padding: "0 4px",
-                      minWidth: 32,
-                      textAlign: "center",
-                      whiteSpace: "nowrap",
-                    }}
+                    className="gc-s062"
                   >
                     {chatFontSize}px
                   </span>
                   <button
                     type="button"
-                    className="btn btn-ghost"
-                    style={{ height: 28, padding: "0 7px", fontSize: 11.5, border: "none", borderRadius: 0 }}
+                    className="btn btn-ghost gc-s061"
                     onClick={() => adjustFontSize(1)}
                     disabled={chatFontSize >= 22}
                     title="放大字体"
-                  >
+ >
                     A+
                   </button>
                 </div>
 
                 {isRunning && (
                   <button
-                    className="btn btn-danger"
-                    style={{ height: 30, fontSize: 12, padding: "0 10px", whiteSpace: "nowrap" }}
+                    className="btn btn-danger gc-s063"
                     onClick={handleCancel}
-                  >
+ >
                     <Square size={12} />
                     停止协作
                   </button>
                 )}
                 {!isRunning && detail.members.length > 0 && (
                   <button
-                    className="btn"
-                    style={{ height: 30, fontSize: 12, padding: "0 10px", whiteSpace: "nowrap" }}
+                    className="btn gc-s063"
                     title="选一个 Agent 总结群聊内容到记忆库，并可同时切换其他 AI 当新领导"
                     onClick={() => {
                       const lead = detail.members.find((m) => m.role === "lead") || detail.members[0];
@@ -1612,14 +1487,13 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                       setHandoffNewLeadId("");
                       setShowHandoffModal(true);
                     }}
-                  >
+ >
                     <BookmarkPlus size={13} />
                     总结交接
                   </button>
                 )}
                 <button
-                  className="btn"
-                  style={{ height: 30, fontSize: 12, padding: "0 10px", whiteSpace: "nowrap" }}
+                  className="btn gc-s063"
                   onClick={() => {
                     const p = detail.group.policy;
                     setEditGroupName(detail.group.name);
@@ -1633,13 +1507,12 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                     setEditTimeoutMinutes(Number(p?.agent_timeout_minutes || 240));
                     setShowGroupSettings(true);
                   }}
-                >
+ >
                   <Settings2 size={13} />
                   群设置
                 </button>
                 <button
-                  className="btn btn-ghost"
-                  style={{ height: 30, padding: "0 8px" }}
+                  className="btn btn-ghost gc-s064"
                   title="导出本群聊天记录为 Markdown"
                   onClick={() => {
                     const mdLines = [
@@ -1665,22 +1538,20 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                     URL.revokeObjectURL(url);
                     flashToast("已导出 Markdown 聊天记录");
                   }}
-                >
+ >
                   <Download size={14} />
                 </button>
                 {isCompactRight && (
                   <button
-                    className="btn"
-                    style={{ height: 30, fontSize: 12, padding: "0 10px", whiteSpace: "nowrap" }}
+                    className="btn gc-s063"
                     onClick={() => setRightDrawerOpen(true)}
-                  >
+ >
                     <PanelRightOpen size={13} />
                     成员({detail.members.length})
                   </button>
                 )}
                 <button
-                  className="btn btn-ghost"
-                  style={{ height: 30, padding: "0 8px", color: "var(--status-err)" }}
+                  className="btn btn-ghost gc-s065"
                   title="删除该群聊"
                   onClick={async () => {
                     if (!window.confirm(`确定删除群聊「${detail.group.name}」及其聊天记录吗？`)) return;
@@ -1688,7 +1559,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                     await loadGroups(false);
                     flashToast("已删除群聊");
                   }}
-                >
+ >
                   <Trash2 size={14} />
                 </button>
               </div>
@@ -1704,67 +1575,24 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               if (goals.length === 0 && !goalsExpanded && workMode !== "goal") return null;
               return (
                 <div
-                  style={{
-                    borderBottom: "1px solid var(--border-hairline)",
-                    background: "linear-gradient(180deg, rgba(14, 20, 32, 0.96), rgba(10, 14, 23, 0.92))",
-                    width: "100%",
-                    boxSizing: "border-box",
-                  }}
+                  className="gc-s066"
                 >
                   <div
-                    style={{
-                      padding: "8px 16px",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      fontSize: 12,
-                      minWidth: 0,
-                    }}
+                    className="gc-s067"
                   >
                     <button
                       type="button"
                       onClick={() => setGoalsExpanded((v) => !v)}
-                      style={{
-                        border: "none",
-                        background: "transparent",
-                        color: "var(--ink-primary)",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 8,
-                        cursor: "pointer",
-                        padding: 0,
-                        minWidth: 0,
-                        flex: 1,
-                        textAlign: "left",
-                      }}
+                      className="gc-s068"
                     >
                       <span
-                        className="mono"
-                        style={{
-                          padding: "2px 8px",
-                          borderRadius: 999,
-                          background: "var(--accent-soft)",
-                          border: "1px solid rgba(94, 234, 212, 0.28)",
-                          color: "var(--accent)",
-                          fontWeight: 600,
-                          fontSize: 11,
-                          flexShrink: 0,
-                        }}
-                      >
+                        className="mono gc-s069"
+ >
                         长期目标 {doneCount}/{goals.length}
                       </span>
                       {goals.length > 0 && (
                         <span
-                          style={{
-                            width: 48,
-                            height: 5,
-                            borderRadius: 999,
-                            background: "var(--bg-subtle)",
-                            overflow: "hidden",
-                            flexShrink: 0,
-                            display: "inline-block",
-                          }}
+                          className="gc-s070"
                         >
                           <span
                             style={{
@@ -1779,20 +1607,19 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                         </span>
                       )}
                       {blockedCount > 0 && (
-                        <span style={{ color: "var(--status-warn)", fontSize: 11, flexShrink: 0 }}>
+                        <span className="gc-s071">
                           · {blockedCount} 项待拍板
                         </span>
                       )}
-                      <span style={{ color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
+                      <span className="gc-s072">
                         {currentGoal ? `当前：${currentGoal.title}` : goals.length > 0 ? "全部目标已完成" : "添加跨轮次持久化目标，支持定时自动接力"}
                       </span>
                     </button>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                    <div className="gc-s073">
                       {goals.some((g) => g.status === "todo" || g.status === "in_progress") && !detail.active_run && (
                         <button
                           type="button"
-                          className="btn btn-primary"
-                          style={{ height: 26, padding: "0 10px", fontSize: 11.5 }}
+                          className="btn btn-primary gc-s074"
                           onClick={async () => {
                             setWorkMode("goal");
                             await edcaApi.groupSendMessage(
@@ -1804,60 +1631,49 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                             );
                             await loadDetail(detail.group.group_id);
                           }}
-                        >
+ >
                           <Play size={11} /> 推进目标
                         </button>
                       )}
                       <button
                         type="button"
-                        className="btn btn-ghost"
-                        style={{ height: 26, padding: "0 9px", fontSize: 11.5 }}
+                        className="btn btn-ghost gc-s075"
                         onClick={() => setGoalsExpanded((v) => !v)}
-                      >
+ >
                         {goalsExpanded ? "收起清单" : "展开清单"}
                       </button>
                     </div>
                   </div>
                   {goalsExpanded && (
                     <div
-                      style={{
-                        padding: "10px 16px 12px",
-                        borderTop: "1px solid var(--border-hairline)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 10,
-                        background: "rgba(7, 10, 17, 0.55)",
-                      }}
+                      className="gc-s076"
                     >
-                      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", minWidth: 0 }}>
+                      <div className="gc-s077">
                         <input
-                          className="search-input"
-                          style={{ flex: "2 1 200px", minWidth: 0, height: 32, fontSize: 12.5, padding: "0 11px" }}
+                          className="search-input gc-s078"
                           placeholder="新增长期目标（如：补齐回归测试并修复边界问题）"
                           value={newGoalTitle}
                           onChange={(e) => setNewGoalTitle(e.target.value)}
                           onKeyDown={(e) => { if (e.key === "Enter") void handleAddGoal(); }}
-                        />
+ />
                         <input
-                          className="search-input"
-                          style={{ flex: "1 1 150px", minWidth: 0, height: 32, fontSize: 12.5, padding: "0 11px" }}
+                          className="search-input gc-s079"
                           placeholder="可选：验收标准"
                           value={newGoalAcceptance}
                           onChange={(e) => setNewGoalAcceptance(e.target.value)}
                           onKeyDown={(e) => { if (e.key === "Enter") void handleAddGoal(); }}
-                        />
+ />
                         <button
                           type="button"
-                          className="btn btn-primary"
-                          style={{ height: 32, padding: "0 12px", fontSize: 12, flexShrink: 0 }}
+                          className="btn btn-primary gc-s080"
                           disabled={addingGoal || !newGoalTitle.trim()}
                           onClick={() => void handleAddGoal()}
-                        >
+ >
                           <Plus size={13} /> 添加
                         </button>
                       </div>
                       {goals.length > 0 && (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 200, overflowY: "auto" }}>
+                        <div className="gc-s081">
                           {goals.map((g, idx) => {
                             const gm = GOAL_STATUS_META[g.status] || GOAL_STATUS_META.todo;
                             return (
@@ -1874,9 +1690,9 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                                   border: `1px solid ${g.status === "in_progress" ? "rgba(94, 234, 212, 0.3)" : g.status === "blocked" ? "rgba(251, 191, 36, 0.35)" : "var(--border-hairline)"}`,
                                 }}
                               >
-                                <div style={{ minWidth: 0, flex: 1 }}>
-                                  <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-                                    <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>#{idx + 1}</span>
+                                <div className="gc-s052">
+                                  <div className="gc-s053">
+                                    <span className="mono gc-s082" >#{idx + 1}</span>
                                     <button
                                       type="button"
                                       onClick={() => void handleCycleGoalStatus(g)}
@@ -1906,19 +1722,18 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                                     </span>
                                   </div>
                                   {g.acceptance && (
-                                    <div style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 3 }}>验收：{g.acceptance}</div>
+                                    <div className="gc-s083">验收：{g.acceptance}</div>
                                   )}
                                   {g.progress_note && (
-                                    <div style={{ fontSize: 11, color: "var(--ink-secondary)", marginTop: 3 }}>{g.progress_note.slice(0, 140)}</div>
+                                    <div className="gc-s084">{g.progress_note.slice(0, 140)}</div>
                                   )}
                                 </div>
                                 <button
                                   type="button"
-                                  className="btn btn-ghost"
-                                  style={{ height: 24, padding: "0 6px", color: "var(--status-err)", flexShrink: 0 }}
+                                  className="btn btn-ghost gc-s085"
                                   onClick={() => void handleDeleteGoal(g)}
                                   title="删除目标"
-                                >
+ >
                                   <Trash2 size={12} />
                                 </button>
                               </div>
@@ -1935,22 +1750,10 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
             {/* Active run live banner with elapsed time, follow-ups & collapsible logs */}
             {detail.active_run && (
               <div
-                style={{
-                  background: "var(--status-warn-bg)",
-                  borderBottom: "1px solid var(--border-hairline)",
-                  color: "var(--status-warn)",
-                  fontSize: 12,
-                }}
+                className="gc-s086"
               >
                 <div
-                  style={{
-                    padding: "8px 14px",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 10,
-                    flexWrap: "wrap",
-                  }}
+                  className="gc-s087"
                 >
                   <span>
                     第 {detail.active_run.round_index} 轮 · {PHASE_LABELS[detail.active_run.phase] || "协作执行中…"}
@@ -1961,35 +1764,23 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                     {(detail.active_run.followup_count || 0) > 0 &&
                       ` · 已追加 ${detail.active_run.followup_count} 条`}
                   </span>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div className="gc-s088">
                     <button
                       type="button"
-                      className="btn btn-ghost"
-                      style={{ height: 22, padding: "0 7px", fontSize: 11, color: "var(--status-warn)" }}
+                      className="btn btn-ghost gc-s089"
                       onClick={() => setShowRunLogs((v) => !v)}
-                    >
+ >
                       {showRunLogs ? "收起日志" : `执行日志 (${detail.active_run.logs?.length || 0})`}
                     </button>
                   </div>
                 </div>
                 {showRunLogs && (detail.active_run.logs?.length || 0) > 0 && (
                   <div
-                    style={{
-                      padding: "6px 14px 10px",
-                      borderTop: "1px dashed rgba(251, 191, 36, 0.25)",
-                      maxHeight: 130,
-                      overflowY: "auto",
-                      fontFamily: "var(--font-mono)",
-                      fontSize: 11,
-                      color: "var(--ink-secondary)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 2,
-                    }}
+                    className="gc-s090"
                   >
                     {detail.active_run.logs!.map((lg, idx) => (
                       <div key={idx}>
-                        <span style={{ color: "var(--ink-muted)" }}>[{lg.time}]</span> {lg.text}
+                        <span className="gc-s091">[{lg.time}]</span> {lg.text}
                       </div>
                     ))}
                   </div>
@@ -1999,25 +1790,11 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
 
             {/* Message Feed */}
             <div
-              style={{
-                flex: 1,
-                overflowY: "auto",
-                padding: "16px 18px",
-                display: "flex",
-                flexDirection: "column",
-                gap: 14,
-              }}
+              className="gc-s092"
             >
               {detail.messages.length === 0 ? (
                 <div
-                  style={{
-                    margin: "auto",
-                    maxWidth: 480,
-                    textAlign: "center",
-                    color: "var(--ink-secondary)",
-                    fontSize: 13,
-                    lineHeight: 1.7,
-                  }}
+                  className="gc-s093"
                 >
                   {detail.members.length === 0 ? (
                     <>
@@ -2035,14 +1812,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                     return (
                       <div
                         key={m.message_id}
-                        style={{
-                          alignSelf: "center",
-                          fontSize: 12,
-                          color: "var(--ink-muted)",
-                          background: "var(--bg-subtle)",
-                          padding: "4px 12px",
-                          borderRadius: 99,
-                        }}
+                        className="gc-s094"
                       >
                         <RichMessageContent
                           content={m.content}
@@ -2087,7 +1857,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                           flexWrap: "wrap",
                         }}
                       >
-                        <strong style={{ color: "var(--ink-primary)" }}>{m.sender_name}</strong>
+                        <strong className="gc-s095">{m.sender_name}</strong>
                         {m.role_badge && (
                           <span
                             style={{
@@ -2119,17 +1889,18 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                           </span>
                         )}
                         {m.meta?.task_title && (
-                          <span style={{ fontSize: 11, color: "var(--accent)" }}>任务：{m.meta.task_title}</span>
+                          <span className="gc-s096">任务：{m.meta.task_title}</span>
                         )}
                         {m.meta?.session_id && (
-                          <span style={{ fontSize: 10.5, fontFamily: "var(--font-mono)", color: "var(--ink-muted)" }}>
+                          <span className="gc-s097">
                             #{String(m.meta.session_id).slice(0, 8)}
                           </span>
                         )}
-                        <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>{m.created_at.slice(11, 19)}</span>
+                        <span className="gc-s082">{m.created_at.slice(11, 19)}</span>
                       </div>
 
                       <div
+                        className="gc-msg-bubble"
                         style={{
                           padding: "10px 13px",
                           borderRadius: "var(--radius-md)",
@@ -2156,7 +1927,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                           }}
                         />
                         {Array.isArray(m.meta?.attachments) && m.meta.attachments.length > 0 && (
-                          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
+                          <div className="gc-s098">
                             {(m.meta.attachments as GroupAttachment[]).map((att) => (
                               <GroupAttachmentChip
                                 key={att.id || att.path || att.name}
@@ -2173,20 +1944,19 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                       </div>
 
                       {!isUser && (
-                        <div style={{ display: "flex", alignItems: "center", gap: 10, paddingLeft: 2 }}>
+                        <div className="gc-s099">
                           {m.meta?.dispatched_count > 0 && (
-                            <span style={{ fontSize: 11.5, color: "var(--accent)" }}>
+                            <span className="gc-s100">
                               已自动派发 {m.meta.dispatched_count} 项子任务 → 见右侧「分工任务板」
                             </span>
                           )}
                           <button
-                            className="btn btn-ghost"
-                            style={{ height: 22, padding: "0 6px", fontSize: 11, color: "var(--ink-muted)" }}
+                            className="btn btn-ghost gc-s101"
                             onClick={() => {
                               navigator.clipboard?.writeText(m.content).catch(() => {});
                               flashToast("已复制该条回复");
                             }}
-                          >
+ >
                             <Copy size={11} />
                             复制
                           </button>
@@ -2205,10 +1975,9 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                           </button>
                           {m.meta?.is_verdict && (
                             <button
-                              className="btn btn-ghost"
-                              style={{ height: 22, padding: "0 7px", fontSize: 11, color: "var(--accent)" }}
+                              className="btn btn-ghost gc-s102"
                               onClick={() => void handleExtractGoalsFromVerdict(m.content)}
-                            >
+ >
                               <Plus size={11} />
                               提取为长期目标清单
                             </button>
@@ -2224,23 +1993,13 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
 
             {/* Bottom Composer (Antigravity-inspired unified card) */}
             <div
-              style={{
-                padding: "8px 16px 14px",
-                background: "var(--bg-app)",
-              }}
+              className="gc-s103"
             >
               {/* 3-Mode Workbench Switcher (A: Dev | C: Council | B: Long-Running Goal) */}
               <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  flexWrap: "wrap",
-                  marginBottom: 8,
-                }}
+                className="gc-s104"
               >
-                <div className="tab-group" style={{ display: "inline-flex" }}>
+                <div className="tab-group gc-s105" >
                   {(
                     [
                       ["dev", "研发分工"],
@@ -2251,55 +2010,51 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                     <button
                       key={mk}
                       type="button"
-                      className={`tab-btn ${workMode === mk ? "active" : ""}`}
-                      style={{ height: 28, padding: "0 11px", fontSize: 12 }}
+                      className={`gc-s106 ${`tab-btn ${workMode === mk ? "active" : ""}`}`}
                       onClick={() => {
                         setWorkMode(mk);
                         setGoalsExpanded(mk === "goal");
                       }}
-                    >
+ >
                       {label}
                     </button>
                   ))}
                 </div>
 
                 {workMode === "council" && (
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                  <div className="gc-s107">
                     <span>只读讨论：</span>
                     <button
                       type="button"
-                      className={`btn ${councilRounds === 1 ? "btn-primary" : "btn-ghost"}`}
-                      style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+                      className={`gc-s108 ${`btn ${councilRounds === 1 ? "btn-primary" : "btn-ghost"}`}`}
                       onClick={() => setCouncilRounds(1)}
-                    >
+ >
                       1轮速评
                     </button>
                     <button
                       type="button"
-                      className={`btn ${councilRounds === 2 ? "btn-primary" : "btn-ghost"}`}
-                      style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+                      className={`gc-s108 ${`btn ${councilRounds === 2 ? "btn-primary" : "btn-ghost"}`}`}
                       onClick={() => setCouncilRounds(2)}
-                    >
+ >
                       2轮深辩（盲评+互评+主裁）
                     </button>
                   </div>
                 )}
 
                 {workMode === "goal" && (
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                  <div className="gc-s107">
                     <span>单次最多</span>
                     {[3, 5, 8].map((n) => (
                       <button
                         key={n}
                         type="button"
-                        className={`btn ${goalMaxSteps === n ? "btn-primary" : "btn-ghost"}`}
-                        style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+                        className={`gc-s108 ${`btn ${goalMaxSteps === n ? "btn-primary" : "btn-ghost"}`}`}
                         onClick={() => setGoalMaxSteps(n)}
-                      >
+ >
                         {n}步
                       </button>
                     ))}
-                    <span style={{ color: "var(--accent)" }}>· 上下文 ≥60% 自动压缩</span>
+                    <span className="gc-s017">· 上下文 ≥60% 自动压缩</span>
                   </div>
                 )}
               </div>
@@ -2307,19 +2062,82 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                 ref={fileInputRef}
                 type="file"
                 multiple
-                style={{ display: "none" }}
+                className="gc-s109"
                 onChange={(e) => {
                   const files = Array.from(e.target.files || []);
                   e.target.value = "";
                   if (files.length > 0) void uploadFilesToGroup(files);
                 }}
               />
+              {/* Antigravity-style Queued Messages Tray */}
+              {(detail.queued_messages || []).length > 0 && (
+                <div
+                  className="gc-s110"
+                >
+                  <div className="gc-s111">
+                    <span className="gc-s112">
+                      <Clock size={12} />
+                      待发送队列（{(detail.queued_messages || []).length}）· 当前任务结束后自动发送
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost gc-s113"
+                      onClick={() => void handleClearQueue()}
+ >
+                      清空
+                    </button>
+                  </div>
+                  {(detail.queued_messages || []).map((qm, idx) => {
+                    const targetM = detail.members.find((m) => m.member_id === qm.target_member_id);
+                    return (
+                      <div
+                        key={qm.queue_id}
+                        className="gc-s114"
+                      >
+                        <div className="gc-s115">
+                          <span className="gc-s116">#{idx + 1}</span>
+                          {targetM && (
+                            <span className="gc-s117">
+                              @{targetM.display_name}
+                            </span>
+                          )}
+                          <span
+                            className="gc-s118"
+                            title={qm.content}
+                          >
+                            {qm.content}
+                          </span>
+                        </div>
+                        <div className="gc-s119">
+                          <button
+                            type="button"
+                            className="btn btn-ghost gc-s089"
+                            title="立即转为插话注入当前协作"
+                            onClick={() => void handlePromoteQueued(qm.queue_id)}
+ >
+                            <Zap size={11} />
+                            插话
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-ghost gc-s120"
+                            title="撤回该条排队消息"
+                            onClick={() => void handleDeleteQueued(qm.queue_id)}
+ >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
               <div
+                className="gc-composer-box"
                 style={{
                   borderRadius: 16,
                   border: `1px solid ${dragActive ? "var(--accent)" : "var(--border-strong)"}`,
                   background: "var(--bg-panel)",
-                  boxShadow: "0 4px 20px rgba(0, 0, 0, 0.22)",
                   display: "flex",
                   flexDirection: "column",
                   overflow: "visible",
@@ -2329,61 +2147,25 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                 {/* Top Attachment Tray inside card (Antigravity thumbnail style) */}
                 {pendingAttachments.length > 0 && (
                   <div
-                    style={{
-                      display: "flex",
-                      flexWrap: "wrap",
-                      gap: 10,
-                      padding: "12px 14px 4px",
-                      borderBottom: "1px solid var(--border-hairline)",
-                    }}
+                    className="gc-s121"
                   >
                     {pendingAttachments.map((att) =>
                       att.previewUrl ? (
                         <div
                           key={att.id}
-                          style={{
-                            position: "relative",
-                            width: 56,
-                            height: 56,
-                            borderRadius: 10,
-                            overflow: "visible",
-                            flexShrink: 0,
-                          }}
+                          className="gc-s122"
                           title={`${att.name}\n${att.path}`}
                         >
                           <img
                             src={att.previewUrl}
                             alt={att.name}
-                            style={{
-                              width: 56,
-                              height: 56,
-                              objectFit: "cover",
-                              borderRadius: 10,
-                              border: "1px solid var(--border-strong)",
-                              display: "block",
-                            }}
+                            className="gc-s123"
                           />
                           <button
                             type="button"
                             onClick={() => removePendingAttachment(att.id)}
                             title="移除图片"
-                            style={{
-                              position: "absolute",
-                              top: -6,
-                              right: -6,
-                              width: 20,
-                              height: 20,
-                              borderRadius: "50%",
-                              border: "1px solid var(--border-strong)",
-                              background: "var(--bg-elevated)",
-                              color: "var(--ink-primary)",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              cursor: "pointer",
-                              padding: 0,
-                              boxShadow: "0 2px 6px rgba(0, 0, 0, 0.35)",
-                            }}
+                            className="gc-s124"
                           >
                             <X size={11} />
                           </button>
@@ -2391,57 +2173,23 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                       ) : (
                         <div
                           key={att.id}
-                          style={{
-                            position: "relative",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            gap: 7,
-                            padding: "6px 10px",
-                            borderRadius: 10,
-                            border: "1px solid var(--border-strong)",
-                            background: "var(--bg-elevated)",
-                            fontSize: 12,
-                            maxWidth: 220,
-                            height: 44,
-                          }}
+                          className="gc-s125"
                           title={`${att.name}\n${att.path}`}
                         >
-                          <FileText size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                          <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
+                          <FileText size={15} className="gc-s002" />
+                          <div className="gc-s126">
                             <span
-                              style={{
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                                color: "var(--ink-primary)",
-                                fontWeight: 500,
-                              }}
+                              className="gc-s127"
                             >
                               {att.name}
                             </span>
-                            <span style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>{formatBytes(att.size)}</span>
+                            <span className="gc-s004">{formatBytes(att.size)}</span>
                           </div>
                           <button
                             type="button"
                             onClick={() => removePendingAttachment(att.id)}
                             title="移除文件"
-                            style={{
-                              position: "absolute",
-                              top: -6,
-                              right: -6,
-                              width: 20,
-                              height: 20,
-                              borderRadius: "50%",
-                              border: "1px solid var(--border-strong)",
-                              background: "var(--bg-elevated)",
-                              color: "var(--ink-primary)",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                              cursor: "pointer",
-                              padding: 0,
-                              boxShadow: "0 2px 6px rgba(0, 0, 0, 0.35)",
-                            }}
+                            className="gc-s124"
                           >
                             <X size={11} />
                           </button>
@@ -2473,12 +2221,14 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                   onKeyDown={(e) => {
                     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                       e.preventDefault();
-                      void handleSend();
+                      void handleSend("queue");
                     }
                   }}
                   placeholder={
                     uploadingFiles
                       ? "正在添加附件…"
+                      : isRunning
+                      ? "协作运行中：Ctrl+Enter 排队（本步结束后自动发送），或点「插话」立即注入…"
                       : targetMemberId
                       ? "向选中的 Agent 提问或分配任务，支持拖入/粘贴图片与文件…"
                       : "描述任务目标或提出问题，支持拖入/粘贴图片与文件…"
@@ -2500,16 +2250,9 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
 
                 {/* Bottom Action Toolbar inside card */}
                 <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    padding: "6px 12px 10px",
-                    flexWrap: "wrap",
-                  }}
+                  className="gc-s128"
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+                  <div className="gc-s129">
                     <button
                       type="button"
                       disabled={uploadingFiles || !detail}
@@ -2534,7 +2277,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                     </button>
 
                     {/* DeepSeek Harness-style permission dropdown pill */}
-                    <div style={{ position: "relative" }}>
+                    <div className="gc-s130">
                       <button
                         type="button"
                         onClick={() => setShowPermMenu((v) => !v)}
@@ -2571,25 +2314,11 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                             ? "完全权限"
                             : "工作区读写"}
                         </span>
-                        <span style={{ fontSize: 10, opacity: 0.7 }}>⌄</span>
+                        <span className="gc-s131">⌄</span>
                       </button>
                       {showPermMenu && (
                         <div
-                          style={{
-                            position: "absolute",
-                            bottom: 34,
-                            left: 0,
-                            minWidth: 200,
-                            background: "var(--bg-panel)",
-                            border: "1px solid var(--border-strong)",
-                            borderRadius: 12,
-                            boxShadow: "0 10px 28px rgba(0, 0, 0, 0.45)",
-                            padding: 5,
-                            zIndex: 50,
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 2,
-                          }}
+                          className="gc-s132"
                         >
                           {[
                             { id: "read_only" as const, label: "只读模式", desc: "仅讨论与查看代码" },
@@ -2615,8 +2344,8 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                                 gap: 1,
                               }}
                             >
-                              <span style={{ fontSize: 12.5, fontWeight: 600 }}>{opt.label}</span>
-                              <span style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>{opt.desc}</span>
+                              <span className="gc-s133">{opt.label}</span>
+                              <span className="gc-s004">{opt.desc}</span>
                             </button>
                           ))}
                         </div>
@@ -2664,11 +2393,54 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                     ))}
                   </div>
 
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                    {!isRunning && (
-                      <span style={{ fontSize: 11, color: "var(--ink-muted)", whiteSpace: "nowrap" }}>
+                  <div className="gc-s073">
+                    {!isRunning ? (
+                      <span className="gc-s134">
                         Ctrl+Enter
                       </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={
+                          (!draft.trim() && pendingAttachments.length === 0) ||
+                          sending ||
+                          uploadingFiles ||
+                          detail.members.length === 0
+                        }
+                        onClick={() => void handleSend("interject")}
+                        title="插话：立即注入当前正在进行的协作，Agent 下一步优先处理"
+                        style={{
+                          height: 30,
+                          padding: "0 10px",
+                          borderRadius: 999,
+                          border: "1px solid rgba(251, 191, 36, 0.45)",
+                          background: "var(--status-warn-bg)",
+                          color: "var(--status-warn)",
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 4,
+                          cursor:
+                            (!draft.trim() && pendingAttachments.length === 0) ||
+                            sending ||
+                            uploadingFiles ||
+                            detail.members.length === 0
+                              ? "not-allowed"
+                              : "pointer",
+                          opacity:
+                            (!draft.trim() && pendingAttachments.length === 0) ||
+                            sending ||
+                            uploadingFiles ||
+                            detail.members.length === 0
+                              ? 0.45
+                              : 1,
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        <Zap size={12} />
+                        插话
+                      </button>
                     )}
                     <button
                       type="button"
@@ -2678,12 +2450,14 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                         uploadingFiles ||
                         detail.members.length === 0
                       }
-                      onClick={() => void handleSend()}
-                      title={isRunning ? "发送" : "发送（Ctrl+Enter）"}
+                      onClick={() => void handleSend("queue")}
+                      title={isRunning ? "排队发送：等当前任务结束后自动发送（Ctrl+Enter）" : "发送（Ctrl+Enter）"}
                       style={{
-                        width: 32,
+                        width: isRunning ? "auto" : 32,
+                        minWidth: 32,
                         height: 32,
-                        borderRadius: "50%",
+                        padding: isRunning ? "0 11px" : 0,
+                        borderRadius: 999,
                         border: "none",
                         background:
                           (draft.trim() || pendingAttachments.length > 0) &&
@@ -2702,6 +2476,9 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                         display: "inline-flex",
                         alignItems: "center",
                         justifyContent: "center",
+                        gap: 4,
+                        fontSize: 12,
+                        fontWeight: 600,
                         cursor:
                           (!draft.trim() && pendingAttachments.length === 0) ||
                           sending ||
@@ -2709,11 +2486,18 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                           detail.members.length === 0
                             ? "not-allowed"
                             : "pointer",
-                        padding: 0,
                         flexShrink: 0,
+                        whiteSpace: "nowrap",
                       }}
                     >
-                      <ArrowUp size={17} strokeWidth={2.5} />
+                      {isRunning ? (
+                        <>
+                          <Clock size={12} />
+                          <span>排队</span>
+                        </>
+                      ) : (
+                        <ArrowUp size={17} strokeWidth={2.5} />
+                      )}
                     </button>
                   </div>
                 </div>
@@ -2746,8 +2530,8 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               : {}),
           }}
         >
-          <div style={{ padding: "10px 12px", borderBottom: "1px solid var(--border-hairline)", display: "flex", alignItems: "center", gap: 6 }}>
-            <div className="tab-group" style={{ flex: 1, display: "grid", gridTemplateColumns: "1fr 1fr 1fr" }}>
+          <div className="gc-s135">
+            <div className="tab-group gc-s136" >
               <button
                 className={`tab-btn ${rightTab === "members" ? "active" : ""}`}
                 onClick={() => setRightTab("members")}
@@ -2769,29 +2553,27 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
             </div>
             {isCompactRight && (
               <button
-                className="btn btn-ghost"
-                style={{ height: 30, width: 30, padding: 0, flexShrink: 0 }}
+                className="btn btn-ghost gc-s137"
                 onClick={() => setRightDrawerOpen(false)}
                 title="收起右侧栏"
-              >
+ >
                 <X size={15} />
               </button>
             )}
           </div>
 
           {rightTab === "members" ? (
-            <div style={{ flex: 1, overflowY: "auto", padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="gc-s138">
               <button
-                className="btn btn-primary"
-                style={{ width: "100%", height: 34, fontSize: 12.5 }}
+                className="btn btn-primary gc-s139"
                 onClick={openAddMemberModal}
-              >
+ >
                 <UserPlus size={14} />
                 拉入 Agent 聊天（选已有会话）
               </button>
 
               {detail.members.length === 0 ? (
-                <div style={{ fontSize: 12.5, color: "var(--ink-muted)", lineHeight: 1.6, padding: "6px 2px" }}>
+                <div className="gc-s140">
                   点击上方按钮，分别拉入 Codex、Antigravity 或 DeepSeek Harness 的特定聊天，并指定 1 个主 Agent。
                 </div>
               ) : (
@@ -2811,16 +2593,11 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                         gap: 6,
                       }}
                     >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                          {isLead && <Crown size={13} style={{ color: "var(--status-warn)", flexShrink: 0 }} />}
+                      <div className="gc-s023">
+                        <div className="gc-s141">
+                          {isLead && <Crown size={13} className="gc-s142" />}
                           <strong
-                            style={{
-                              fontSize: 13,
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                            }}
+                            className="gc-s143"
                           >
                             {m.display_name}
                           </strong>
@@ -2839,22 +2616,12 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                         </span>
                       </div>
 
-                      <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
+                      <div className="gc-s144">
                         {m.specialty || (isLead ? "主 Agent：任务拆解、分工协调与验收" : "子 Agent：执行主 Agent 派发的任务")}
                       </div>
 
                       <div
-                        style={{
-                          fontSize: 11,
-                          color: "var(--ink-muted)",
-                          background: "var(--bg-app)",
-                          padding: "5px 8px",
-                          borderRadius: "var(--radius-sm)",
-                          fontFamily: "var(--font-mono)",
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
+                        className="gc-s145"
                         title={m.session_id ? `${m.session_title || ""} (${m.session_id})` : "尚未绑定会话，首次发言将自动创建并绑定"}
                       >
                         {m.session_id
@@ -2865,14 +2632,9 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
 
                       {/* Context length meter */}
                       {m.context_stats && (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                        <div className="gc-s146">
                           <div
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              fontSize: 10.5,
-                              color: "var(--ink-muted)",
-                            }}
+                            className="gc-s147"
                           >
                             <span>
                               上下文：约 {(m.context_stats.est_tokens / 1000).toFixed(1)}K / 128K tok
@@ -2893,12 +2655,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                             </span>
                           </div>
                           <div
-                            style={{
-                              height: 4,
-                              borderRadius: 99,
-                              background: "var(--bg-app)",
-                              overflow: "hidden",
-                            }}
+                            className="gc-s148"
                           >
                             <div
                               style={{
@@ -2916,10 +2673,9 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                         </div>
                       )}
 
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 2 }}>
+                      <div className="gc-s149">
                         <button
-                          className="btn"
-                          style={{ height: 24, fontSize: 11, padding: "0 8px" }}
+                          className="btn gc-s150"
                           disabled={busyMemberAction === `${m.member_id}:compact`}
                           title="将历史对话压缩为交接摘要，存入 EDCA 记忆并切换新会话继续"
                           onClick={async () => {
@@ -2934,13 +2690,12 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                               setBusyMemberAction("");
                             }
                           }}
-                        >
+ >
                           <Minimize2 size={11} />
                           压缩上下文
                         </button>
                         <button
-                          className="btn"
-                          style={{ height: 24, fontSize: 11, padding: "0 8px" }}
+                          className="btn gc-s150"
                           disabled={busyMemberAction === `${m.member_id}:reset`}
                           title="保留相同的模型、角色和分工设置，替换为一个全新的对话会话"
                           onClick={async () => {
@@ -2957,40 +2712,37 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                               setBusyMemberAction("");
                             }
                           }}
-                        >
+ >
                           <RotateCcw size={11} />
                           换新对话
                         </button>
                         {!isLead && (
                           <button
-                            className="btn"
-                            style={{ height: 24, fontSize: 11, padding: "0 8px" }}
+                            className="btn gc-s150"
                             onClick={async () => {
                               await edcaApi.groupUpdateMember(detail.group.group_id, m.member_id, { role: "lead" });
                               await loadDetail(detail.group.group_id);
                               flashToast(`已将「${m.display_name}」设为主 Agent`);
                             }}
-                          >
+ >
                             <Crown size={11} />
                             设为主 Agent
                           </button>
                         )}
                         <button
-                          className="btn"
-                          style={{ height: 24, fontSize: 11, padding: "0 8px" }}
+                          className="btn gc-s150"
                           onClick={() => openEditMemberModal(m)}
-                        >
+ >
                           编辑 / 换会话
                         </button>
                         <button
-                          className="btn btn-ghost"
-                          style={{ height: 24, fontSize: 11, padding: "0 6px", color: "var(--status-err)" }}
+                          className="btn btn-ghost gc-s151"
                           onClick={async () => {
                             await edcaApi.groupRemoveMember(detail.group.group_id, m.member_id);
                             await loadDetail(detail.group.group_id);
                             await loadGroups(true);
                           }}
-                        >
+ >
                           移除
                         </button>
                       </div>
@@ -3000,9 +2752,9 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               )}
             </div>
           ) : rightTab === "tasks" ? (
-            <div style={{ flex: 1, overflowY: "auto", padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="gc-s152">
               {detail.tasks.length === 0 ? (
-                <div style={{ fontSize: 12.5, color: "var(--ink-muted)", lineHeight: 1.6 }}>
+                <div className="gc-s153">
                   暂无派发记录。当主 Agent 拆解任务分配给子 Agent 时，任务进度和产出摘要会实时显示在这里。
                 </div>
               ) : (
@@ -3013,19 +2765,10 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                     <div
                       key={t.task_id}
                       onClick={() => setExpandedTaskId(expanded ? null : t.task_id)}
-                      style={{
-                        padding: "9px 11px",
-                        borderRadius: "var(--radius-md)",
-                        background: "var(--bg-elevated)",
-                        border: "1px solid var(--border-hairline)",
-                        cursor: "pointer",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 5,
-                      }}
+                      className="gc-s154"
                     >
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                        <strong style={{ fontSize: 12.5 }}>{t.title}</strong>
+                      <div className="gc-s155">
+                        <strong className="gc-s156">{t.title}</strong>
                         <span
                           style={{
                             fontSize: 10.5,
@@ -3039,31 +2782,23 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                           {st.label}
                         </span>
                       </div>
-                      <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                      <div className="gc-s157">
                         负责人：{t.assignee_name} · 第 {t.round_index} 轮
                       </div>
                       {expanded && (
                         <div
-                          style={{
-                            marginTop: 4,
-                            paddingTop: 6,
-                            borderTop: "1px solid var(--border-hairline)",
-                            fontSize: 12,
-                            color: "var(--ink-secondary)",
-                            whiteSpace: "pre-wrap",
-                            wordBreak: "break-word",
-                          }}
+                          className="gc-s158"
                         >
-                          <div style={{ fontWeight: 600, marginBottom: 3 }}>指令：</div>
+                          <div className="gc-s159">指令：</div>
                           {t.instruction}
                           {t.result_text && (
                             <>
-                              <div style={{ fontWeight: 600, marginTop: 8, marginBottom: 3, color: "var(--status-ok)" }}>汇报结果：</div>
+                              <div className="gc-s160">汇报结果：</div>
                               {t.result_text.slice(0, 600)}
                             </>
                           )}
                           {t.error_text && (
-                            <div style={{ marginTop: 6, color: "var(--status-err)" }}>错误：{t.error_text}</div>
+                            <div className="gc-s161">错误：{t.error_text}</div>
                           )}
                         </div>
                       )}
@@ -3073,25 +2808,53 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               )}
             </div>
           ) : (
-            <div style={{ flex: 1, overflowY: "auto", padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="gc-s138">
               <button
-                className="btn btn-primary"
-                style={{ width: "100%", height: 34, fontSize: 12.5 }}
+                className="btn btn-primary gc-s139"
                 onClick={openNewScheduleModal}
-              >
+ >
                 <Clock size={14} />
-                新建定时任务
+                新建定时 / 定点唤醒
               </button>
 
+              <label
+                className="gc-s162"
+              >
+                <input
+                  type="checkbox"
+                  checked={detail.group.policy?.quota_auto_wakeup !== false}
+                  onChange={async (e) => {
+                    try {
+                      await edcaApi.groupUpdatePolicy(detail.group.group_id, {
+                        quota_auto_wakeup: e.target.checked,
+                      });
+                      flashToast(e.target.checked ? "已开启额度不足自动定点唤醒" : "已关闭额度不足自动定点唤醒");
+                      await loadDetail(detail.group.group_id);
+                    } catch (err: any) {
+                      setErrorMsg(err?.message || "更新策略失败");
+                    }
+                  }}
+                  className="gc-s163"
+                />
+                <div className="gc-s164">
+                  <span className="gc-s165">额度不足自动定点唤醒</span>
+                  <span className="gc-s166">
+                    遇到限流/额度用尽时自动读取重置时间并预约单次唤醒继续工作（Codex / Antigravity 精确到重置时间 +3m）
+                  </span>
+                </div>
+              </label>
+
               {(detail.schedules || []).length === 0 ? (
-                <div style={{ fontSize: 12.5, color: "var(--ink-muted)", lineHeight: 1.65, padding: "6px 2px" }}>
-                  还没有定时任务。你可以设置每天固定时间（如 09:00）或每隔几小时，让群里的 Agent 自动执行巡检、总结或整理任务。
+                <div className="gc-s167">
+                  还没有定时任务。你可以设置每天固定时间、每隔几小时，或单次定点唤醒，让群里的 Agent 自动恢复工作或巡检。
                 </div>
               ) : (
                 (detail.schedules || []).map((s) => {
                   const targetMember = detail.members.find((m) => m.member_id === s.target_member_id);
                   const freqLabel =
-                    s.schedule_type === "daily"
+                    s.schedule_type === "once"
+                      ? "单次定点唤醒"
+                      : s.schedule_type === "daily"
                       ? `每天 ${s.daily_time}`
                       : s.interval_minutes % 60 === 0
                       ? `每 ${s.interval_minutes / 60} 小时`
@@ -3110,21 +2873,20 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                         gap: 6,
                       }}
                     >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                        <strong style={{ fontSize: 13, color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      <div className="gc-s023">
+                        <strong className="gc-s168">
                           {s.title}
                         </strong>
                         <button
-                          className={`btn ${s.enabled ? "btn-primary" : "btn-ghost"}`}
-                          style={{ height: 22, padding: "0 8px", fontSize: 11, flexShrink: 0 }}
+                          className={`gc-s169 ${`btn ${s.enabled ? "btn-primary" : "btn-ghost"}`}`}
                           onClick={() => void handleToggleSchedule(s)}
-                        >
+ >
                           {s.enabled ? "运行中" : "已暂停"}
                         </button>
                       </div>
 
-                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, fontSize: 11, color: "var(--ink-secondary)" }}>
-                        <span className="mono" style={{ color: "var(--accent)", fontWeight: 600 }}>{freqLabel}</span>
+                      <div className="gc-s170">
+                        <span className="mono gc-s171" >{freqLabel}</span>
                         <span>·</span>
                         <span>{targetMember ? `@${targetMember.display_name}` : "全群统筹"}</span>
                         {s.run_count > 0 && (
@@ -3136,57 +2898,44 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                       </div>
 
                       {s.enabled && s.next_run_at && (
-                        <div className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                        <div className="mono gc-s082" >
                           下次执行：{s.next_run_at.replace("T", " ").slice(0, 16)}
                         </div>
                       )}
 
                       {s.last_status === "error" && s.last_error && (
-                        <div style={{ fontSize: 11, color: "var(--status-err)" }}>上次失败：{s.last_error}</div>
+                        <div className="gc-s172">上次失败：{s.last_error}</div>
                       )}
                       {s.last_status === "skipped_busy" && (
-                        <div style={{ fontSize: 11, color: "var(--status-warn)" }}>上次触发时群聊正忙已跳过</div>
+                        <div className="gc-s173">上次触发时群聊正忙已跳过</div>
                       )}
 
                       <div
-                        style={{
-                          fontSize: 12,
-                          color: "var(--ink-secondary)",
-                          lineHeight: 1.5,
-                          whiteSpace: "pre-wrap",
-                          wordBreak: "break-word",
-                          display: "-webkit-box",
-                          WebkitLineClamp: 3,
-                          WebkitBoxOrient: "vertical",
-                          overflow: "hidden",
-                        }}
+                        className="gc-s174"
                       >
                         {s.prompt}
                       </div>
 
-                      <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
+                      <div className="gc-s175">
                         <button
-                          className="btn btn-ghost"
-                          style={{ height: 26, padding: "0 8px", fontSize: 11.5, flex: 1 }}
+                          className="btn btn-ghost gc-s176"
                           disabled={schedRunningId === s.schedule_id}
                           onClick={() => void handleRunScheduleNow(s)}
-                        >
+ >
                           <Play size={11} />
                           {schedRunningId === s.schedule_id ? "触发中..." : "立即运行"}
                         </button>
                         <button
-                          className="btn btn-ghost"
-                          style={{ height: 26, padding: "0 8px", fontSize: 11.5 }}
+                          className="btn btn-ghost gc-s177"
                           onClick={() => openEditScheduleModal(s)}
-                        >
+ >
                           编辑
                         </button>
                         <button
-                          className="btn btn-ghost"
-                          style={{ height: 26, padding: "0 8px", fontSize: 11.5, color: "var(--status-err)" }}
+                          className="btn btn-ghost gc-s178"
                           onClick={() => void handleDeleteSchedule(s)}
                           title="删除定时任务"
-                        >
+ >
                           <Trash2 size={12} />
                         </button>
                       </div>
@@ -3203,51 +2952,27 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
       {completionReport && (
         <div
           role="status"
-          style={{
-            position: "fixed",
-            right: 20,
-            bottom: 20,
-            width: "min(360px, calc(100vw - 32px))",
-            background: "rgba(14, 20, 32, 0.96)",
-            border: "1px solid rgba(94, 234, 212, 0.42)",
-            borderRadius: 14,
-            padding: "12px 14px",
-            boxShadow: "0 16px 40px rgba(0, 0, 0, 0.52)",
-            backdropFilter: "blur(14px)",
-            zIndex: 1150,
-            display: "flex",
-            flexDirection: "column",
-            gap: 6,
-          }}
+          className="gc-s179"
         >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 700, color: "var(--accent)" }}>
+          <div className="gc-s180">
+            <div className="gc-s181">
               <Check size={15} />
               <span>任务完成报告 · {completionReport.groupName}</span>
             </div>
             <button
               type="button"
-              className="btn btn-ghost"
-              style={{ height: 22, width: 22, padding: 0 }}
+              className="btn btn-ghost gc-s182"
               onClick={() => setCompletionReport(null)}
               aria-label="关闭报告"
-            >
+ >
               <X size={13} />
             </button>
           </div>
-          <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+          <div className="gc-s157">
             本次耗时约 {completionReport.durationText}
           </div>
           <div
-            style={{
-              fontSize: 12.5,
-              color: "var(--ink-primary)",
-              lineHeight: 1.55,
-              display: "-webkit-box",
-              WebkitLineClamp: 3,
-              WebkitBoxOrient: "vertical",
-              overflow: "hidden",
-            }}
+            className="gc-s183"
           >
             {completionReport.summary}
           </div>
@@ -3257,55 +2982,36 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
       {/* MODAL: Create / Edit Scheduled Task */}
       {showScheduleModal && detail && (
         <div
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(0,0,0,0.62)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 1000,
-            padding: 16,
-          }}
+          className="gc-s184"
           onClick={() => setShowScheduleModal(false)}
         >
           <div
-            style={{
-              width: "min(520px, 100%)",
-              background: "var(--bg-panel)",
-              border: "1px solid var(--border-strong)",
-              borderRadius: 14,
-              padding: 18,
-              display: "flex",
-              flexDirection: "column",
-              gap: 12,
-            }}
+            className="gc-s185"
             onClick={(e) => e.stopPropagation()}
           >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <strong style={{ fontSize: 15, display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <div className="gc-s186">
+              <strong className="gc-s187">
                 <Clock size={16} color="var(--accent)" />
                 {editingSchedule ? "编辑群聊定时任务" : "新建群聊定时任务"}
               </strong>
-              <button className="btn btn-ghost" style={{ padding: 4 }} onClick={() => setShowScheduleModal(false)}>
+              <button className="btn btn-ghost gc-s188"  onClick={() => setShowScheduleModal(false)}>
                 <X size={16} />
               </button>
             </div>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <label style={{ fontSize: 12, color: "var(--ink-secondary)" }}>任务名称</label>
+            <div className="gc-s189">
+              <label className="gc-s040">任务名称</label>
               <input
-                className="search-input"
-                style={{ height: 34, padding: "0 11px", fontSize: 13 }}
+                className="search-input gc-s190"
                 placeholder="例如：每日代码巡检与进度汇总"
                 value={schedTitle}
                 onChange={(e) => setSchedTitle(e.target.value)}
-              />
+ />
             </div>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <label style={{ fontSize: 12, color: "var(--ink-secondary)" }}>触发周期</label>
-              <div className="tab-group" style={{ display: "grid", gridTemplateColumns: "1fr 1fr" }}>
+            <div className="gc-s191">
+              <label className="gc-s040">触发周期</label>
+              <div className="tab-group gc-s192" >
                 <button
                   type="button"
                   className={`tab-btn ${schedType === "daily" ? "active" : ""}`}
@@ -3318,24 +3024,45 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                   className={`tab-btn ${schedType === "interval" ? "active" : ""}`}
                   onClick={() => setSchedType("interval")}
                 >
-                  每隔固定小时/分钟
+                  每隔固定时间
+                </button>
+                <button
+                  type="button"
+                  className={`tab-btn ${schedType === "once" ? "active" : ""}`}
+                  onClick={() => setSchedType("once")}
+                >
+                  单次定点唤醒
                 </button>
               </div>
 
               {schedType === "daily" ? (
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                  <span style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>每天执行时间：</span>
+                <div className="gc-s193">
+                  <span className="gc-s194">每天执行时间：</span>
                   <input
                     type="time"
-                    className="search-input"
-                    style={{ width: 140, height: 34, padding: "0 10px" }}
+                    className="search-input gc-s195"
                     value={schedDailyTime}
                     onChange={(e) => setSchedDailyTime(e.target.value)}
-                  />
+ />
+                </div>
+              ) : schedType === "once" ? (
+                <div className="gc-s191">
+                  <div className="gc-s193">
+                    <span className="gc-s194">唤醒日期时间：</span>
+                    <input
+                      type="datetime-local"
+                      className="search-input gc-s196"
+                      value={schedOnceAt}
+                      onChange={(e) => setSchedOnceAt(e.target.value)}
+ />
+                  </div>
+                  <div className="gc-s157">
+                    到点自动执行一次继续工作；若当时群聊正忙会自动顺延 5 分钟重试，执行后自动停用。
+                  </div>
                 </div>
               ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <div className="gc-s197">
+                  <div className="gc-s198">
                     {[
                       [30, "30 分钟"],
                       [60, "1 小时"],
@@ -3347,38 +3074,35 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                       <button
                         key={mins}
                         type="button"
-                        className={`btn ${schedIntervalMins === mins ? "btn-primary" : "btn-ghost"}`}
-                        style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+                        className={`gc-s199 ${`btn ${schedIntervalMins === mins ? "btn-primary" : "btn-ghost"}`}`}
                         onClick={() => setSchedIntervalMins(Number(mins))}
-                      >
+ >
                         每 {label}
                       </button>
                     ))}
                   </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, color: "var(--ink-secondary)" }}>
+                  <div className="gc-s200">
                     <span>自定义间隔（分钟，5～10080）：</span>
                     <input
                       type="number"
                       min={5}
                       max={10080}
-                      className="search-input"
-                      style={{ width: 100, height: 32, padding: "0 10px" }}
+                      className="search-input gc-s201"
                       value={schedIntervalMins}
                       onChange={(e) => setSchedIntervalMins(Number(e.target.value) || 60)}
-                    />
+ />
                   </div>
                 </div>
               )}
             </div>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <label style={{ fontSize: 12, color: "var(--ink-secondary)" }}>执行对象</label>
+            <div className="gc-s189">
+              <label className="gc-s040">执行对象</label>
               <select
-                className="space-select"
-                style={{ width: "100%", height: 34 }}
+                className="space-select gc-s202"
                 value={schedTargetMemberId}
                 onChange={(e) => setSchedTargetMemberId(e.target.value)}
-              >
+ >
                 <option value="">全群（主 Agent 统筹拆解）</option>
                 {detail.members.map((m) => (
                   <option key={m.member_id} value={m.member_id}>
@@ -3388,39 +3112,38 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               </select>
             </div>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <label style={{ fontSize: 12, color: "var(--ink-secondary)" }}>定时发送给群聊的指令</label>
+            <div className="gc-s189">
+              <label className="gc-s040">定时发送给群聊的指令</label>
               <textarea
-                className="search-input"
+                className="search-input gc-s203"
                 rows={4}
-                style={{ resize: "vertical", lineHeight: 1.6, padding: "8px 11px", height: "auto" }}
                 placeholder="例如：检查工作区 git 状态与最近修改，汇总今日进展并存入 EDCA 长期记忆。"
                 value={schedPrompt}
                 onChange={(e) => setSchedPrompt(e.target.value)}
-              />
+ />
             </div>
 
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
+            <label className="gc-s204">
               <input
                 type="checkbox"
                 checked={schedAdvanceGoals}
                 onChange={(e) => setSchedAdvanceGoals(e.target.checked)}
-                style={{ width: 16, height: 16, accentColor: "var(--accent)" }}
+                className="gc-s205"
               />
               <span>定时唤醒时自动推进「长期目标清单」（全部完成后自动暂停）</span>
             </label>
 
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
+            <label className="gc-s204">
               <input
                 type="checkbox"
                 checked={schedEnabled}
                 onChange={(e) => setSchedEnabled(e.target.checked)}
-                style={{ width: 16, height: 16, accentColor: "var(--accent)" }}
+                className="gc-s205"
               />
               <span>保存后立即启用定时调度（EDCA 后台运行时自动触发）</span>
             </label>
 
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+            <div className="gc-s206">
               <button className="btn btn-ghost" onClick={() => setShowScheduleModal(false)}>
                 取消
               </button>
@@ -3439,38 +3162,19 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
       {/* MODAL 1: Create Group */}
       {showCreateModal && (
         <div
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(0,0,0,0.62)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 1000,
-            padding: 16,
-          }}
+          className="gc-s184"
         >
           <div
-            style={{
-              width: "100%",
-              maxWidth: 480,
-              background: "var(--bg-panel)",
-              border: "1px solid var(--border-strong)",
-              borderRadius: "var(--radius-lg)",
-              padding: 20,
-              display: "flex",
-              flexDirection: "column",
-              gap: 12,
-            }}
+            className="gc-s207"
           >
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong style={{ fontSize: 15 }}>新建多 Agent 协作群聊</strong>
-              <button className="btn btn-ghost" style={{ padding: 4 }} onClick={() => setShowCreateModal(false)}>
+            <div className="gc-s208">
+              <strong className="gc-s209">新建多 Agent 协作群聊</strong>
+              <button className="btn btn-ghost gc-s188"  onClick={() => setShowCreateModal(false)}>
                 <X size={16} />
               </button>
             </div>
 
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+            <label className="gc-s210">
               <span>群聊名称</span>
               <input
                 className="search-input"
@@ -3480,7 +3184,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               />
             </label>
 
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+            <label className="gc-s210">
               <span>项目工作目录（各 Agent 读写代码的根目录）</span>
               <input
                 className="search-input"
@@ -3490,8 +3194,8 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               />
             </label>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+            <div className="gc-s211">
+              <label className="gc-s210">
                 <span>代码权限模式</span>
                 <select
                   className="space-select"
@@ -3503,7 +3207,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                 </select>
               </label>
 
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+              <label className="gc-s210">
                 <span>单次最多分工轮次</span>
                 <select
                   className="space-select"
@@ -3519,7 +3223,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               </label>
             </div>
 
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+            <label className="gc-s210">
               <span>关联 EDCA 记忆空间</span>
               <select className="space-select" value={newSpaceId} onChange={(e) => setNewSpaceId(e.target.value)}>
                 {spaces.map((s) => (
@@ -3530,12 +3234,12 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               </select>
             </label>
 
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
+            <label className="gc-s212">
               <input type="checkbox" checked={newAutoSave} onChange={(e) => setNewAutoSave(e.target.checked)} />
               <span>每轮最终汇总后，自动将主 Agent 结论写入 EDCA 长期记忆</span>
             </label>
 
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+            <div className="gc-s213">
               <button className="btn" onClick={() => setShowCreateModal(false)}>
                 取消
               </button>
@@ -3550,41 +3254,22 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
       {/* MODAL 2: Edit Group Settings */}
       {showGroupSettings && detail && (
         <div
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(0,0,0,0.62)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 1000,
-            padding: 16,
-          }}
+          className="gc-s184"
         >
           <div
-            style={{
-              width: "100%",
-              maxWidth: 460,
-              background: "var(--bg-panel)",
-              border: "1px solid var(--border-strong)",
-              borderRadius: "var(--radius-lg)",
-              padding: 20,
-              display: "flex",
-              flexDirection: "column",
-              gap: 12,
-            }}
+            className="gc-s214"
           >
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong style={{ fontSize: 15 }}>群聊设置</strong>
-              <button className="btn btn-ghost" style={{ padding: 4 }} onClick={() => setShowGroupSettings(false)}>
+            <div className="gc-s208">
+              <strong className="gc-s209">群聊设置</strong>
+              <button className="btn btn-ghost gc-s188"  onClick={() => setShowGroupSettings(false)}>
                 <X size={16} />
               </button>
             </div>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+            <label className="gc-s210">
               <span>群名称</span>
               <input className="search-input" value={editGroupName} onChange={(e) => setEditGroupName(e.target.value)} />
             </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+            <label className="gc-s210">
               <span>工作目录</span>
               <input
                 className="search-input"
@@ -3592,8 +3277,8 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                 onChange={(e) => setEditGroupWorkspace(e.target.value)}
               />
             </label>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+            <div className="gc-s211">
+              <label className="gc-s210">
                 <span>代码权限</span>
                 <select
                   className="space-select"
@@ -3605,7 +3290,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                   <option value="full_access">完全权限（需用户授权）</option>
                 </select>
               </label>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+              <label className="gc-s210">
                 <span>最大运行时长（分钟，每 20 分钟自动巡检）</span>
                 <input
                   type="number"
@@ -3617,19 +3302,18 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                 />
               </label>
             </div>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+            <label className="gc-s210">
               <span>多项目工作区（每行一个目录，可同时授权电脑端和手机端目录）</span>
               <textarea
                 rows={2}
-                className="search-input"
-                style={{ resize: "vertical", padding: "7px 10px" }}
+                className="search-input gc-s215"
                 placeholder="例如：D:\EDCA_Desktop_Release\edca_mobile"
                 value={editExtraWorkspaces}
                 onChange={(e) => setEditExtraWorkspaces(e.target.value)}
-              />
+ />
             </label>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+            <div className="gc-s211">
+              <label className="gc-s210">
                 <span>最多分工轮次</span>
                 <select
                   className="space-select"
@@ -3643,12 +3327,12 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                   ))}
                 </select>
               </label>
-              <div style={{ display: "flex", flexDirection: "column", justifyContent: "center", gap: 6, fontSize: 12 }}>
-                <label style={{ display: "flex", alignItems: "center", gap: 7, cursor: "pointer" }}>
+              <div className="gc-s216">
+                <label className="gc-s217">
                   <input type="checkbox" checked={editAllowNetwork} onChange={(e) => setEditAllowNetwork(e.target.checked)} />
                   <span>网络依赖下载（单独授权）</span>
                 </label>
-                <label style={{ display: "flex", alignItems: "center", gap: 7, cursor: "pointer" }}>
+                <label className="gc-s217">
                   <input
                     type="checkbox"
                     checked={editConfirmToolInstall}
@@ -3658,11 +3342,11 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                 </label>
               </div>
             </div>
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
+            <label className="gc-s212">
               <input type="checkbox" checked={editGroupAutoSave} onChange={(e) => setEditGroupAutoSave(e.target.checked)} />
               <span>每轮最终汇总自动存入 EDCA 记忆</span>
             </label>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+            <div className="gc-s213">
               <button className="btn" onClick={() => setShowGroupSettings(false)}>
                 取消
               </button>
@@ -3677,41 +3361,22 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
       {/* Handoff Summary & Switch Lead Modal */}
       {showHandoffModal && detail && (
         <div
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(0,0,0,0.68)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 120,
-            padding: 16,
-          }}
+          className="gc-s218"
         >
           <div
-            style={{
-              width: "100%",
-              maxWidth: 440,
-              background: "var(--bg-panel)",
-              border: "1px solid var(--border-strong)",
-              borderRadius: "var(--radius-lg)",
-              padding: 20,
-              display: "flex",
-              flexDirection: "column",
-              gap: 12,
-            }}
+            className="gc-s219"
           >
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong style={{ fontSize: 15, display: "inline-flex", alignItems: "center", gap: 6 }}>
-                <BookmarkPlus size={16} style={{ color: "var(--accent)" }} />
+            <div className="gc-s208">
+              <strong className="gc-s187">
+                <BookmarkPlus size={16} className="gc-s017" />
                 总结群聊工作并交接
               </strong>
-              <button className="btn btn-ghost" style={{ padding: 4 }} onClick={() => setShowHandoffModal(false)}>
+              <button className="btn btn-ghost gc-s188"  onClick={() => setShowHandoffModal(false)}>
                 <X size={16} />
               </button>
             </div>
 
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+            <label className="gc-s210">
               <span>选择负责总结的 Agent（结果将存入 EDCA 记忆库）</span>
               <select
                 className="space-select"
@@ -3727,7 +3392,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               </select>
             </label>
 
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+            <label className="gc-s210">
               <span>总结完成后切换新领导（可选）</span>
               <select
                 className="space-select"
@@ -3743,7 +3408,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               </select>
             </label>
 
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 6 }}>
+            <div className="gc-s213">
               <button className="btn" onClick={() => setShowHandoffModal(false)}>
                 取消
               </button>
@@ -3778,38 +3443,19 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
       {/* Explicit User Authorization Modal for Full Access */}
       {showFullAccessConfirm && detail && (
         <div
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(0,0,0,0.7)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 120,
-            padding: 16,
-          }}
+          className="gc-s220"
         >
           <div
-            style={{
-              width: "100%",
-              maxWidth: 440,
-              background: "var(--bg-panel)",
-              border: "1px solid rgba(251, 113, 133, 0.55)",
-              borderRadius: "var(--radius-lg)",
-              padding: 20,
-              display: "flex",
-              flexDirection: "column",
-              gap: 12,
-            }}
+            className="gc-s221"
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--status-err)" }}>
+            <div className="gc-s222">
               <ShieldAlert size={20} />
-              <strong style={{ fontSize: 15 }}>确认授权「完全权限」？</strong>
+              <strong className="gc-s209">确认授权「完全权限」？</strong>
             </div>
-            <div style={{ fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.65 }}>
+            <div className="gc-s223">
               开启后，本群 Agent（如 Codex）将以<strong>不受工作区限制的完全权限</strong>执行命令与文件操作，可能修改工作区外的系统文件或运行任意命令。你可以随时在输入框左下角切换回「工作区读写」或「只读模式」。
             </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+            <div className="gc-s206">
               <button className="btn" onClick={() => setShowFullAccessConfirm(false)}>
                 取消
               </button>
@@ -3824,43 +3470,22 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
       {/* MODAL 3: Add / Edit Member + Specific Local Chat Session Picker */}
       {showMemberModal && detail && (
         <div
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(0,0,0,0.65)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 1000,
-            padding: 16,
-          }}
+          className="gc-s224"
         >
           <div
-            style={{
-              width: "100%",
-              maxWidth: 620,
-              maxHeight: "88vh",
-              background: "var(--bg-panel)",
-              border: "1px solid var(--border-strong)",
-              borderRadius: "var(--radius-lg)",
-              padding: 20,
-              display: "flex",
-              flexDirection: "column",
-              gap: 12,
-              overflowY: "auto",
-            }}
+            className="gc-s225"
           >
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong style={{ fontSize: 15 }}>
+            <div className="gc-s208">
+              <strong className="gc-s209">
                 {editingMember ? "编辑群成员 / 切换绑定聊天" : "拉入 Agent 的特定聊天进群"}
               </strong>
-              <button className="btn btn-ghost" style={{ padding: 4 }} onClick={() => setShowMemberModal(false)}>
+              <button className="btn btn-ghost gc-s188"  onClick={() => setShowMemberModal(false)}>
                 <X size={16} />
               </button>
             </div>
 
             {/* Agent software selector */}
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+            <div className="gc-s226">
               {(["codex", "antigravity", "dsh"] as const).map((atype) => {
                 const spec = agents.find((a) => a.agent_type === atype);
                 const selected = pickAgentType === atype;
@@ -3888,7 +3513,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                       textAlign: "left",
                     }}
                   >
-                    <div style={{ fontSize: 13, fontWeight: 600 }}>{AGENT_LABELS[atype].name}</div>
+                    <div className="gc-s227">{AGENT_LABELS[atype].name}</div>
                     <div style={{ fontSize: 11, color: spec?.installed ? "var(--status-ok)" : "var(--ink-muted)" }}>
                       {spec?.installed ? "本机 CLI 已就绪" : "未检测到 CLI"}
                     </div>
@@ -3899,39 +3524,29 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
 
             {/* Existing local chats picker */}
             <div
-              style={{
-                border: "1px solid var(--border-hairline)",
-                borderRadius: "var(--radius-md)",
-                padding: 10,
-                background: "var(--bg-app)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 8,
-              }}
+              className="gc-s228"
             >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+              <div className="gc-s229">
+                <span className="gc-s133">
                   选择 {AGENT_LABELS[pickAgentType].name} 的特定历史聊天（或新建）
                 </span>
                 <button
-                  className="btn btn-ghost"
-                  style={{ height: 24, fontSize: 11.5, padding: "0 6px" }}
+                  className="btn btn-ghost gc-s230"
                   onClick={() => void fetchSessionsForAgent(pickAgentType)}
-                >
+ >
                   <RefreshCw size={11} />
                   刷新扫描
                 </button>
               </div>
 
               <input
-                className="search-input"
-                style={{ height: 32, fontSize: 12.5 }}
+                className="search-input gc-s231"
                 value={sessionFilter}
                 onChange={(e) => setSessionFilter(e.target.value)}
                 placeholder="搜索历史聊天标题、工作目录或 session_id…"
-              />
+ />
 
-              <div style={{ maxHeight: 190, overflowY: "auto", display: "flex", flexDirection: "column", gap: 5 }}>
+              <div className="gc-s232">
                 <button
                   onClick={() => {
                     setPickSessionId("");
@@ -3952,9 +3567,9 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                 </button>
 
                 {sessionsLoading ? (
-                  <div style={{ fontSize: 12, color: "var(--ink-muted)", padding: 8 }}>正在扫描本机历史会话…</div>
+                  <div className="gc-s233">正在扫描本机历史会话…</div>
                 ) : filteredSessions.length === 0 ? (
-                  <div style={{ fontSize: 12, color: "var(--ink-muted)", padding: 8 }}>
+                  <div className="gc-s233">
                     未扫描到历史会话文件，可直接选择「新建独立会话」或在下方手动粘贴 session_id。
                   </div>
                 ) : (
@@ -3983,8 +3598,8 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                           gap: 2,
                         }}
                       >
-                        <div style={{ fontSize: 12.5, fontWeight: 500 }}>{s.title}</div>
-                        <div style={{ fontSize: 11, color: "var(--ink-muted)", fontFamily: "var(--font-mono)" }}>
+                        <div className="gc-s234">{s.title}</div>
+                        <div className="gc-s235">
                           {s.session_id.slice(0, 18)}… · {s.updated_at.slice(0, 16).replace("T", " ")}
                           {s.cwd ? ` · ${s.cwd}` : ""}
                         </div>
@@ -3994,21 +3609,20 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                 )}
               </div>
 
-              <label style={{ display: "flex", flexDirection: "column", gap: 3, fontSize: 11.5, color: "var(--ink-secondary)" }}>
+              <label className="gc-s236">
                 <span>绑定 Session / Conversation ID（支持手动粘贴，留空则新建）</span>
                 <input
-                  className="search-input"
-                  style={{ height: 30, fontSize: 12, fontFamily: "var(--font-mono)" }}
+                  className="search-input gc-s237"
                   value={pickSessionId}
                   onChange={(e) => setPickSessionId(e.target.value)}
                   placeholder="例如：019b8a12-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-                />
+ />
               </label>
             </div>
 
             {/* Member role & specialty */}
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+            <div className="gc-s211">
+              <label className="gc-s210">
                 <span>群内昵称</span>
                 <input
                   className="search-input"
@@ -4018,7 +3632,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                 />
               </label>
 
-              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+              <label className="gc-s210">
                 <span>群内身份</span>
                 <select className="space-select" value={pickRole} onChange={(e) => setPickRole(e.target.value as any)}>
                   <option value="lead">主 Agent（统筹拆解任务与验收）</option>
@@ -4027,7 +3641,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               </label>
             </div>
 
-            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+            <label className="gc-s210">
               <span>职责 / 分工专长（主 Agent 会据此分配任务）</span>
               <input
                 className="search-input"
@@ -4037,19 +3651,18 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               />
             </label>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <div className="gc-s238">
+              <div className="gc-s208">
                 <span>
                   选择模型（已自动扫描 {AGENT_LABELS[pickAgentType].name} 可用模型
                   {modelCatalog?.models?.length ? ` · 共 ${modelCatalog.models.length} 个` : ""}）
                 </span>
                 <button
                   type="button"
-                  className="btn btn-ghost"
-                  style={{ height: 22, fontSize: 11.5, padding: "0 6px" }}
+                  className="btn btn-ghost gc-s239"
                   disabled={modelsLoading}
                   onClick={() => void fetchModelsForAgent(pickAgentType, true)}
-                >
+ >
                   <RefreshCw size={11} />
                   {modelsLoading ? "扫描中…" : "重新扫描模型"}
                 </button>
@@ -4139,13 +3752,13 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               )}
 
               {modelCatalog?.error && (
-                <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                <div className="gc-s157">
                   提示：{modelCatalog.error}（仍可选择「手动输入其他模型 ID」或留空沿用默认）
                 </div>
               )}
             </div>
 
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+            <div className="gc-s206">
               <button className="btn" onClick={() => setShowMemberModal(false)}>
                 取消
               </button>

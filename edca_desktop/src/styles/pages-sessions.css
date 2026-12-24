@@ -1,0 +1,159 @@
+/* ============================================================================
+ * 已归档会话（原文底稿）页 — 建立在 tokens.css 设计系统之上
+ * ========================================================================== */
+.ses-layout {
+  display: grid;
+  grid-template-columns: 320px minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.ses-list {
+  border-right: 1px solid var(--border-hairline);
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ses-row-title {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.ses-row-id {
+  font-size: 11px;
+  color: var(--ink-muted);
+  word-break: break-all;
+}
+
+.ses-detail {
+  overflow-y: auto;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ses-target {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--rim);
+}
+
+.ses-target-info {
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.6;
+}
+
+.ses-target-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.ses-warn {
+  font-size: 12px;
+  color: var(--status-warn);
+}
+
+.ses-confirm {
+  padding: 14px;
+  border: 1px solid rgba(251, 113, 133, 0.4);
+  border-radius: var(--radius-md);
+  background: var(--status-err-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.ses-confirm small {
+  display: block;
+  margin-top: 6px;
+  color: var(--ink-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.ses-error {
+  color: var(--status-err);
+  font-size: 13px;
+}
+
+.ses-muted {
+  color: var(--ink-muted);
+  font-size: 13px;
+}
+
+.ses-candidates {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ses-msg {
+  max-width: 78%;
+  padding: 10px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-app);
+}
+
+.ses-msg.user {
+  align-self: flex-end;
+  background: var(--bg-selected);
+  border-color: var(--border-accent);
+  border-bottom-right-radius: 4px;
+}
+
+.ses-msg.agent {
+  align-self: flex-start;
+  border-bottom-left-radius: 4px;
+}
+
+.ses-msg-meta {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  margin-bottom: 5px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ses-msg-meta strong {
+  color: var(--ink-secondary);
+  font-weight: 600;
+}
+
+.ses-msg-text {
+  font-size: 13.5px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ses-msg .btn {
+  margin-top: 8px;
+}
+
+@media (max-width: 900px) {
+  .ses-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ses-list {
+    border-right: none;
+    border-bottom: 1px solid var(--border-hairline);
+    max-height: 40vh;
+  }
+}

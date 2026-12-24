@@ -1,0 +1,277 @@
+/* ============================================================================
+ * 用量统计页 — 建立在 tokens.css 设计系统之上
+ * ========================================================================== */
+.usage-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.usage-page {
+  max-width: 1320px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 22px 24px 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.usage-page .page-title {
+  font-size: 20px;
+}
+
+.usage-page .page-title .chip {
+  margin-left: 4px;
+  font-weight: 500;
+}
+
+.usage-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+}
+
+/* ---- 来源占比卡 ---- */
+.usage-source-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.usage-source-card {
+  text-align: left;
+  gap: 9px;
+  padding: 14px 16px;
+}
+
+.usage-source-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.usage-source-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.usage-source-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  box-shadow: 0 0 10px currentColor;
+}
+
+.usage-source-value {
+  font-family: var(--font-display);
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.usage-source-pct {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  margin-left: 5px;
+}
+
+.usage-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.usage-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+}
+
+.usage-source-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+/* ---- 图表卡 ---- */
+.usage-section {
+  gap: 16px;
+  padding: 20px 22px;
+}
+
+.usage-chart {
+  width: 100%;
+  height: 188px;
+  padding-top: 6px;
+}
+
+.usage-heat-scroll {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.usage-heat {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 780px;
+}
+
+.usage-heat-weeks {
+  display: flex;
+  gap: 4px;
+}
+
+.usage-heat-week {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.usage-heat-cell {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  transition: transform 120ms var(--ease), box-shadow 120ms var(--ease);
+}
+
+.usage-heat-cell.has-data {
+  cursor: pointer;
+}
+
+.usage-heat-cell.has-data:hover {
+  transform: scale(1.28);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.4), 0 0 12px rgba(94, 234, 212, 0.5);
+}
+
+.usage-heat-months {
+  position: relative;
+  height: 18px;
+}
+
+.usage-heat-months span {
+  position: absolute;
+  top: 0;
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.usage-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.usage-legend {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+}
+
+.usage-legend i {
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  display: inline-block;
+}
+
+/* ---- 模型分布 ---- */
+.usage-models {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 16px 28px;
+}
+
+.usage-model {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.usage-model-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.usage-model-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--ink-primary);
+  font-weight: 500;
+}
+
+.usage-model-name > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.usage-model-value {
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.usage-note {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  padding-left: 2px;
+  line-height: 1.6;
+}
+
+/* ---- 悬浮提示 ---- */
+.usage-tooltip {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--glass-bg-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow);
+  color: var(--ink-primary);
+  font-size: 11.5px;
+  line-height: 1.6;
+  max-width: 260px;
+}
+
+.usage-tooltip-title {
+  font-weight: 700;
+  color: var(--accent);
+  margin-bottom: 3px;
+}
+
+.usage-error {
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  font-size: 12.5px;
+  background: var(--status-err-bg);
+  border: 1px solid rgba(251, 113, 133, 0.35);
+  color: var(--status-err);
+}

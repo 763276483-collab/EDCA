@@ -13,6 +13,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { edcaApi } from "../api/edcaClient";
+import "../styles/pages-voice.css";
 
 const TASK_STATE_LABEL: Record<string, string> = {
   idle: "待命",
@@ -150,7 +151,7 @@ export const VoicePage: React.FC = () => {
 
   if (loading && !status) {
     return (
-      <div className="edca-main" style={{ padding: 28, color: "var(--ink-muted)" }}>
+      <div className="edca-main voice-loading">
         正在加载语音助手状态…
       </div>
     );
@@ -232,12 +233,12 @@ export const VoicePage: React.FC = () => {
     <div className="edca-main">
       <div className="edca-topbar">
         <div>
-          <h2 style={{ margin: 0, fontSize: 19, fontWeight: 600 }}>本地语音助手（Windows 电脑端）</h2>
-          <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 3 }}>
+          <h2 className="voice-title">本地语音助手（Windows 电脑端）</h2>
+          <div className="voice-sub">
             常驻后台采集麦克风（不依赖界面可见性），默认不落盘原始录音；锁屏状态下仅提示、不派发新任务或播报私密内容。
           </div>
         </div>
-        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <div className="voice-status-group">
           <span className={rt.listening ? "status-pill ok" : "status-pill"}>
             {rt.listening ? (rt.echo_suppressed ? "播报抑制回声中" : rt.mode === "followup" ? "可直接回答 · " + rt.follow_agent + " · " + rt.follow_remaining + " 秒" : "正在监听") : "已停听"}
           </span>
@@ -253,19 +254,7 @@ export const VoicePage: React.FC = () => {
       <div className="timeline-scroll">
         <div className="settings-wrap">
           {notice && (
-            <div
-              className="settings-section-card"
-              style={{
-                padding: "10px 14px",
-                borderColor:
-                  notice.kind === "error"
-                    ? "var(--status-danger, #ef4444)"
-                    : notice.kind === "warn"
-                    ? "var(--status-warn, #f59e0b)"
-                    : "var(--status-ok, #22c55e)",
-                fontSize: 13,
-              }}
-            >
+            <div className={`voice-notice ${notice.kind}`}>
               {notice.text}
             </div>
           )}
@@ -279,9 +268,9 @@ export const VoicePage: React.FC = () => {
                   支持「唤醒词 + 指令」一句话直达，也支持「先喊唤醒词 → 听到提示音 → 再说指令」。未配置唤醒词时仍可按快捷键说话。
                 </p>
               </div>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <div className="voice-head-actions">
                 <button
-                  className={rt.listening ? "btn btn-danger" : "btn btn-primary"}
+                  className={rt.listening ? "btn btn-danger voice-btn-gap" : "btn btn-primary voice-btn-gap"}
                   onClick={async () => {
                     try {
                       if (rt.listening) await edcaApi.voiceListenStop();
@@ -293,7 +282,7 @@ export const VoicePage: React.FC = () => {
                   }}
                 >
                   {rt.listening ? <MicOff size={14} /> : <Mic size={14} />}
-                  <span style={{ marginLeft: 6 }}>{rt.listening ? "一键停听" : "开始监听"}</span>
+                  <span>{rt.listening ? "一键停听" : "开始监听"}</span>
                 </button>
                 <button
                   className="btn"
@@ -310,46 +299,34 @@ export const VoicePage: React.FC = () => {
                   手动说话
                 </button>
                 <button
-                  className="btn"
+                  className="btn voice-btn-gap-sm"
                   onClick={async () => {
                     await edcaApi.voiceTtsStop();
                     flash("ok", "已打断播报");
                   }}
                 >
                   <VolumeX size={14} />
-                  <span style={{ marginLeft: 5 }}>打断播报</span>
+                  <span>打断播报</span>
                 </button>
               </div>
             </div>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-                <span style={{ fontSize: 12.5, color: "var(--ink-secondary)", width: 88 }}>麦克风电平</span>
-                <div
-                  style={{
-                    flex: 1,
-                    height: 8,
-                    borderRadius: 99,
-                    background: "var(--bg-elevated, rgba(255,255,255,0.08))",
-                    overflow: "hidden",
-                  }}
-                >
+            <div className="voice-stack">
+              <div className="voice-meter-row">
+                <span className="voice-meter-label">麦克风电平</span>
+                <div className="voice-meter-track">
                   <div
-                    style={{
-                      width: `${micPct}%`,
-                      height: "100%",
-                      background: rt.echo_suppressed ? "#94a3b8" : "#22c55e",
-                      transition: "width 120ms linear",
-                    }}
+                    className={`voice-meter-fill ${rt.echo_suppressed ? "suppressed" : ""}`}
+                    style={{ width: `${micPct}%` }}
                   />
                 </div>
-                <span style={{ fontSize: 12, color: "var(--ink-muted)", width: 170, textAlign: "right" }}>
+                <span className="voice-meter-meta">
                   帧数 {rt.frames_received ?? 0} · 重连 {rt.reconnect_count ?? 0}
                 </span>
               </div>
 
               {rt.mic_error && (
-                <div style={{ fontSize: 12.5, color: "var(--status-warn, #f59e0b)" }}>{rt.mic_error}</div>
+                <div className="voice-inline-warn">{rt.mic_error}</div>
               )}
 
               <div className="settings-row">
@@ -374,7 +351,7 @@ export const VoicePage: React.FC = () => {
                   <div className="settings-row-title">连续对话与语音切换</div>
                   <div className="settings-row-sub">播完后直接说“换成 MiniMax”“切回 Codex”或“让反重力检查项目”。切换只在本轮有效，附近人声也可能发送给当前助手。说“结束对话”即可退出。Codex 使用 GPT-6 Luna 轻度普通档，仍消耗额度。</div>
                 </div>
-                <select className="space-select" aria-label="连续对话等待时间" style={{width:165,margin:0}} value={st.continuous_voice ? st.followup_seconds : 0}
+                <select className="space-select voice-select voice-select-sm" aria-label="连续对话等待时间" value={st.continuous_voice ? st.followup_seconds : 0}
                   onChange={e=>patchVoice({continuous_voice: e.target.value !== "0",followup_seconds:Number(e.target.value)||30})}>
                   <option value={0}>关闭</option>
                   {[15,30,60].map(n=><option key={n} value={n}>{n} 秒</option>)}
@@ -386,8 +363,7 @@ export const VoicePage: React.FC = () => {
                   <div className="settings-row-sub">设备断开或系统恢复后将自动重试初始化。</div>
                 </div>
                 <select
-                  className="space-select"
-                  style={{ width: 280, margin: 0, height: 34 }}
+                  className="space-select voice-select voice-select-lg"
                   value={st.mic_device === null || st.mic_device === undefined ? "" : String(st.mic_device)}
                   onChange={(e) =>
                     patchVoice({ mic_device: e.target.value === "" ? null : Number(e.target.value) }, "已切换麦克风")
@@ -402,7 +378,7 @@ export const VoicePage: React.FC = () => {
                 </select>
               </div>
 
-              <div className="settings-row" style={{ paddingBottom: 0 }}>
+              <div className="settings-row voice-row-tight">
                 <div>
                   <div className="settings-row-title">全局唤醒快捷键（备用入口）</div>
                   <div className="settings-row-sub">
@@ -411,10 +387,9 @@ export const VoicePage: React.FC = () => {
                       : hk.error || "未注册（关闭窗口后也可使用全局快捷键说话）"}
                   </div>
                 </div>
-                <div style={{ display: "flex", gap: 8 }}>
+                <div className="voice-controls-nowrap">
                   <input
-                    className="search-input"
-                    style={{ width: 140, height: 34 }}
+                    className="search-input voice-input voice-input-hotkey mono"
                     value={hotkeyInput}
                     onChange={(e) => setHotkeyInput(e.target.value)}
                     placeholder="Ctrl+Alt+V"
@@ -451,10 +426,9 @@ export const VoicePage: React.FC = () => {
               />
             </div>
 
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <div className="voice-controls">
               <input
-                className="search-input"
-                style={{ flex: 1, minWidth: 220, height: 36 }}
+                className="search-input voice-input-lg voice-input-grow"
                 value={wakeInput}
                 onChange={(e) => setWakeInput(e.target.value)}
                 placeholder="请输入你的自定义唤醒词（如中文名或英文词组），不预设默认词"
@@ -467,21 +441,21 @@ export const VoicePage: React.FC = () => {
               </button>
             </div>
 
-            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", display: "flex", flexWrap: "wrap", gap: 14, marginTop: 6 }}>
+            <div className="voice-meta-strip">
               <span>当前已保存唤醒词：{st.wake_word ? <strong>{st.wake_word}</strong> : "未设置（可用快捷键说话）"}</span>
               <span>KWS 模型：{rt.kws_model_available ? "已就绪" : "缺失"}</span>
               <span>ASR 模型：{rt.asr_model_available ? "已就绪" : "缺失"}</span>
-              {rt.kws_keyword_line && <span style={{ color: "var(--ink-muted)" }}>编码：{rt.kws_keyword_line}</span>}
+              {rt.kws_keyword_line && <span className="voice-meta-muted">编码：{rt.kws_keyword_line}</span>}
             </div>
 
             {rt.test_wake_mode && (
-              <div style={{ marginTop: 8, fontSize: 12.5, color: "var(--status-ok, #22c55e)" }}>
+              <div className="voice-inline-ok">
                 试唤醒监听中… 命中次数：{(rt.test_wake_hits || []).length}
                 {(rt.test_wake_hits || []).length > 0 && `（最近：${rt.test_wake_hits[0].ts}）`}
               </div>
             )}
             {rt.kws_error && (
-              <div style={{ marginTop: 6, fontSize: 12.5, color: "var(--status-danger, #ef4444)" }}>{rt.kws_error}</div>
+              <div className="voice-inline-err">{rt.kws_error}</div>
             )}
           </section>
 
@@ -494,7 +468,7 @@ export const VoicePage: React.FC = () => {
                   切换仅影响语音合成，不影响本地唤醒、语音识别与 Agent 选择。重启后自动保留所选模式。
                 </p>
               </div>
-              <div style={{ display: "flex", gap: 6 }}>
+              <div className="voice-tabs">
                 <button
                   className={`tab-btn ${ttsMode === "local" ? "active" : ""}`}
                   onClick={() => patchVoice({ tts_mode: "local" }, "已切换为「本地语音」（纯离线，无外部请求）")}
@@ -511,18 +485,17 @@ export const VoicePage: React.FC = () => {
             </div>
 
             {ttsMode === "local" ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div style={{ fontSize: 12.5, color: localVoiceInfo.has_zh_voice ? "var(--status-ok, #22c55e)" : "var(--status-warn, #f59e0b)" }}>
+              <div className="voice-stack">
+                <div className={localVoiceInfo.has_zh_voice ? "voice-inline-ok" : "voice-inline-warn"}>
                   {localVoiceInfo.has_zh_voice
                     ? "已检测到 Windows 中文语音包，无需 API Key，断网也能离线播报。"
                     : localVoiceInfo.install_hint || "正在检测本机 Windows 语音包…"}
                 </div>
-                <div className="settings-row" style={{ padding: 0, border: "none" }}>
-                  <span style={{ fontSize: 13 }}>本机音色</span>
-                  <div style={{ display: "flex", gap: 8 }}>
+                <div className="settings-row voice-row-plain">
+                  <span className="voice-row-label">本机音色</span>
+                  <div className="voice-controls-nowrap">
                     <select
-                      className="space-select"
-                      style={{ width: 280, margin: 0, height: 34 }}
+                      className="space-select voice-select voice-select-lg"
                       value={st.tts_local_voice || ""}
                       onChange={(e) => patchVoice({ tts_local_voice: e.target.value }, "已切换本地音色")}
                     >
@@ -540,14 +513,13 @@ export const VoicePage: React.FC = () => {
                 </div>
               </div>
             ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
+              <div className="voice-stack">
+                <div className="voice-privacy-note">
                   隐私边界：仅发送经脱敏、允许外发的简短播报稿，默认不发送完整 Agent 输出。密钥严格存储在 Windows 凭据管理器，绝不写入前端、日志或源码。
                 </div>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <div className="voice-controls">
                   <select
-                    className="space-select"
-                    style={{ width: 170, margin: 0, height: 34 }}
+                    className="space-select voice-select voice-select-sm"
                     value={st.tts_minimax_region || "cn"}
                     onChange={(e) => patchVoice({ tts_minimax_region: e.target.value }, "已切换 MiniMax 区域")}
                   >
@@ -555,8 +527,7 @@ export const VoicePage: React.FC = () => {
                     <option value="intl">国际区 (minimax.io)</option>
                   </select>
                   <select
-                    className="space-select"
-                    style={{ width: 170, margin: 0, height: 34 }}
+                    className="space-select voice-select voice-select-sm"
                     value={st.tts_minimax_model || "speech-02-hd"}
                     onChange={(e) => patchVoice({ tts_minimax_model: e.target.value }, "已切换 MiniMax 模型")}
                   >
@@ -565,8 +536,7 @@ export const VoicePage: React.FC = () => {
                     ))}
                   </select>
                   <select
-                    className="space-select"
-                    style={{ width: 200, margin: 0, height: 34 }}
+                    className="space-select voice-select voice-select-md"
                     value={st.tts_minimax_voice || "male-qn-qingse"}
                     onChange={(e) => patchVoice({ tts_minimax_voice: e.target.value }, "已切换 MiniMax 音色")}
                   >
@@ -576,19 +546,17 @@ export const VoicePage: React.FC = () => {
                   </select>
                 </div>
 
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                  <KeyRound size={15} style={{ color: "var(--ink-secondary)" }} />
+                <div className="voice-controls">
+                  <KeyRound size={15} className="voice-key-icon" />
                   <input
-                    className="search-input"
+                    className="search-input voice-input voice-input-grow"
                     type="password"
-                    style={{ flex: 1, minWidth: 200, height: 34 }}
                     value={apiKeyInput}
                     onChange={(e) => setApiKeyInput(e.target.value)}
                     placeholder={minimaxKey.configured ? `已安全保存（${minimaxKey.hint}），输入可覆盖` : "输入 MiniMax API Key（存入 Windows 凭据管理器）"}
                   />
                   <input
-                    className="search-input"
-                    style={{ width: 150, height: 34 }}
+                    className="search-input voice-input voice-input-group"
                     value={groupIdInput}
                     onChange={(e) => setGroupIdInput(e.target.value)}
                     placeholder="GroupId（可选）"
@@ -627,8 +595,8 @@ export const VoicePage: React.FC = () => {
             )}
 
             {/* Shared rate, volume, sample text, preview & stop */}
-            <div style={{ display: "flex", gap: 16, flexWrap: "wrap", alignItems: "center", marginTop: 12 }}>
-              <label style={{ fontSize: 12.5, display: "flex", alignItems: "center", gap: 8 }}>
+            <div className="voice-sliders">
+              <label className="voice-slider-label">
                 语速 {Number(st.tts_rate ?? 1).toFixed(1)}x
                 <input
                   type="range"
@@ -639,7 +607,7 @@ export const VoicePage: React.FC = () => {
                   onChange={(e) => patchVoice({ tts_rate: Number(e.target.value) }, "已调整语速")}
                 />
               </label>
-              <label style={{ fontSize: 12.5, display: "flex", alignItems: "center", gap: 8 }}>
+              <label className="voice-slider-label">
                 音量 {Math.round(Number(st.tts_volume ?? 0.9) * 100)}%
                 <input
                   type="range"
@@ -652,37 +620,36 @@ export const VoicePage: React.FC = () => {
               </label>
             </div>
 
-            <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+            <div className="voice-controls">
               <input
-                className="search-input"
-                style={{ flex: 1, minWidth: 220, height: 34 }}
+                className="search-input voice-input voice-input-grow"
                 value={ttsSample}
                 onChange={(e) => setTtsSample(e.target.value)}
                 placeholder="试听文本（留空则使用默认中文测试句）"
               />
-              <button className="btn btn-primary" disabled={ttsBusy} onClick={handleTtsTest}>
+              <button className="btn btn-primary voice-btn-gap-sm" disabled={ttsBusy} onClick={handleTtsTest}>
                 <Play size={13} />
-                <span style={{ marginLeft: 5 }}>{ttsBusy ? "播报中…" : "试听"}</span>
+                <span>{ttsBusy ? "播报中…" : "试听"}</span>
               </button>
-              <button className="btn" onClick={() => edcaApi.voiceTtsStop()}>
+              <button className="btn voice-btn-gap-sm" onClick={() => edcaApi.voiceTtsStop()}>
                 <Square size={13} />
-                <span style={{ marginLeft: 5 }}>停止播报</span>
+                <span>停止播报</span>
               </button>
             </div>
 
             {lastTtsError && (
-              <div style={{ marginTop: 8, fontSize: 12.5, color: "var(--status-danger, #ef4444)", display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <div className="voice-inline-err-row">
                 <span>{lastTtsError}</span>
                 {ttsMode === "api" && (
                   <button
-                    className="btn"
+                    className="btn voice-btn-gap-sm"
                     onClick={() => {
                       setLastTtsError("");
                       void patchVoice({ tts_mode: "local" }, "已手动切回「本地语音」");
                     }}
                   >
                     <Volume2 size={13} />
-                    <span style={{ marginLeft: 5 }}>切换至本地语音</span>
+                    <span>切换至本地语音</span>
                   </button>
                 )}
               </div>
@@ -698,17 +665,19 @@ export const VoicePage: React.FC = () => {
                   可口头说「这次用 DSH 看看……」临时切换，不覆盖默认 Agent。写入/删除/外发/提权操作必须本机确认。
                 </p>
               </div>
-              <button className="btn" disabled={probing} onClick={handleProbe}>
+              <button className="btn voice-btn-gap-sm" disabled={probing} onClick={handleProbe}>
                 <RefreshCw size={13} />
-                <span style={{ marginLeft: 5 }}>{probing ? "探测中…" : "重新探测"}</span>
+                <span>{probing ? "探测中…" : "重新探测"}</span>
               </button>
             </div>
 
-            <div style={{marginBottom:18}}>
-              <strong>MiniMax 对话 · 国内站</strong>
-              <p className="settings-section-desc">M3.1 Flash · {status?.chat_configured ? "已保存独立密钥" : "尚未填写密钥"}。按账户规则计费。语音合成密钥不变。</p>
-              <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
-                <input className="search-input" type="password" autoComplete="off" aria-label="MiniMax 对话 API Key" placeholder="输入新的对话 API Key" value={chatKey} onChange={e=>setChatKey(e.target.value)} />
+            <div className="voice-minimax-box">
+              <div>
+                <strong className="voice-minimax-title">MiniMax 对话 · 国内站</strong>
+                <p className="voice-minimax-desc">M3.1 Flash · {status?.chat_configured ? "已保存独立密钥" : "尚未填写密钥"}。按账户规则计费。语音合成密钥不变。</p>
+              </div>
+              <div className="voice-controls">
+                <input className="search-input voice-input voice-input-grow" type="password" autoComplete="off" aria-label="MiniMax 对话 API Key" placeholder="输入新的对话 API Key" value={chatKey} onChange={e=>setChatKey(e.target.value)} />
                 <button className="btn btn-primary" disabled={!chatKey.trim()} onClick={async()=>{
                   try {
                     await edcaApi.voiceChatKey(chatKey.trim()); setChatKey("");
@@ -722,16 +691,15 @@ export const VoicePage: React.FC = () => {
                   catch {setChatNotice("删除失败")}
                 }}>删除对话密钥</button>
               </div>
-              <div role="status">{chatNotice}</div>
-              <p><label><input type="checkbox" checked={!!st.chat_memory} onChange={e=>patchVoice({chat_memory:e.target.checked})}/> 使用 EDCA 个人记忆和最近 10 轮对话</label></p>
-              <p className="settings-section-desc">将相关脱敏片段及近期对话发送至 MiniMax。关闭会清空短期对话，保留长期记忆。</p>
-              <label><input type="checkbox" disabled={!st.chat_memory} checked={!!st.chat_memory && !!st.chat_auto_save} onChange={e=>patchVoice({chat_auto_save:e.target.checked})}/> 保存明确要求记住的内容和重要偏好、决定</label>
+              <div className="voice-status-msg" role="status">{chatNotice}</div>
+              <label className="voice-check-row"><input type="checkbox" checked={!!st.chat_memory} onChange={e=>patchVoice({chat_memory:e.target.checked})}/> 使用 EDCA 个人记忆和最近 10 轮对话</label>
+              <p className="voice-minimax-desc">将相关脱敏片段及近期对话发送至 MiniMax。关闭会清空短期对话，保留长期记忆。</p>
+              <label className={`voice-check-row ${!st.chat_memory ? "disabled" : ""}`}><input type="checkbox" disabled={!st.chat_memory} checked={!!st.chat_memory && !!st.chat_auto_save} onChange={e=>patchVoice({chat_auto_save:e.target.checked})}/> 保存明确要求记住的内容和重要偏好、决定</label>
             </div>
-            <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
-              <label style={{ fontSize: 12.5 }}>默认 Agent</label>
+            <div className="voice-default-row">
+              <label className="voice-field-label">默认 Agent</label>
               <select
-                className="space-select"
-                style={{ width: 200, margin: 0, height: 34 }}
+                className="space-select voice-select voice-select-md"
                 value={st.default_agent || "codex"}
                 onChange={(e) => patchVoice({ default_agent: e.target.value }, "已更新默认 Agent")}
               >
@@ -742,8 +710,7 @@ export const VoicePage: React.FC = () => {
                 <option value="workbuddy">WorkBuddy（仅手动复制）</option>
               </select>
               <input
-                className="search-input"
-                style={{ flex: 1, minWidth: 220, height: 34 }}
+                className="search-input voice-input voice-input-grow mono"
                 value={defaultDirInput}
                 onChange={(e) => setDefaultDirInput(e.target.value)}
                 placeholder="默认项目目录（如 D:\EDCA_Desktop_Release\edca_desktop）"
@@ -756,51 +723,41 @@ export const VoicePage: React.FC = () => {
               </button>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 10 }}>
+            <div className="voice-agent-grid">
               {Object.values(agents).map((a: any) => {
                 const badge = INVOCATION_LABEL[a.invocation_status] || INVOCATION_LABEL.unavailable;
                 return (
                   <div
                     key={a.agent_type}
-                    style={{
-                      border: "1px solid var(--border-subtle, rgba(255,255,255,0.12))",
-                      borderRadius: 10,
-                      padding: 12,
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 6,
-                    }}
+                    className="voice-agent-card"
                   >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                      <strong>{a.display_name}</strong>
+                    <div className="voice-agent-head">
+                      <strong className="voice-agent-name">{a.display_name}</strong>
                       <span className={badge.cls}>{badge.label}</span>
                     </div>
-                    <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                    <div className="voice-agent-meta">
                       {a.installed ? `版本：${a.version || "未知"} · 路径：${a.path}` : "本机未安装"}
                     </div>
-                    <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>{a.boundary_note}</div>
+                    <div className="voice-agent-note">{a.boundary_note}</div>
                     <input
-                      className="search-input"
-                      style={{ height: 30, fontSize: 12 }}
+                      className="search-input voice-input-compact"
                       value={aliasDrafts[a.agent_type] ?? ""}
                       onChange={(e) => setAliasDrafts((prev) => ({ ...prev, [a.agent_type]: e.target.value }))}
                       placeholder="语音别名（逗号分隔）"
                     />
                     <input
-                      className="search-input"
-                      style={{ height: 30, fontSize: 12 }}
+                      className="search-input voice-input-compact mono"
                       value={agentDirDrafts[a.agent_type] ?? ""}
                       onChange={(e) => setAgentDirDrafts((prev) => ({ ...prev, [a.agent_type]: e.target.value }))}
                       placeholder="专属项目目录（留空则用默认目录）"
                     />
-                    <div style={{ display: "flex", gap: 6, marginTop: 2 }}>
-                      <button className="btn" style={{ height: 28, fontSize: 12 }} onClick={() => handleSaveAgentProfile(a.agent_type)}>
+                    <div className="voice-agent-actions">
+                      <button className="btn" onClick={() => handleSaveAgentProfile(a.agent_type)}>
                         保存配置
                       </button>
                       {a.agent_type === "codex" && a.installed && (
                         <button
                           className="btn"
-                          style={{ height: 28, fontSize: 12 }}
                           onClick={async () => {
                             try {
                               await edcaApi.voiceCommand("让 Codex 看看当前项目有哪些未提交的改动", false);
@@ -835,35 +792,25 @@ export const VoicePage: React.FC = () => {
             </div>
 
             {pending && (
-              <div
-                style={{
-                  border: "1px solid var(--status-warn, #f59e0b)",
-                  borderRadius: 10,
-                  padding: 12,
-                  marginBottom: 12,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 6,
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
+              <div className="voice-confirm-box">
+                <div className="voice-confirm-head">
                   <ShieldAlert size={16} />
                   需要本机确认：{pending.display_name}
                 </div>
-                <div style={{ fontSize: 12.5 }}>{pending.reason}</div>
-                <div style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
+                <div className="voice-confirm-reason">{pending.reason}</div>
+                <div className="voice-confirm-meta">
                   目录：{pending.cwd} ｜ 指令：{pending.prompt}
                 </div>
-                <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+                <div className="voice-controls">
                   <button
-                    className="btn btn-primary"
+                    className="btn btn-primary voice-btn-gap-sm"
                     onClick={async () => {
                       await edcaApi.voiceConfirm(pending.task_id, true);
                       await refreshStatus(false);
                     }}
                   >
                     <CheckCircle2 size={13} />
-                    <span style={{ marginLeft: 5 }}>允许本次执行</span>
+                    <span>允许本次执行</span>
                   </button>
                   <button
                     className="btn btn-danger"
@@ -878,10 +825,9 @@ export const VoicePage: React.FC = () => {
               </div>
             )}
 
-            <div style={{ display: "flex", gap: 8, marginBottom: 10, flexWrap: "wrap" }}>
+            <div className="voice-controls">
               <input
-                className="search-input"
-                style={{ flex: 1, minWidth: 240, height: 34 }}
+                className="search-input voice-input voice-input-grow"
                 value={cmdInput}
                 onChange={(e) => setCmdInput(e.target.value)}
                 placeholder="模拟语音指令（如：让 Codex 看看当前项目有哪些未提交的改动 / 这次用 DSH 看看状态）"
@@ -913,12 +859,12 @@ export const VoicePage: React.FC = () => {
             </div>
 
             {task.state === "manual_required" && task.manual_prompt && (
-              <div style={{ fontSize: 12.5, padding: 10, borderRadius: 8, border: "1px solid var(--border-subtle, rgba(255,255,255,0.12))", marginBottom: 10 }}>
+              <div className="voice-manual-box">
                 <div>WorkBuddy 需手动复制指令（不会自动粘贴）：</div>
-                <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 6 }}>
-                  <code style={{ flex: 1, fontSize: 12 }}>{task.manual_prompt}</code>
+                <div className="voice-manual-row">
+                  <code className="voice-manual-code">{task.manual_prompt}</code>
                   <button
-                    className="btn"
+                    className="btn voice-btn-gap-sm"
                     onClick={() => {
                       navigator.clipboard?.writeText(task.manual_prompt);
                       setCopiedKey(true);
@@ -926,25 +872,25 @@ export const VoicePage: React.FC = () => {
                     }}
                   >
                     <Copy size={13} />
-                    <span style={{ marginLeft: 4 }}>{copiedKey ? "已复制" : "复制"}</span>
+                    <span>{copiedKey ? "已复制" : "复制"}</span>
                   </button>
                 </div>
               </div>
             )}
 
             {(task.summary || task.error) && (
-              <div style={{ fontSize: 12.5, padding: 10, borderRadius: 8, background: "rgba(255,255,255,0.04)", marginBottom: 10, whiteSpace: "pre-wrap" }}>
+              <div className="voice-summary-box">
                 {task.summary || task.error}
               </div>
             )}
 
-            <div style={{ fontSize: 12, color: "var(--ink-muted)", display: "flex", flexDirection: "column", gap: 4, maxHeight: 190, overflowY: "auto" }}>
+            <div className="voice-log">
               {events.length === 0 ? (
-                <span>暂无事件记录。</span>
+                <span className="voice-log-empty">暂无事件记录。</span>
               ) : (
                 events.slice(0, 20).map((ev, i) => (
-                  <div key={`${ev.ts}-${i}`}>
-                    <span style={{ opacity: 0.7 }}>{ev.ts}</span> · <strong>{ev.kind}</strong> · {ev.message}
+                  <div className="voice-log-row" key={`${ev.ts}-${i}`}>
+                    <span className="voice-log-ts">{ev.ts}</span> · <strong>{ev.kind}</strong> · {ev.message}
                   </div>
                 ))
               )}

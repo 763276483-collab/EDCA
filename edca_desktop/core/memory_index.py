@@ -125,6 +125,7 @@ class IndexedMemoryEntry:
         "vector_group_key",
         "vector_row_idx",
         "version_sig",
+        "unresolved_conflict_ids",
     )
 
     def __init__(
@@ -153,6 +154,7 @@ class IndexedMemoryEntry:
         vector_group_key: Optional[Tuple[str, int]],
         vector_row_idx: int,
         version_sig: str,
+        unresolved_conflict_ids: Tuple[str, ...] = (),
     ) -> None:
         self.memory_id = memory_id
         self.space_id = space_id
@@ -177,6 +179,7 @@ class IndexedMemoryEntry:
         self.vector_group_key = vector_group_key
         self.vector_row_idx = vector_row_idx
         self.version_sig = version_sig
+        self.unresolved_conflict_ids = unresolved_conflict_ids
 
 
 class VectorMatrixGroup:
@@ -270,6 +273,7 @@ def _build_snapshot_from_rows(
     data_version: int,
     built_at_iso: str,
     t_build_start: float,
+    conflict_map: Optional[Dict[str, Tuple[str, ...]]] = None,
 ) -> SpaceMemorySnapshot:
     intern = sys.intern
     entries: List[IndexedMemoryEntry] = []
@@ -408,6 +412,7 @@ def _build_snapshot_from_rows(
                 vector_group_key=v_gkey,
                 vector_row_idx=v_row,
                 version_sig=v_sig,
+                unresolved_conflict_ids=(conflict_map.get(str(memory_id), ()) if conflict_map else ()),
             )
         )
 
@@ -447,13 +452,20 @@ class MemoryIndexManager:
         self._last_data_version: Dict[str, int] = {}
         self._global_snapshot_gen: int = 0
         # Telemetry counters
+        self._seen_space_keys: set[Tuple[str, str]] = set()
         self._hits: int = 0
         self._misses: int = 0
         self._builds: int = 0
+        self._cold_builds: int = 0
+        self._post_write_rebuilds: int = 0
         self._stale_aborts: int = 0
         self._evictions: int = 0
         self._last_build_ms: float = 0.0
         self._total_build_ms: float = 0.0
+        self._build_lock_wait_ms_total: float = 0.0
+        self._last_build_lock_wait_ms: float = 0.0
+        self._db_lock_wait_ms_total: float = 0.0
+        self._last_db_lock_wait_ms: float = 0.0
 
     def _get_build_lock(self, key: Tuple[str, str]) -> threading.Lock:
         with self._lock:
@@ -477,6 +489,7 @@ class MemoryIndexManager:
         with self._lock:
             removed = self._evict_db_locked(db_id)
             self._last_data_version.pop(db_id, None)
+            self._seen_space_keys = {k for k in self._seen_space_keys if k[0] != db_id}
             bl_del = [k for k in self._build_locks if k[0] == db_id]
             for k in bl_del:
                 if not self._build_locks[k].locked():
@@ -497,6 +510,7 @@ class MemoryIndexManager:
         space_id: str,
         *,
         deadline: Optional[float] = None,
+        meta_out: Optional[Dict[str, Any]] = None,
     ) -> Optional[SpaceMemorySnapshot]:
         """Return a verified immutable snapshot for (db, space_id), or None to fall back safely.
 
@@ -537,11 +551,14 @@ class MemoryIndexManager:
                     and snap.data_version == dv
                 ):
                     self._hits += 1
+                    if meta_out is not None:
+                        meta_out["hit"] = True
                     return snap
             self._misses += 1
 
         # Single-flight rebuild per (db_instance_id, space_id), honoring request deadline.
         build_lock = self._get_build_lock(key)
+        t_bl0 = time.perf_counter()
         if deadline is None:
             build_lock.acquire()
         else:
@@ -550,6 +567,12 @@ class MemoryIndexManager:
                 raise LockBudgetExceeded("index_build_lock_timeout")
             if not build_lock.acquire(timeout=rem):
                 raise LockBudgetExceeded("index_build_lock_timeout")
+        bl_wait_ms = (time.perf_counter() - t_bl0) * 1000.0
+        with self._lock:
+            self._build_lock_wait_ms_total += bl_wait_ms
+            self._last_build_lock_wait_ms = bl_wait_ms
+        if meta_out is not None:
+            meta_out["build_lock_wait_ms"] = meta_out.get("build_lock_wait_ms", 0.0) + bl_wait_ms
         try:
             state_before = db.index_state_token(space_id, deadline=deadline)
             if state_before["in_transaction"]:
@@ -575,15 +598,29 @@ class MemoryIndexManager:
                     ):
                         # Another thread completed the rebuild while we waited.
                         self._hits += 1
+                        if meta_out is not None:
+                            meta_out["hit"] = True
                         return snap
 
             # Step 1: read compact raw rows from SQLite under db._lock (1 query, no N+1).
             t_build0 = time.perf_counter()
+            t_dbl0 = time.perf_counter()
             with _acquire_lock_budget(db._lock, deadline):
+                dbl_wait_ms = (time.perf_counter() - t_dbl0) * 1000.0
+                with self._lock:
+                    self._db_lock_wait_ms_total += dbl_wait_ms
+                    self._last_db_lock_wait_ms = dbl_wait_ms
+                if meta_out is not None:
+                    meta_out["db_lock_wait_ms"] = meta_out.get("db_lock_wait_ms", 0.0) + dbl_wait_ms
                 st_read = db.index_state_token(space_id, deadline=deadline)
                 if st_read["in_transaction"]:
                     return None
                 rows = db.list_memories_for_index_rows(space_id=space_id, include_superseded=True, deadline=deadline)
+                conflict_map = (
+                    db.get_space_unresolved_conflict_map(space_id, deadline=deadline)
+                    if hasattr(db, "get_space_unresolved_conflict_map")
+                    else {}
+                )
 
             # Step 2: tokenize & build normalized float32 matrix OUTSIDE db._lock.
             built_iso = now_iso()
@@ -602,6 +639,7 @@ class MemoryIndexManager:
                 data_version=st_read["data_version"],
                 built_at_iso=built_iso,
                 t_build_start=t_build0,
+                conflict_map=conflict_map,
             )
 
             # Step 3: verify DB state did not mutate during snapshot construction.
@@ -650,8 +688,18 @@ class MemoryIndexManager:
                 self._last_data_version[db_id] = st_read["data_version"]
                 self._snapshots[key] = new_snap
                 self._builds += 1
+                is_cold = key not in self._seen_space_keys
+                if is_cold:
+                    self._seen_space_keys.add(key)
+                    self._cold_builds += 1
+                else:
+                    self._post_write_rebuilds += 1
                 self._last_build_ms = new_snap.build_time_ms
                 self._total_build_ms += new_snap.build_time_ms
+            if meta_out is not None:
+                meta_out["cold_build"] = is_cold
+                meta_out["post_write_rebuild"] = not is_cold
+                meta_out["build_ms"] = new_snap.build_time_ms
             return new_snap
         finally:
             build_lock.release()
@@ -661,10 +709,16 @@ class MemoryIndexManager:
             self._hits = 0
             self._misses = 0
             self._builds = 0
+            self._cold_builds = 0
+            self._post_write_rebuilds = 0
             self._stale_aborts = 0
             self._evictions = 0
             self._last_build_ms = 0.0
             self._total_build_ms = 0.0
+            self._build_lock_wait_ms_total = 0.0
+            self._last_build_lock_wait_ms = 0.0
+            self._db_lock_wait_ms_total = 0.0
+            self._last_db_lock_wait_ms = 0.0
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:
@@ -674,6 +728,8 @@ class MemoryIndexManager:
                 "hits": self._hits,
                 "misses": self._misses,
                 "builds": self._builds,
+                "cold_builds": self._cold_builds,
+                "post_write_rebuilds": self._post_write_rebuilds,
                 "stale_aborts": self._stale_aborts,
                 "evictions": self._evictions,
                 "hit_rate": round(self._hits / total_req, 4) if total_req > 0 else 0.0,
@@ -685,4 +741,8 @@ class MemoryIndexManager:
                 "approx_vector_bytes": sum(s.approx_vector_bytes for s in snaps),
                 "last_build_ms": round(self._last_build_ms, 3),
                 "total_build_ms": round(self._total_build_ms, 3),
+                "last_build_lock_wait_ms": round(self._last_build_lock_wait_ms, 3),
+                "build_lock_wait_ms_total": round(self._build_lock_wait_ms_total, 3),
+                "last_db_lock_wait_ms": round(self._last_db_lock_wait_ms, 3),
+                "db_lock_wait_ms_total": round(self._db_lock_wait_ms_total, 3),
             }

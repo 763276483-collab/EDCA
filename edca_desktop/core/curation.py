@@ -26,18 +26,35 @@ def unique_ids(value, maximum=100):
     return value
 
 
-def _session(db, sid, space):
-    row = db.conn.execute("SELECT * FROM sessions WHERE session_id=? AND space_id=? AND excluded=0 AND deleted_at IS NULL",
-                          (sid, space)).fetchone()
-    require(row, "会话已排除、删除或不在本次空间。")
-    messages = db.get_session_messages(sid)
+class AmbiguousSessionError(InvalidDraft):
+    def __init__(self, message: str, candidates: list):
+        super().__init__(message)
+        self.candidates = candidates
+
+
+def _session(db, sid, space, connection_id=None):
+    row, err, cands = db.resolve_session_scope(
+        sid, space_id=space, connection_id=connection_id, include_deleted=False
+    )
+    if err == "session_ambiguous":
+        safe = [
+            {k: c[k] for k in ("internal_session_id", "space_id", "connection_id")}
+            for c in cands
+            if c.get("deleted_at") is None
+        ]
+        raise AmbiguousSessionError("同名会话属于多个连接，请改用具体会话编号重新选择。", safe)
+    require(not err and row is not None and not row["excluded"] and row["deleted_at"] is None,
+            "会话已排除、删除或不在本次空间。")
+    messages = db.get_session_messages(
+        row["internal_session_id"], space_id=space, connection_id=row["connection_id"]
+    )
     require(all(m["owner_id"] == "local_user" and m["space_id"] == space and
                 m["connection_id"] == row["connection_id"] for m in messages),
             "会话包含不同用户、连接或空间，请分开整理。")
     require(not any(REFUSAL.search(m["text"]) for m in messages
                     if m["role"] == "user" and not is_curation_exchange(m["text"])),
             "选中的会话含隐私或拒绝保存标记，已暂停整理。请改选会话或粘贴获准的片段。")
-    return row["agent_type"], messages
+    return row["internal_session_id"], row["session_id"], row["agent_type"], messages
 
 
 def _existing(db, mid, space):
@@ -48,10 +65,10 @@ def _existing(db, mid, space):
     if m["source_message_id"]:
         mids.add(m["source_message_id"])
     for msg_id in mids:
-        r = db.conn.execute("SELECT session_id FROM messages WHERE message_id=? AND deleted_at IS NULL "
+        r = db.conn.execute("SELECT session_id, connection_id FROM messages WHERE message_id=? AND deleted_at IS NULL "
                             "AND tombstoned_no_regen=0 AND owner_id='local_user' AND space_id=?", (msg_id, space)).fetchone()
         require(r, "已有记忆的来源已失效。")
-        _session(db, r["session_id"], space)
+        _session(db, r["session_id"], space, connection_id=r["connection_id"])
     require(not REFUSAL.search(m["summary"] + "\n" + m["verbatim_quote"]), "已有记忆包含隐私或拒绝保存标记。")
     c = m.get("curation", {})
     return {"existing_id": mid, "memory": sanitize(m["summary"]), "topic": sanitize(c.get("topic", "")),
@@ -62,9 +79,13 @@ def _existing(db, mid, space):
 def _snapshot(db, space, sessions, manual, existing, batch_id):
     sp = next((s for s in db.list_spaces() if s["space_id"] == space and not s["excluded"]), None)
     require(sp and space != "all", "请选择一个可用的记忆空间。")
-    messages, sources = list(manual), {}
+    messages, sources, resolved_sessions = list(manual), {}, []
+    seen_isids = set()
     for index, sid in enumerate(sessions, 1):
-        agent, rows = _session(db, sid, space)
+        isid, host_sid, agent, rows = _session(db, sid, space)
+        require(isid not in seen_isids, "选择了重复的会话，请重新选择。")
+        seen_isids.add(isid)
+        resolved_sessions.append(isid)
         for m in rows:
             if m["tombstoned_no_regen"] or m["role"] not in ("user", "assistant", "tool") or is_curation_exchange(m["text"]):
                 continue
@@ -74,13 +95,13 @@ def _snapshot(db, space, sessions, manual, existing, batch_id):
             mid = m["message_id"]
             messages.append({"id": mid, "text": text, "role": m["role"], "recorded_at": sanitize(m["recorded_at"]),
                              "conversation": index})
-            sources[mid] = (sid, sanitize(agent))
+            sources[mid] = (host_sid, sanitize(agent))
     require(messages, EMPTY)
     data = {"batch_id": batch_id, "space": sanitize(sp["name"]), "messages": messages,
             "existing_memories": [_existing(db, i, space) for i in existing]}
     require(len(messages) <= 500 and len(json.dumps(data, ensure_ascii=False)) <= 120000,
             "批次过大，请减少会话或按话题分批粘贴。每批最多 500 条、12 万字符，不会截断原文。")
-    return data, sources
+    return data, sources, resolved_sessions
 
 
 def local_model(port, model=None, packet=None):
@@ -131,8 +152,8 @@ class Batch:
 
     def check(self, db):
         require(time.monotonic() < self.expires, "批次已过期，请重新选择。")
-        snapshot = _snapshot(db, self.space, self.sessions, self.manual, self.existing, self.packet["batch_id"])
-        require(snapshot == (self.packet, self.sources), "整理范围或原文已变化，请重新预览。")
+        packet, sources, resolved = _snapshot(db, self.space, self.sessions, self.manual, self.existing, self.packet["batch_id"])
+        require((packet, sources, resolved) == (self.packet, self.sources, self.sessions), "整理范围或原文已变化，请重新预览。")
 
 
 class Curator:
@@ -176,12 +197,12 @@ class Curator:
                 manual = manual_messages(body.get("text", ""))
                 require(bool(sessions) != bool(manual), EMPTY if not sessions else "请分别整理粘贴内容和已归档会话。")
                 batch_id = "manual" if manual else new_id("batch")
-                packet, sources = _snapshot(db, space, sessions, manual, selected, batch_id)
+                packet, sources, resolved_sessions = _snapshot(db, space, sessions, manual, selected, batch_id)
                 key = secrets.token_urlsafe(24)
                 if len(self.batches) >= 16:
                     self.batches.pop(next(iter(self.batches)))
-                self.batches[key] = Batch(db, space, sessions, manual, selected, packet, sources, time.monotonic() + TTL)
-                return {"handle": key, "packet": packet, "ttl_seconds": TTL}
+                self.batches[key] = Batch(db, space, resolved_sessions, manual, selected, packet, sources, time.monotonic() + TTL)
+                return {"handle": key, "space_id": space, "packet": packet, "ttl_seconds": TTL}
             b = self._get(key)
             if op == "prompt":
                 return {"prompt": INSTRUCTIONS + "\n\n" + json.dumps(b.packet, ensure_ascii=False, indent=2)}
@@ -190,6 +211,10 @@ class Curator:
                 b.draft, b.review_id = draft, secrets.token_urlsafe(20)
                 return {"draft": draft, "review_id": b.review_id}
             if op == "save":
+                # Older clients do not send this precondition. Never redirect a batch.
+                if "expected_space_id" in body:
+                    require(isinstance(body["expected_space_id"], str) and body["expected_space_id"] == b.space,
+                            "确认的空间与批次不一致，请重新预览。")
                 require(body.get("confirmed") is True and b.draft and body.get("review_id") == b.review_id,
                         "请先核对本次候选，再确认保存。")
                 ids = unique_ids(body.get("item_ids"), 200)
@@ -198,7 +223,7 @@ class Curator:
                 require(all(it["status"] != "待确认" for it in chosen), "请先澄清待确认问题，再重新整理。")
                 saved = self._save(b, chosen)
                 self.batches.pop(key, None)
-                return saved
+                return {**saved, "space_id": b.space, "space_name": b.packet["space"]}
             require(op == "run", "未知整理操作。")
         # Do not hold the review lock or a SQLite transaction during inference.
         result = local_model(body.get("port"), body.get("model"), b.packet)

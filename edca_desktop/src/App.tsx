@@ -22,13 +22,14 @@ import {
   MemoryItem,
   RECOMMENDED_CATEGORIES,
 } from "./api/edcaClient";
-import { MemoryStarfield, getKindLabel } from "./components/MemoryStarfield";
+import { MemoryStarfield, getClusterKey, getKindLabel } from "./components/MemoryStarfield";
 import { FusionModal } from "./components/FusionModal";
 import { FusionWorkbenchPage } from "./pages/FusionWorkbenchPage";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
 import { DeviceLinkPage } from "./pages/DeviceLinkPage";
 import { GroupChatPage } from "./pages/GroupChatPage";
 import { ExperiencePage } from "./pages/ExperiencePage";
+import { UsagePage } from "./pages/UsagePage";
 import { SessionsPage } from "./pages/SessionsPage";
 import { SettingsPage, SettingsToolKey } from "./pages/SettingsPage";
 import { CuratorPage } from "./pages/CuratorPage";
@@ -38,12 +39,21 @@ const TOP_NAV = [
   ["starfield", "星海图谱"],
   ["groups", "群聊协作"],
   ["experience", "经验总结"],
+  ["usage", "用量统计"],
   ["device-link", "设备互联"],
   ["connections", "连接"],
   ["settings", "设置"],
 ] as const;
 
 type NavKey = (typeof TOP_NAV)[number][0];
+
+const CLUSTER_COLORS: Record<string, string> = {
+  fused: "var(--cluster-fused)",
+  experience: "var(--cluster-experience)",
+  decision_fact: "var(--cluster-fact)",
+  preference: "var(--cluster-preference)",
+  plan: "var(--cluster-plan)",
+};
 
 const SETTINGS_TOOL_META: Record<SettingsToolKey, { title: string; hint: string }> = {
   fusion: {
@@ -318,8 +328,9 @@ export const App: React.FC = () => {
       {/* Strict 3-Zone Top Navigation Bar */}
       <header className="obs-topbar">
         <button className="obs-brand" onClick={() => setNav("starfield")}>
-          <img src="/icon.svg" alt="EDCA" width={24} height={24} style={{ borderRadius: 6, flexShrink: 0 }} />
+          <img src="/icon.svg" alt="EDCA" width={28} height={28} style={{ borderRadius: 8, flexShrink: 0 }} />
           <span>EDCA</span>
+          <span className="obs-brand-tag">R6</span>
         </button>
 
         <nav className="obs-nav" aria-label="主导航">
@@ -507,16 +518,14 @@ export const App: React.FC = () => {
                   (selected ? (
                     <>
                       <div>
-                        <div className="meta-line" style={{ marginBottom: 6 }}>
-                          <span style={{ color: selected.is_fused ? "var(--accent)" : "var(--ink-secondary)", fontWeight: 600 }}>
+                        <div className="meta-line" style={{ marginBottom: 8 }}>
+                          <span className="chip chip-accent">
+                            <span className="cluster-dot" style={{ background: CLUSTER_COLORS[getClusterKey(selected)] }} />
                             {selected.category || getKindLabel(selected)}
                           </span>
-                          <span className="meta-sep">·</span>
-                          <span>{spaceNameMap.get(selected.space_id) || selected.space_id}</span>
-                          <span className="meta-sep">·</span>
-                          <span>{selected.source_agent}</span>
-                          <span className="meta-sep">·</span>
-                          <span className="mono">{selected.recorded_at.slice(0, 10)}</span>
+                          <span className="chip">{spaceNameMap.get(selected.space_id) || selected.space_id}</span>
+                          <span className="chip">{selected.source_agent}</span>
+                          <span className="mono" style={{ color: "var(--ink-muted)" }}>{selected.recorded_at.slice(0, 10)}</span>
                         </div>
                         <div className="meta-line" style={{ marginBottom: 8, fontSize: 11.5 }}>
                           <span>
@@ -537,7 +546,7 @@ export const App: React.FC = () => {
                             </>
                           )}
                         </div>
-                        <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, lineHeight: 1.5 }}>
+                        <h3 className="detail-title">
                           {selected.pinned ? "★ " : ""}
                           {selected.summary}
                         </h3>
@@ -552,9 +561,15 @@ export const App: React.FC = () => {
                       </div>
 
                       {selected.entities && selected.entities.length > 0 && (
-                        <div className="meta-line">
-                          <span style={{ color: "var(--ink-secondary)" }}>核心实体：</span>
-                          <span style={{ color: "var(--ink-primary)" }}>{selected.entities.join(" · ")}</span>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          <div className="obs-section-title">
+                            <span>核心实体</span>
+                          </div>
+                          <div className="chip-row">
+                            {selected.entities.map((e) => (
+                              <span key={e} className="chip chip-violet">{e}</span>
+                            ))}
+                          </div>
                         </div>
                       )}
 
@@ -575,8 +590,10 @@ export const App: React.FC = () => {
                         </div>
                         {!editingMeta ? (
                           selected.keywords.length > 0 ? (
-                            <div className="meta-line" style={{ color: "var(--ink-primary)" }}>
-                              <span>{selected.keywords.join(" · ")}</span>
+                            <div className="chip-row">
+                              {selected.keywords.map((k) => (
+                                <span key={k} className="chip">{k}</span>
+                              ))}
                             </div>
                           ) : (
                             <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
@@ -587,32 +604,13 @@ export const App: React.FC = () => {
                           <div className="quote-box" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                               {editKeywords.map((tag) => (
-                                <span
-                                  key={tag}
-                                  style={{
-                                    display: "inline-flex",
-                                    alignItems: "center",
-                                    gap: 4,
-                                    padding: "2px 7px",
-                                    borderRadius: 5,
-                                    border: "1px solid var(--border-strong)",
-                                    fontSize: 12,
-                                    color: "var(--ink-primary)",
-                                  }}
-                                >
+                                <span key={tag} className="chip chip-accent">
                                   {tag}
                                   <button
                                     type="button"
+                                    className="chip-remove"
                                     aria-label={`移除标签 ${tag}`}
                                     onClick={() => setEditKeywords((prev) => prev.filter((k) => k !== tag))}
-                                    style={{
-                                      border: "none",
-                                      background: "transparent",
-                                      color: "var(--ink-muted)",
-                                      cursor: "pointer",
-                                      padding: 0,
-                                      display: "inline-flex",
-                                    }}
                                   >
                                     <X size={12} />
                                   </button>
@@ -906,8 +904,10 @@ export const App: React.FC = () => {
                       )}
                     </>
                   ) : (
-                    <div style={{ padding: "40px 12px", textAlign: "center", color: "var(--ink-muted)" }}>
-                      点击左侧星海中的任意记忆节点，即可查看原话出处、关联网络与融合谱系。
+                    <div className="empty">
+                      <div className="empty-icon"><Sparkles size={22} /></div>
+                      <div className="empty-title">尚未选中星辰</div>
+                      <div className="empty-hint">点击左侧星海中的任意记忆节点，即可查看原话出处、关联网络与融合谱系。</div>
                     </div>
                   ))}
 
@@ -925,37 +925,43 @@ export const App: React.FC = () => {
                       ).map(([k, lbl]) => (
                         <button
                           key={k}
-                          className={`tab-btn ${listFilter === k ? "active" : ""}`}
-                          style={{ border: "1px solid var(--border-hairline)" }}
+                          className={`filter-chip ${listFilter === k ? "active" : ""}`}
                           onClick={() => setListFilter(k)}
                         >
                           {lbl}
                         </button>
                       ))}
                     </div>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                      {filteredListNodes.length === 0 && (
+                        <div className="empty">
+                          <div className="empty-icon"><Search size={22} /></div>
+                          <div className="empty-title">暂无记忆</div>
+                          <div className="empty-hint">当前筛选条件下没有匹配的记忆，试试切换筛选或清空搜索词。</div>
+                        </div>
+                      )}
                       {filteredListNodes.map((m) => (
                         <div
                           key={m.memory_id}
-                          className={`lineage-item ${selected?.memory_id === m.memory_id ? "selected" : ""}`}
-                          style={{
-                            borderColor: selected?.memory_id === m.memory_id ? "var(--accent)" : undefined,
-                          }}
+                          className={`memory-row ${selected?.memory_id === m.memory_id ? "selected" : ""}`}
                           onClick={() => {
                             setSelected(m);
                             setInspectorTab("detail");
                           }}
                         >
-                          <div className="meta-line" style={{ marginBottom: 4 }}>
-                            <span style={{ color: m.is_fused ? "var(--accent)" : "var(--ink-secondary)" }}>
-                              {getKindLabel(m)}
-                            </span>
+                          <div className="memory-row-head">
+                            <span className="cluster-dot" style={{ background: CLUSTER_COLORS[getClusterKey(m)] }} />
+                            <div className="memory-summary clamp-2">{m.summary}</div>
+                          </div>
+                          <div className="memory-meta">
+                            <span>{getKindLabel(m)}</span>
                             <span className="meta-sep">·</span>
                             <span>{m.source_agent}</span>
                             <span className="meta-sep">·</span>
                             <span className="mono">{m.recorded_at.slice(0, 10)}</span>
+                            {m.pinned && <span className="chip chip-warn">已固定</span>}
+                            {m.is_fused && <span className="chip chip-accent">融合</span>}
                           </div>
-                          <div style={{ fontSize: 13, fontWeight: 500, lineHeight: 1.5 }}>{m.summary}</div>
                         </div>
                       ))}
                     </div>
@@ -968,8 +974,10 @@ export const App: React.FC = () => {
                       系统根据语义重叠度与跨端线索自动发现可融合的记忆簇，融合后会在星海中心生成带完整原话谱系的新主星。
                     </div>
                     {suggestions.length === 0 ? (
-                      <div style={{ padding: "32px 12px", textAlign: "center", color: "var(--ink-muted)" }}>
-                        暂无新的自动融合推荐。你可以在星海右上角点击「圈选融合」自由选择任意 2 条记忆。
+                      <div className="empty">
+                        <div className="empty-icon"><GitMerge size={22} /></div>
+                        <div className="empty-title">暂无自动融合推荐</div>
+                        <div className="empty-hint">你可以在星海右上角点击「圈选融合」自由选择任意 2 条记忆。</div>
                       </div>
                     ) : (
                       suggestions.map((sug) => (
@@ -1026,6 +1034,9 @@ export const App: React.FC = () => {
             }}
           />
         )}
+
+        {/* VIEW 2.3: Unified Local Token & Cost Usage Analytics */}
+        {nav === "usage" && <UsagePage />}
 
         {/* VIEW 2.5: Desktop Device Link (Embedded Tailscale, Host & Client Dual-Role) */}
         {nav === "device-link" && (
@@ -1191,7 +1202,10 @@ export const App: React.FC = () => {
           >
             <div className="modal-header">
               <div>
-                <strong style={{ fontSize: 16.5 }}>记录一条新记忆</strong>
+                <strong style={{ fontSize: 16.5, display: "flex", alignItems: "center", gap: 8 }}>
+                  <Plus size={17} style={{ color: "var(--accent)" }} />
+                  记录一条新记忆
+                </strong>
                 <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 3 }}>
                   保存后将生成本机语义向量并在星海图谱中建立关联，可供所有已授权 AI 跨端检索。
                 </div>
@@ -1246,20 +1260,11 @@ export const App: React.FC = () => {
                 </label>
               </div>
               <textarea
+                className="textarea"
                 rows={4}
                 value={newMemText}
                 onChange={(e) => setNewMemText(e.target.value)}
                 placeholder="记下一条决定、偏好、经历或项目结论..."
-                style={{
-                  width: "100%",
-                  padding: "10px 12px",
-                  borderRadius: 8,
-                  border: "1px solid var(--border-hairline)",
-                  background: "var(--bg-app)",
-                  color: "var(--ink-primary)",
-                  fontSize: 13.5,
-                  lineHeight: 1.65,
-                }}
               />
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
                 <button className="btn" onClick={() => setShowAddModal(false)}>

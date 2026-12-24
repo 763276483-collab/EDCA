@@ -1,0 +1,215 @@
+/* ============================================================================
+ * 记忆融合工坊页 — 建立在 tokens.css 设计系统之上
+ * ========================================================================== */
+.fus-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.fus-title {
+  margin: 0;
+  font-size: 20px;
+}
+
+.fus-sub {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink-secondary);
+  max-width: 72ch;
+}
+
+.fus-scroll {
+  max-width: 1120px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 20px 24px 48px;
+  box-sizing: border-box;
+}
+
+.fus-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.fus-lineage {
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  background: var(--bg-panel);
+  box-shadow: var(--rim), var(--shadow-sm);
+  padding: 20px;
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) 36px minmax(0, 1fr);
+  gap: 16px;
+  align-items: center;
+}
+
+.fus-sources {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fus-source-text {
+  font-size: 13px;
+  color: var(--ink-primary);
+  line-height: 1.55;
+}
+
+.fus-converge {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  color: var(--accent);
+  gap: 6px;
+}
+
+.fus-result {
+  padding: 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-accent);
+  background: var(--accent-soft);
+  box-shadow: var(--rim);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fus-result-topic {
+  color: var(--accent);
+}
+
+.fus-result-summary {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.6;
+  color: var(--ink-primary);
+}
+
+.fus-result-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.fus-suggestion {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.fus-suggestion-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.fus-suggestion-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fus-suggestion-title strong {
+  font-size: 15.5px;
+}
+
+.fus-suggestion-reason {
+  font-size: 13px;
+  color: var(--ink-secondary);
+  margin-top: 4px;
+  line-height: 1.6;
+}
+
+.fus-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.fus-quote-text {
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.fus-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.fus-toolbar .search-input {
+  max-width: 380px;
+}
+
+.fus-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.fus-pick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: 10px;
+}
+
+.fus-pick {
+  text-align: left;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel);
+  color: var(--ink-primary);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-shadow: var(--rim);
+  transition: border-color 150ms var(--ease), background 150ms var(--ease), transform 150ms var(--ease), box-shadow 150ms var(--ease);
+}
+
+.fus-pick:hover {
+  border-color: var(--border-accent);
+  transform: translateY(-1px);
+}
+
+.fus-pick.chosen {
+  border-color: var(--border-accent);
+  background: var(--bg-selected);
+  box-shadow: 0 0 0 1px var(--border-accent) inset, 0 0 16px rgba(94, 234, 212, 0.1);
+}
+
+.fus-pick-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.fus-pick-summary {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+@media (max-width: 860px) {
+  .fus-lineage {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .fus-converge {
+    flex-direction: row;
+    justify-content: center;
+  }
+}

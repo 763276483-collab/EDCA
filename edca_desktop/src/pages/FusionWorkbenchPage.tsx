@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import "../styles/pages-fusion.css";
 import { ArrowRight, Check, GitMerge, Layers, Sparkles } from "lucide-react";
 import { FusionSuggestion, MemoryItem } from "../api/edcaClient";
 import { getKindLabel } from "../components/MemoryStarfield";
@@ -48,14 +49,14 @@ export const FusionWorkbenchPage: React.FC<FusionWorkbenchPageProps> = ({
   };
 
   return (
-    <main className="edca-main">
+    <main className="edca-main fus-page">
       <div className="edca-topbar">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 16, flexWrap: "wrap" }}>
+        <div className="fus-head">
           <div>
-            <h2 style={{ margin: 0, fontSize: 19, fontWeight: 600 }}>记忆融合工坊</h2>
-            <div style={{ fontSize: 13, color: "var(--ink-secondary)", marginTop: 3 }}>
+            <h2 className="page-title fus-title">记忆融合工坊</h2>
+            <p className="fus-sub">
               把分散在不同 AI 客户端中关于同一主题的多条零散记忆，合并成一条带完整原话谱系的综合记忆，减少重复并提升检索准确度。
-            </div>
+            </p>
           </div>
           <div className="tab-group" role="tablist">
             <button className={`tab-btn ${tab === "lineages" ? "active" : ""}`} onClick={() => setTab("lineages")}>
@@ -71,30 +72,19 @@ export const FusionWorkbenchPage: React.FC<FusionWorkbenchPageProps> = ({
         </div>
       </div>
 
-      <div className="timeline-scroll" style={{ maxWidth: 1120, width: "100%", margin: "0 auto" }}>
+      <div className="timeline-scroll fus-scroll">
         {tab === "lineages" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+          <div className="fus-list">
             {fusedNodes.length === 0 ? (
-              <div style={{ padding: "56px 16px", textAlign: "center", color: "var(--ink-muted)" }}>
-                尚未生成融合记忆。可前往「待融合发现」或「手动组合融合」开始第一次记忆融合。
+              <div className="empty">
+                <div className="empty-title">尚未生成融合记忆</div>
+                <div className="empty-hint">可前往「待融合发现」或「手动组合融合」开始第一次记忆融合。</div>
               </div>
             ) : (
               fusedNodes.map((fm) => (
-                <article
-                  key={fm.memory_id}
-                  style={{
-                    border: "1px solid var(--border-hairline)",
-                    borderRadius: 12,
-                    background: "var(--bg-panel)",
-                    padding: 20,
-                    display: "grid",
-                    gridTemplateColumns: "minmax(0, 1.15fr) 36px minmax(0, 1fr)",
-                    gap: 16,
-                    alignItems: "center",
-                  }}
-                >
+                <article key={fm.memory_id} className="fus-lineage">
                   {/* Source memories feeding into fusion */}
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div className="fus-sources">
                     <div className="obs-section-title">
                       <span>源记忆碎片（{fm.fusion?.sources.length || 0} 条）</span>
                       <span className="mono">{spaceNameMap.get(fm.space_id) || fm.space_id}</span>
@@ -111,48 +101,36 @@ export const FusionWorkbenchPage: React.FC<FusionWorkbenchPageProps> = ({
                           <span className="meta-sep">·</span>
                           <span className="mono">{src.recorded_at.slice(0, 10)}</span>
                         </div>
-                        <div style={{ fontSize: 13, color: "var(--ink-primary)", lineHeight: 1.55 }}>{src.summary}</div>
+                        <div className="fus-source-text">{src.summary}</div>
                       </div>
                     ))}
                   </div>
 
                   {/* Convergence Indicator */}
-                  <div style={{ display: "flex", flexDirection: "column", alignItems: "center", color: "var(--accent)", gap: 6 }}>
+                  <div className="fus-converge">
                     <GitMerge size={18} />
                     <ArrowRight size={15} />
                   </div>
 
                   {/* Synthesized Fused Memory */}
-                  <div
-                    style={{
-                      padding: 16,
-                      borderRadius: 10,
-                      border: "1px solid rgba(94, 234, 212, 0.28)",
-                      background: "rgba(94, 234, 212, 0.05)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 10,
-                    }}
-                  >
-                    <div className="meta-line" style={{ color: "var(--accent)" }}>
+                  <div className="fus-result">
+                    <div className="meta-line fus-result-topic">
                       <Layers size={13} />
-                      <strong style={{ fontWeight: 600 }}>{fm.fusion?.topic || "融合记忆"}</strong>
+                      <strong>{fm.fusion?.topic || "融合记忆"}</strong>
                       <span className="meta-sep">·</span>
                       <span className="mono">{fm.recorded_at.slice(0, 10)}</span>
                     </div>
-                    <div style={{ fontSize: 15, fontWeight: 600, lineHeight: 1.6, color: "var(--ink-primary)" }}>
-                      {fm.summary}
-                    </div>
+                    <div className="fus-result-summary">{fm.summary}</div>
                     {fm.fusion?.shared_clues && fm.fusion.shared_clues.length > 0 && (
                       <div className="meta-line">
                         <span>共享线索：{fm.fusion.shared_clues.join(" · ")}</span>
                       </div>
                     )}
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 4 }}>
+                    <div className="fus-result-foot">
                       <span className="meta-line">
                         {fm.deliveries.length > 0 ? `已跨端交付 ${fm.deliveries.length} 次` : "已进入热检索索引"}
                       </span>
-                      <button className="btn" style={{ height: 30, fontSize: 12 }} onClick={() => onJumpToStar(fm.memory_id)}>
+                      <button className="btn btn-sm" onClick={() => onJumpToStar(fm.memory_id)}>
                         在星海中定位
                       </button>
                     </div>
@@ -164,10 +142,11 @@ export const FusionWorkbenchPage: React.FC<FusionWorkbenchPageProps> = ({
         )}
 
         {tab === "suggestions" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <div className="fus-list">
             {suggestions.length === 0 ? (
-              <div style={{ padding: "56px 16px", textAlign: "center", color: "var(--ink-muted)" }}>
-                当前空间的强关联碎片均已完成融合，你也可以切换到「手动组合融合」自由合并任意记忆。
+              <div className="empty">
+                <div className="empty-title">没有待融合的发现</div>
+                <div className="empty-hint">当前空间的强关联碎片均已完成融合，你也可以切换到「手动组合融合」自由合并任意记忆。</div>
               </div>
             ) : (
               suggestions.map((sug) => {
@@ -175,18 +154,18 @@ export const FusionWorkbenchPage: React.FC<FusionWorkbenchPageProps> = ({
                   .map((id) => nodeMap.get(id))
                   .filter((m): m is MemoryItem => Boolean(m));
                 return (
-                  <article key={sug.id} className="disclosure-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+                  <article key={sug.id} className="disclosure-card fus-suggestion">
+                    <div className="fus-suggestion-head">
                       <div>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <div className="fus-suggestion-title">
                           <Sparkles size={15} color="var(--accent)" />
-                          <strong style={{ fontSize: 15.5 }}>{sug.topic}</strong>
+                          <strong>{sug.topic}</strong>
                           <span className="meta-line">
                             <span className="meta-sep">·</span>
                             <span>{spaceNameMap.get(sug.space_id) || sug.space_id}</span>
                           </span>
                         </div>
-                        <div style={{ fontSize: 13, color: "var(--ink-secondary)", marginTop: 4 }}>{sug.reason}</div>
+                        <div className="fus-suggestion-reason">{sug.reason}</div>
                       </div>
                       <button
                         className="btn btn-primary"
@@ -201,9 +180,9 @@ export const FusionWorkbenchPage: React.FC<FusionWorkbenchPageProps> = ({
                         审核并融合（{items.length} 条）
                       </button>
                     </div>
-                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 10 }}>
+                    <div className="fus-grid">
                       {items.map((m) => (
-                        <div key={m.memory_id} className="quote-box" style={{ padding: "10px 12px" }}>
+                        <div key={m.memory_id} className="quote-box">
                           <div className="meta-line" style={{ marginBottom: 4 }}>
                             <span>{getKindLabel(m)}</span>
                             <span className="meta-sep">·</span>
@@ -211,7 +190,7 @@ export const FusionWorkbenchPage: React.FC<FusionWorkbenchPageProps> = ({
                             <span className="meta-sep">·</span>
                             <span className="mono">{m.recorded_at.slice(0, 10)}</span>
                           </div>
-                          <div style={{ fontSize: 13 }}>{m.summary}</div>
+                          <div className="fus-quote-text">{m.summary}</div>
                         </div>
                       ))}
                     </div>
@@ -223,16 +202,15 @@ export const FusionWorkbenchPage: React.FC<FusionWorkbenchPageProps> = ({
         )}
 
         {tab === "manual" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+          <div className="fus-list">
+            <div className="fus-toolbar">
               <input
                 className="search-input"
-                style={{ maxWidth: 380 }}
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
                 placeholder="筛选要合并的源记忆关键词或摘要..."
               />
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <div className="fus-toolbar-actions">
                 <span className="meta-line">已勾选 {pickedIds.length} 条源记忆</span>
                 {pickedIds.length > 0 && (
                   <button className="btn btn-ghost" onClick={() => setPickedIds([])}>
@@ -253,7 +231,7 @@ export const FusionWorkbenchPage: React.FC<FusionWorkbenchPageProps> = ({
               </div>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(310px, 1fr))", gap: 10 }}>
+            <div className="fus-pick-grid">
               {candidateNodes.map((m) => {
                 const chosen = pickedIds.includes(m.memory_id);
                 return (
@@ -261,20 +239,10 @@ export const FusionWorkbenchPage: React.FC<FusionWorkbenchPageProps> = ({
                     key={m.memory_id}
                     type="button"
                     onClick={() => togglePick(m.memory_id)}
-                    style={{
-                      textAlign: "left",
-                      padding: "14px 16px",
-                      borderRadius: 10,
-                      border: `1px solid ${chosen ? "var(--accent)" : "var(--border-hairline)"}`,
-                      background: chosen ? "var(--bg-selected)" : "var(--bg-panel)",
-                      color: "var(--ink-primary)",
-                      cursor: "pointer",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 6,
-                    }}
+                    aria-pressed={chosen}
+                    className={`fus-pick ${chosen ? "chosen" : ""}`}
                   >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <div className="fus-pick-head">
                       <div className="meta-line">
                         <span>{getKindLabel(m)}</span>
                         <span className="meta-sep">·</span>
@@ -284,7 +252,7 @@ export const FusionWorkbenchPage: React.FC<FusionWorkbenchPageProps> = ({
                       </div>
                       {chosen && <Check size={15} color="var(--accent)" />}
                     </div>
-                    <div style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.5 }}>{m.summary}</div>
+                    <div className="fus-pick-summary">{m.summary}</div>
                     <div className="meta-line" style={{ color: "var(--ink-muted)" }}>
                       <span>{m.source_agent}</span>
                       {m.keywords.length > 0 && (

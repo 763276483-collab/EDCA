@@ -103,10 +103,11 @@
 }
 .cr-card,
 .cr-overview {
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   padding: 20px;
   background: var(--bg-panel);
   border: 1px solid var(--border-hairline);
+  box-shadow: var(--rim), var(--shadow-sm);
   align-items: stretch;
 }
 .cr-card > .tab-group,
@@ -151,6 +152,18 @@
   line-height: 1.75;
   resize: vertical;
 }
+.curator select:focus-visible,
+.curator input:not([type="checkbox"]):focus-visible,
+.curator textarea:focus-visible {
+  outline: none;
+  border-color: var(--border-accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.curator h1,
+.curator h2 {
+  font-family: var(--font-display);
+  letter-spacing: -0.01em;
+}
 .curator textarea.mono {
   font-family: var(--font-mono);
 }
@@ -169,7 +182,8 @@
   gap: 14px;
   align-items: center;
   padding: 11px;
-  border-radius: 8px;
+  border-radius: var(--radius-md);
+  transition: background 140ms var(--ease);
 }
 .cr-list label:hover,
 .cr-list label.chosen,

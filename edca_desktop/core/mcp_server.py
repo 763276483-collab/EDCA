@@ -8,6 +8,7 @@ import hashlib
 import http.client
 import json
 import sys
+import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
@@ -61,6 +62,7 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
                 },
                 "space_id": {"type": "string", "description": "已授权的记忆空间 ID"},
                 "turn_key": {"type": "string", "description": "幂等去重及同轮 Hook 合并关联键"},
+                "operation_id": {"type": "string", "minLength": 1, "maxLength": 128, "description": "可选：本次提交的稳定幂等 ID；重试复用同一 ID，重新作决定使用新 ID"},
             },
             "required": ["text"],
         },
@@ -203,20 +205,117 @@ def handle_jsonrpc_message(msg: Dict[str, Any], connection_id: str, agent_type: 
 
     identity = {"connection_id": connection_id, "agent_type": agent_type}
     if tname == "edca_search_memory":
-        res = client.call("POST", "/api/agent/retrieve", {
-            **identity, "query": args["query"], "spaces": [args["space_id"]] if "space_id" in args else [],
-            "recent_history": args.get("recent_history", []), "session_id": f"mcp_{connection_id}", "explicit_search": True,
-        })
+        req_payload = {
+            **identity,
+            "query": args["query"],
+            "spaces": [args["space_id"]] if "space_id" in args else [],
+            "recent_history": args.get("recent_history", []),
+            "session_id": f"mcp_{connection_id}",
+            "explicit_search": True,
+            "source_channel": "mcp",
+        }
+        t_start = time.monotonic()
+        retry_envelope_sec = min(float(getattr(client, "timeout_sec", 1.6) or 1.6), 1.6)
+        attempts = 1
+        res = client.call("POST", "/api/agent/retrieve", req_payload)
+
+        # At most ONE retry strictly for explicit read-only searches on transient busy/timeout
+        # when no delivery was recorded and remaining budget allows.
+        status_pre = res.get("status")
+        is_transient_busy = (
+            not res.get("error")
+            and (status_pre in ("timeout_busy", "busy_transaction") or bool(res.get("retryable")))
+            and not bool(res.get("delivery_recorded"))
+        )
+        if is_transient_busy:
+            rem_sec = retry_envelope_sec - (time.monotonic() - t_start)
+            if rem_sec >= 0.15:
+                time.sleep(min(0.025, rem_sec * 0.1))
+                rem_ms = max(50.0, min(800.0, (retry_envelope_sec - (time.monotonic() - t_start)) * 1000.0))
+                retry_payload = {**req_payload, "remaining_budget_ms": round(rem_ms, 1)}
+                res = client.call("POST", "/api/agent/retrieve", retry_payload)
+                attempts = 2
+
+        retried = attempts > 1
         if res.get("error"):
-            return _tool(req_id, res)
-        status = res.get("status")
-        if status in ("unauthorized_or_paused", "blocked_private_mode"):
-            return _tool(req_id, {"error": status, "text": "当前连接未获准检索或已暂停。"})
-        text_out = (f"{res.get('boundary_notice', '')}\n<edca_memory_candidates>\n{res['records_text']}\n</edca_memory_candidates>"
-                    if res.get("records_text") else f"未检索到可用记忆（状态：{status}）。")
+            err_code = str(res["error"])
+            is_retryable_err = err_code in ("edca_core_timeout", "edca_remote_timeout", "timeout_busy", "busy_transaction")
+            err_text = (
+                f"请求本机 EDCA 核心超时（状态：{err_code}），这不代表没有相关记忆，请稍后重试。"
+                if is_retryable_err
+                else f"EDCA 检索失败（状态：{err_code}）。"
+            )
+            return _tool(req_id, {
+                **res,
+                "status": err_code,
+                "retryable": is_retryable_err,
+                "retried": retried,
+                "attempts": attempts,
+                "text": err_text,
+            })
+
+        status = str(res.get("status") or "unknown")
         refs = [{"short_id": it["short_id"], "memory_id": it["memory_id"]} for it in res.get("items", [])]
-        return _tool(req_id, {"text": text_out, "meta": {"status": status, "sent_count": res.get("sent_count", 0),
-                                                         "retrieval_mode": res.get("retrieval_mode"), "references": refs}})
+        meta = {
+            "status": status,
+            "retryable": bool(res.get("retryable", status in ("timeout_busy", "busy_transaction"))),
+            "retried": retried,
+            "attempts": attempts,
+            "sent_count": res.get("sent_count", 0),
+            "retrieval_mode": res.get("retrieval_mode"),
+            "semantic_executed": bool(res.get("semantic_executed", False)),
+            "degraded": bool(res.get("degraded", False)),
+            "degrade_reason": res.get("degrade_reason"),
+            "close_reason": res.get("close_reason"),
+            "valid_vectors_scored": res.get("valid_vectors_scored", 0),
+            "has_unresolved_conflict": bool(res.get("has_unresolved_conflict", False)),
+            "conflict_memory_ids": list(res.get("conflict_memory_ids") or []),
+            "references": refs,
+        }
+        if status in ("timeout_busy", "busy_transaction"):
+            return _tool(req_id, {
+                "error": status,
+                "status": status,
+                "retryable": True,
+                "retried": retried,
+                "attempts": attempts,
+                "text": f"检索超时或核心繁忙（状态：{status}），这不代表没有相关记忆，请稍后重试。",
+                "meta": meta,
+            })
+        if status == "blocked_private_mode":
+            return _tool(req_id, {"error": status, "status": status, "retryable": False, "text": "当前处于私密模式，已禁止向模型提供记忆。", "meta": meta})
+        if status == "auto_inject_disabled":
+            return _tool(req_id, {"error": status, "status": status, "retryable": False, "text": "当前连接已关闭自动注入权限。", "meta": meta})
+        if status == "unauthorized_or_paused":
+            return _tool(req_id, {"error": status, "status": status, "retryable": False, "text": "当前连接未获准检索或已暂停。", "meta": meta})
+        if status == "space_not_authorized_or_unavailable":
+            return _tool(req_id, {
+                "error": status,
+                "status": status,
+                "retryable": False,
+                "text": "所请求的记忆空间无权访问或不可用（状态：space_not_authorized_or_unavailable）。",
+                "meta": meta,
+            })
+        if status == "session_excluded":
+            return _tool(req_id, {
+                "error": status,
+                "status": status,
+                "retryable": False,
+                "text": "当前会话已被排除，禁止检索记忆（状态：session_excluded）。",
+                "meta": meta,
+            })
+        if status == "budget_blocked":
+            if res.get("has_unresolved_conflict") and res.get("records_text"):
+                return _tool(req_id, {"text": res["records_text"], "meta": meta})
+            return _tool(req_id, {"text": "命中相关记忆但超出当前字符预算（状态：budget_blocked），可尝试更具体的查询词或按 memory_id 读取。", "meta": meta})
+        if status == "empty":
+            return _tool(req_id, {"text": "未检索到匹配记忆（状态：empty）。", "meta": meta})
+        text_out = (
+            f"{res.get('boundary_notice', '')}\n<edca_memory_candidates>\n{res['records_text']}\n</edca_memory_candidates>"
+            if res.get("records_text")
+            else f"未检索到可用记忆（状态：{status}）。"
+        )
+        return _tool(req_id, {"text": text_out, "meta": meta})
     if tname == "edca_read_fragment":
         return _tool(req_id, client.call("POST", "/api/agent/fragment", {**identity, "memory_id": args["memory_id"]}))
     hs = client.call("POST", "/api/agent/handshake", {"connection_id": connection_id})
@@ -228,17 +327,37 @@ def handle_jsonrpc_message(msg: Dict[str, Any], connection_id: str, agent_type: 
     if space not in allowed:
         return _tool(req_id, {"error": "space_not_authorized_for_connection"})
     text = normalized_save["text"]
+    op_id = normalized_save.get("operation_id")
+    explicit_tk = normalized_save.get("turn_key")
     # Stable across subprocess restarts and retries after a lost response.
     key = "mcp_" + hashlib.sha256((space + "\0" + text).encode("utf-8")).hexdigest()[:32]
+    if op_id:
+        eff_event_key = f"op_{op_id}"
+        eff_event_src = "operation_id"
+        weak_id = False
+    elif explicit_tk:
+        eff_event_key = f"tk_exp_{explicit_tk}"
+        eff_event_src = "turn_fallback"
+        weak_id = False
+    else:
+        eff_event_key = key
+        eff_event_src = "content_hash_fallback"
+        weak_id = True
     ingest_payload: Dict[str, Any] = {
         **identity,
         "session_id": f"mcp_{connection_id}_{space}",
         "space_id": space,
-        "turn_key": normalized_save.get("turn_key") or key,
+        "turn_key": explicit_tk or (f"op_{op_id}" if op_id else key),
+        "turn_key_source": "explicit" if explicit_tk else ("operation_id" if op_id else "content_hash_fallback"),
+        "event_key": eff_event_key,
+        "event_key_source": eff_event_src,
+        "weak_identity": weak_id,
         "role": "user",
         "text": text,
         "source_channel": "mcp",
     }
+    if op_id:
+        ingest_payload["operation_id"] = op_id
     for opt_key in ("keywords", "category", "importance", "confidence", "entities"):
         if normalized_save.get(opt_key) is not None:
             ingest_payload[opt_key] = normalized_save[opt_key]

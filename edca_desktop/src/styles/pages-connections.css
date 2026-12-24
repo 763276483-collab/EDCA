@@ -1,0 +1,402 @@
+/* ============================================================================
+ * EDCA — 连接 (Connections) · page styles
+ * ----------------------------------------------------------------------------
+ * Built on the shared design tokens (tokens.css). Every colour comes from a
+ * token, so the page works in both the dark and the light theme.
+ *
+ *   1. Shell
+ *   2. Page head & banners
+ *   3. Agent cards
+ *   4. Wizard modal
+ *   5. History modal
+ *   6. Responsive
+ * ========================================================================== */
+
+/* ============================================================================
+ * 1. Shell
+ * ========================================================================== */
+.conn-page {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  color: var(--ink-primary);
+  background:
+    radial-gradient(ellipse 760px 440px at 12% 6%, var(--aurora-a), transparent 68%),
+    radial-gradient(ellipse 680px 460px at 90% 18%, var(--aurora-c), transparent 68%),
+    radial-gradient(ellipse 640px 420px at 56% 98%, var(--aurora-b), transparent 65%),
+    var(--bg-app);
+  animation: edca-rise-in 320ms var(--ease-spring) both;
+}
+
+/* ============================================================================
+ * 2. Page head & banners
+ * ========================================================================== */
+.conn-page .conn-head-text {
+  flex: 1 1 420px;
+  min-width: 0;
+}
+
+.conn-page .conn-summary {
+  margin-left: 8px;
+  vertical-align: middle;
+  font-variant-numeric: tabular-nums;
+}
+
+.conn-page .conn-banner {
+  padding: 9px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.conn-page .conn-banner-ok {
+  color: var(--status-ok);
+  background: var(--status-ok-bg);
+}
+
+.conn-page .conn-banner-warn {
+  color: var(--status-warn);
+  background: var(--status-warn-bg);
+}
+
+.conn-page .conn-banner-err {
+  color: var(--status-err);
+  background: var(--status-err-bg);
+}
+
+/* ============================================================================
+ * 3. Agent cards
+ * ========================================================================== */
+.conn-page .conn-list {
+  gap: 12px;
+}
+
+.conn-page .conn-agent {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 2fr) auto;
+  gap: 18px;
+  align-items: center;
+  padding: 16px 18px;
+}
+
+.conn-page .conn-agent:hover {
+  border-color: var(--glass-border-hover);
+}
+
+.conn-page .conn-agent-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.conn-page .conn-agent-head {
+  gap: 8px;
+}
+
+.conn-page .conn-agent-name {
+  font-family: var(--font-display);
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.conn-page .conn-agent-cat {
+  color: var(--ink-muted);
+}
+
+.conn-page .conn-agent-notes {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  line-height: 1.6;
+}
+
+.conn-page .conn-agent-path {
+  font-size: 11px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.conn-page .conn-agent-warn {
+  font-size: 12px;
+  color: var(--status-warn);
+  line-height: 1.6;
+}
+
+.conn-page .conn-caps {
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.conn-page .conn-cap-off {
+  color: var(--ink-muted);
+  background: transparent;
+  border-style: dashed;
+}
+
+.conn-page .conn-agent-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* ============================================================================
+ * 4. Wizard modal
+ * ========================================================================== */
+.conn-page .conn-modal-title {
+  min-width: 0;
+}
+
+.conn-page .conn-modal-name {
+  display: block;
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.35;
+}
+
+.conn-page .conn-modal-sub {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  line-height: 1.6;
+}
+
+.conn-page .conn-modal-tools {
+  flex-shrink: 0;
+  gap: 8px;
+}
+
+.conn-page .conn-spaces-row {
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.conn-page .conn-hint {
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.conn-page .conn-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ink-primary);
+  cursor: pointer;
+}
+
+.conn-page .conn-check input {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.conn-page .conn-remote {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-app);
+}
+
+.conn-page .conn-remote-head {
+  gap: 8px;
+}
+
+.conn-page .conn-remote-title {
+  font-size: 14px;
+}
+
+.conn-page .conn-remote-btns {
+  gap: 6px;
+}
+
+.conn-page .conn-remote-url {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.conn-page .conn-input-sm {
+  height: 34px;
+  font-size: 12px;
+}
+
+.conn-page .conn-remote-info {
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.conn-page .conn-remote-info .mono {
+  overflow-wrap: anywhere;
+}
+
+.conn-page .conn-remote-info-sub {
+  color: var(--ink-secondary);
+}
+
+.conn-page .conn-strong {
+  color: var(--ink-primary);
+}
+
+.conn-page .conn-notice-ok {
+  font-size: 12px;
+  color: var(--status-ok);
+}
+
+.conn-page .conn-prompt {
+  width: 100%;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-app);
+  color: var(--ink-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.conn-page .conn-auto-info {
+  font-size: 13px;
+  color: var(--ink-secondary);
+  line-height: 1.75;
+}
+
+.conn-page .conn-modal-actions {
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.conn-page .conn-modal-actions-tight {
+  margin-top: 6px;
+}
+
+/* ============================================================================
+ * 5. History modal
+ * ========================================================================== */
+.conn-page .conn-path-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.conn-page .conn-space-row {
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.conn-page .conn-space-select {
+  width: 180px;
+  margin-bottom: 0;
+}
+
+.conn-page .conn-scan-summary {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.conn-page .conn-scan-summary strong {
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+.conn-page .conn-scan-loading {
+  padding: 24px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.conn-page .conn-scan-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.conn-page .conn-samples {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-app);
+}
+
+.conn-page .conn-sample {
+  padding: 8px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-paper);
+  font-size: 12px;
+}
+
+.conn-page .conn-sample-head {
+  gap: 8px;
+  margin-bottom: 4px;
+  color: var(--ink-muted);
+}
+
+.conn-page .conn-sample-head .mono {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.conn-page .conn-sample-head .chip {
+  flex-shrink: 0;
+}
+
+.conn-page .conn-sample-text {
+  color: var(--ink-primary);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.conn-page .conn-empty-box {
+  padding: 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-app);
+  font-size: 12px;
+  color: var(--ink-secondary);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.conn-page .conn-empty-tip {
+  margin-top: 6px;
+}
+
+/* ============================================================================
+ * 6. Responsive
+ * ========================================================================== */
+@media (max-width: 1100px) {
+  .conn-page .conn-agent {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .conn-page .conn-agent-actions {
+    justify-content: flex-start;
+  }
+}

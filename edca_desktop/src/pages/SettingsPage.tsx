@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import "../styles/pages-settings.css";
 import {
   ChevronRight,
   GitMerge,
@@ -78,20 +79,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
   if (!st) {
     return (
-      <div className="edca-main" style={{ padding: 28, color: "var(--ink-muted)" }}>
+      <div className="edca-main settings-loading">
         正在读取本机设置...
       </div>
     );
   }
 
   return (
-    <div className="edca-main">
+    <div className="edca-main settings-page">
       <div className="edca-topbar">
         <div>
-          <h2 style={{ margin: 0, fontSize: 19, fontWeight: 600 }}>设置与记忆维护</h2>
-          <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 3 }}>
+          <h2 className="page-title settings-title">设置与记忆维护</h2>
+          <p className="page-sub">
             日常记忆读写由已连接的 AI 自动完成；融合、归档查看与离线整理等低频工具均统一收纳在此。
-          </div>
+          </p>
         </div>
       </div>
 
@@ -271,8 +272,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <div className="settings-row-sub">深色模式更适合星海图谱沉浸浏览，浅色模式适合白天阅读。</div>
                 </div>
                 <select
-                  className="space-select"
-                  style={{ width: 168, margin: 0, height: 34 }}
+                  className="space-select settings-theme-select"
                   value={st.theme}
                   onChange={(e) => patch({ theme: e.target.value })}
                 >
@@ -295,26 +295,25 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </div>
             </div>
 
-            <div style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 13, color: "var(--ink-secondary)" }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+            <div className="settings-models">
+              <div className="settings-model-row">
                 <span>语义向量检索模型（BAAI / bge-small-zh-v1.5）</span>
-                <span className={bge?.status === "ready" ? "status-pill ok" : "status-pill warn"}>
+                <span className={bge?.status === "ready" ? "chip chip-ok" : "chip chip-warn"}>
                   {bge?.status === "ready" ? "已就绪" : bge?.status || "未就绪"} ·{" "}
                   {bge?.retrieval_mode === "hybrid_bge_lexical" ? "语义 + 关键词混合检索" : bge?.retrieval_mode || "纯关键词回退"}
                 </span>
               </div>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+              <div className="settings-model-row">
                 <span>本地实体抽取模型（PaddleNLP UIE-nano · 仅写入期运行）</span>
-                <span className={uie?.status === "ready" ? "status-pill ok" : "status-pill warn"}>
+                <span className={uie?.status === "ready" ? "chip chip-ok" : "chip chip-warn"}>
                   {uie?.status === "ready" ? "已就绪" : uie?.status || "未就绪"} · 写入调用 {uie?.write_calls ?? 0} 次
                 </span>
               </div>
             </div>
 
-            <div style={{ display: "flex", gap: 8 }}>
+            <div className="settings-path-row">
               <input
-                className="search-input"
-                style={{ height: 36, flex: 1 }}
+                className="search-input settings-path-input"
                 value={modelPath}
                 onChange={(e) => setModelPath(e.target.value)}
                 placeholder="本地 BGE 模型目录路径..."
@@ -327,7 +326,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </button>
             </div>
 
-            <div className="settings-row" style={{ paddingBottom: 0 }}>
+            <div className="settings-row">
               <div>
                 <div className="settings-row-title">实验开关：高相关时返回最多 3 条候选（K3）</div>
                 <div className="settings-row-sub">
@@ -352,7 +351,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 </p>
               </div>
             </div>
-            <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            <div className="row row-wrap">
               <button
                 className="btn"
                 onClick={async () => {
@@ -388,9 +387,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </button>
             </div>
             {notice && (
-              <div style={{ fontSize: 12.5, color: "var(--status-ok)", fontWeight: 500 }}>
-                {notice}
-              </div>
+              <div className="settings-notice">{notice}</div>
             )}
           </section>
         </div>

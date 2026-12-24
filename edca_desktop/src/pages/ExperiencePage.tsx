@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import "../styles/pages-experience.css";
 import {
   BookOpen,
   Check,
@@ -302,7 +303,7 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
 
   if (loading || !config) {
     return (
-      <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", color: "var(--ink-muted)", gap: 8 }}>
+      <div className="xp-loading">
         <Loader2 size={18} className="spin" />
         <span>正在加载项目经验总结中心...</span>
       </div>
@@ -312,49 +313,27 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
   const installedAgents = agents.filter((a) => a.installed);
 
   return (
-    <div style={{ flex: 1, overflowY: "auto", background: "var(--bg-canvas)" }}>
-      <div style={{ maxWidth: 1280, margin: "0 auto", padding: "20px 24px 40px", display: "flex", flexDirection: "column", gap: 18 }}>
+    <div className="xp-root">
+      <div
+        className="xp-inner"
+      >
         {/* Header Bar */}
         <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            gap: 14,
-            padding: "16px 20px",
-            borderRadius: 14,
-            background: "var(--bg-surface)",
-            border: "1px solid var(--border-hairline)",
-          }}
+          className="xp-head"
         >
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+          <div className="xp-title-col">
+            <div className="xp-row wide wrap">
               <BookOpen size={20} color="var(--accent)" />
-              <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: "var(--ink-primary)" }}>
+              <h2 className="xp-title">
                 跨项目经验总结
               </h2>
               <span
-                style={{
-                  fontSize: 11.5,
-                  padding: "2px 9px",
-                  borderRadius: 999,
-                  background: "rgba(56, 189, 248, 0.14)",
-                  color: "var(--accent)",
-                  border: "1px solid rgba(56, 189, 248, 0.3)",
-                }}
+                className={config.schedule_enabled ? "xp-chip ok" : "xp-chip"}
               >
                 检索加权已开启
               </span>
               <span
-                style={{
-                  fontSize: 11.5,
-                  padding: "2px 9px",
-                  borderRadius: 999,
-                  background: config.schedule_enabled ? "rgba(52, 211, 153, 0.14)" : "var(--bg-elevated)",
-                  color: config.schedule_enabled ? "var(--status-ok, #34d399)" : "var(--ink-muted)",
-                  border: "1px solid var(--border-hairline)",
-                }}
+                className={config.schedule_enabled ? "xp-chip ok" : "xp-chip"}
               >
                 {config.schedule_enabled
                   ? config.schedule_type === "daily"
@@ -363,15 +342,14 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                   : "定时未开启"}
               </span>
             </div>
-            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
+            <div className="xp-sub">
               复用本机已接入的 Agent，自动扫描 Codex / Antigravity / Claude / 群聊等非群聊与历史会话，只提炼可复用的「场景 → 根因 → 解法/避坑」存入「项目经验」。
             </div>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div className="xp-row wide">
             <button
-              className="btn"
-              style={{ height: 36, fontSize: 12.5 }}
+              className="btn xp-head-btn"
               onClick={() => void loadOverview(false)}
               title="刷新数据"
             >
@@ -379,12 +357,12 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
               刷新
             </button>
             {running ? (
-              <button className="btn btn-danger" style={{ height: 36, fontSize: 13 }} onClick={handleCancelRun}>
+              <button className="btn btn-danger xp-head-btn" onClick={handleCancelRun}>
                 <Square size={13} />
                 停止总结中...
               </button>
             ) : (
-              <button className="btn btn-primary" style={{ height: 36, fontSize: 13, padding: "0 16px" }} onClick={handleRunNow}>
+              <button className="btn btn-primary xp-head-btn" onClick={handleRunNow}>
                 <Sparkles size={14} />
                 {selectedSourceIds.length > 0 ? `总结已选会话（${selectedSourceIds.length}）` : "立即总结经验"}
               </button>
@@ -394,52 +372,37 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
 
         {toast && (
           <div
-            style={{
-              padding: "10px 14px",
-              borderRadius: 10,
-              fontSize: 13,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              background: toast.kind === "ok" ? "rgba(52, 211, 153, 0.12)" : "rgba(248, 113, 113, 0.12)",
-              border: `1px solid ${toast.kind === "ok" ? "rgba(52, 211, 153, 0.35)" : "rgba(248, 113, 113, 0.35)"}`,
-              color: toast.kind === "ok" ? "var(--status-ok, #34d399)" : "var(--status-err, #f87171)",
-            }}
+            className={`xp-toast ${toast.kind === "ok" ? "ok" : "err"}`}
           >
             <span>{toast.text}</span>
-            <button className="btn btn-ghost" style={{ height: 24, padding: "0 6px" }} onClick={() => setToast(null)}>
+            <button className="btn btn-ghost btn-xs" onClick={() => setToast(null)}>
               <X size={13} />
             </button>
           </div>
         )}
 
         {/* Main 2-Column Content */}
-        <div style={{ display: "grid", gridTemplateColumns: "minmax(340px, 430px) minmax(0, 1fr)", gap: 18, alignItems: "start" }}>
+        <div
+          className="xp-grid"
+        >
           {/* LEFT: Agent + Schedule + Sources Configuration */}
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <div
+            className="xp-col"
+          >
             {/* Card 1: Agent & Model */}
             <section
-              style={{
-                padding: 16,
-                borderRadius: 14,
-                background: "var(--bg-surface)",
-                border: "1px solid var(--border-hairline)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 12,
-              }}
+              className="card xp-card"
             >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <strong style={{ fontSize: 14, color: "var(--ink-primary)" }}>1. 执行 Agent 与目标空间</strong>
-                <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>只读安全模式</span>
+              <div className="xp-between">
+                <strong className="xp-card-title">1. 执行 Agent 与目标空间</strong>
+                <span className="xp-muted">只读安全模式</span>
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, color: "var(--ink-secondary)" }}>
+              <div className="xp-form-grid">
+                <label className="xp-label">
                   <span>执行 Agent</span>
                   <select
-                    className="space-select"
-                    style={{ width: "100%", height: 34 }}
+                    className="space-select xp-input"
                     value={config.agent_type}
                     onChange={(e) => setConfig({ ...config, agent_type: e.target.value, model_override: "" })}
                   >
@@ -455,11 +418,10 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                   </select>
                 </label>
 
-                <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, color: "var(--ink-secondary)" }}>
+                <label className="xp-label">
                   <span>模型选择 {modelsLoading ? "（加载中...）" : ""}</span>
                   <select
-                    className="space-select"
-                    style={{ width: "100%", height: 34 }}
+                    className="space-select xp-input"
                     value={config.model_override}
                     onChange={(e) => setConfig({ ...config, model_override: e.target.value })}
                   >
@@ -473,12 +435,11 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                 </label>
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, color: "var(--ink-secondary)" }}>
+              <div className="xp-form-grid">
+                <label className="xp-label">
                   <span>存入记忆空间</span>
                   <select
-                    className="space-select"
-                    style={{ width: "100%", height: 34 }}
+                    className="space-select xp-input"
                     value={config.space_id}
                     onChange={(e) => setConfig({ ...config, space_id: e.target.value })}
                   >
@@ -490,11 +451,10 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                   </select>
                 </label>
 
-                <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, color: "var(--ink-secondary)" }}>
+                <label className="xp-label">
                   <span>单次最多提炼条数</span>
                   <select
-                    className="space-select"
-                    style={{ width: "100%", height: 34 }}
+                    className="space-select xp-input"
                     value={String(config.max_cards_per_run)}
                     onChange={(e) => setConfig({ ...config, max_cards_per_run: Number(e.target.value) })}
                   >
@@ -507,11 +467,10 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                 </label>
               </div>
 
-              <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, color: "var(--ink-secondary)" }}>
+              <label className="xp-label">
                 <span>可选关注重点（如：前端性能、跨端通信、踩坑排查）</span>
                 <input
-                  className="search-input"
-                  style={{ width: "100%", height: 34, paddingLeft: 10 }}
+                  className="search-input xp-input"
                   placeholder="留空则按通用工程复盘标准提炼"
                   value={config.custom_focus}
                   onChange={(e) => setConfig({ ...config, custom_focus: e.target.value })}
@@ -521,22 +480,14 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
 
             {/* Card 2: Schedule & Save Mode */}
             <section
-              style={{
-                padding: 16,
-                borderRadius: 14,
-                background: "var(--bg-surface)",
-                border: "1px solid var(--border-hairline)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 12,
-              }}
+              className="card xp-card"
             >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+              <div className="xp-between">
+                <div className="xp-row">
                   <Clock size={15} color="var(--accent)" />
-                  <strong style={{ fontSize: 14, color: "var(--ink-primary)" }}>2. 定时总结与入库策略</strong>
+                  <strong className="xp-card-title">2. 定时总结与入库策略</strong>
                 </div>
-                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, cursor: "pointer", color: "var(--ink-primary)" }}>
+                <label className="xp-check">
                   <input
                     type="checkbox"
                     checked={config.schedule_enabled}
@@ -546,12 +497,11 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                 </label>
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, color: "var(--ink-secondary)" }}>
+              <div className="xp-form-grid">
+                <label className="xp-label">
                   <span>定时周期</span>
                   <select
-                    className="space-select"
-                    style={{ width: "100%", height: 34 }}
+                    className="space-select xp-input"
                     value={config.schedule_type}
                     onChange={(e) => setConfig({ ...config, schedule_type: e.target.value as any })}
                   >
@@ -561,22 +511,20 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                 </label>
 
                 {config.schedule_type === "daily" ? (
-                  <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, color: "var(--ink-secondary)" }}>
+                  <label className="xp-label">
                     <span>每天几点执行</span>
                     <input
                       type="time"
-                      className="search-input"
-                      style={{ width: "100%", height: 34, paddingLeft: 10 }}
+                      className="search-input xp-input"
                       value={config.daily_time || "23:00"}
                       onChange={(e) => setConfig({ ...config, daily_time: e.target.value })}
                     />
                   </label>
                 ) : (
-                  <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, color: "var(--ink-secondary)" }}>
+                  <label className="xp-label">
                     <span>间隔小时数</span>
                     <select
-                      className="space-select"
-                      style={{ width: "100%", height: 34 }}
+                      className="space-select xp-input"
                       value={String(config.interval_hours)}
                       onChange={(e) => setConfig({ ...config, interval_hours: Number(e.target.value) })}
                     >
@@ -590,12 +538,11 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                 )}
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, color: "var(--ink-secondary)" }}>
+              <div className="xp-form-grid">
+                <label className="xp-label">
                   <span>手动总结入库方式</span>
                   <select
-                    className="space-select"
-                    style={{ width: "100%", height: 34 }}
+                    className="space-select xp-input"
                     value={config.manual_save_mode}
                     onChange={(e) => setConfig({ ...config, manual_save_mode: e.target.value as any })}
                   >
@@ -604,11 +551,10 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                   </select>
                 </label>
 
-                <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, color: "var(--ink-secondary)" }}>
+                <label className="xp-label">
                   <span>定时总结入库方式</span>
                   <select
-                    className="space-select"
-                    style={{ width: "100%", height: 34 }}
+                    className="space-select xp-input"
                     value={config.schedule_save_mode}
                     onChange={(e) => setConfig({ ...config, schedule_save_mode: e.target.value as any })}
                   >
@@ -618,12 +564,11 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                 </label>
               </div>
 
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, alignItems: "center" }}>
-                <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, color: "var(--ink-secondary)" }}>
+              <div className="xp-form-grid center">
+                <label className="xp-label">
                   <span>回溯时间窗</span>
                   <select
-                    className="space-select"
-                    style={{ width: "100%", height: 34 }}
+                    className="space-select xp-input"
                     value={String(config.lookback_hours)}
                     onChange={(e) => setConfig({ ...config, lookback_hours: Number(e.target.value) })}
                   >
@@ -634,7 +579,7 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                   </select>
                 </label>
 
-                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--ink-secondary)", paddingTop: 18, cursor: "pointer" }}>
+                <label className="xp-check top">
                   <input
                     type="checkbox"
                     checked={config.incremental_only}
@@ -645,24 +590,14 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
               </div>
 
               <div
-                style={{
-                  fontSize: 11.5,
-                  color: "var(--ink-muted)",
-                  padding: "8px 10px",
-                  borderRadius: 8,
-                  background: "var(--bg-elevated)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 3,
-                }}
+                className="xp-hint"
               >
                 <div>下次定时执行：{config.schedule_enabled ? fmtTime(config.next_run_at) : "未开启"}</div>
                 <div>上次增量水位：{fmtTime(config.last_watermark)}（累计运行 {config.run_count} 次）</div>
               </div>
 
               <button
-                className="btn"
-                style={{ height: 34, fontSize: 12.5, justifyContent: "center" }}
+                className="btn xp-btn-m"
                 disabled={savingCfg}
                 onClick={() => void handleSaveConfig()}
               >
@@ -673,22 +608,14 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
 
             {/* Card 3: Sources & Optional Session Picker */}
             <section
-              style={{
-                padding: 16,
-                borderRadius: 14,
-                background: "var(--bg-surface)",
-                border: "1px solid var(--border-hairline)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 12,
-              }}
+              className="card xp-card"
             >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                <strong style={{ fontSize: 14, color: "var(--ink-primary)" }}>3. 数据来源范围</strong>
-                <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>已选 {config.sources.length} 项</span>
+              <div className="xp-between">
+                <strong className="xp-card-title">3. 数据来源范围</strong>
+                <span className="xp-muted">已选 {config.sources.length} 项</span>
               </div>
 
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 7 }}>
+              <div className="xp-chips">
                 {catalog.map((src) => {
                   const active = config.sources.includes(src.id);
                   return (
@@ -697,15 +624,7 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                       type="button"
                       title={src.desc}
                       onClick={() => toggleSource(src.id)}
-                      style={{
-                        padding: "5px 10px",
-                        borderRadius: 999,
-                        fontSize: 12,
-                        cursor: "pointer",
-                        border: active ? "1px solid var(--accent)" : "1px solid var(--border-hairline)",
-                        background: active ? "rgba(56, 189, 248, 0.14)" : "var(--bg-elevated)",
-                        color: active ? "var(--accent)" : "var(--ink-secondary)",
-                      }}
+                      className={`xp-src ${active ? "active" : ""}`}
                     >
                       {active ? "✓ " : ""}
                       {src.label}
@@ -714,42 +633,39 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                 })}
               </div>
 
-              <div style={{ borderTop: "1px solid var(--border-hairline)", paddingTop: 10 }}>
+              <div className="xp-divider">
                 <button
-                  className="btn"
-                  style={{ width: "100%", height: 32, fontSize: 12, justifyContent: "space-between" }}
+                  className="btn xp-select-sm"
                   onClick={() => {
                     const next = !showSessionPicker;
                     setShowSessionPicker(next);
                     if (next) void loadRecentSources(config.lookback_hours, config.sources);
                   }}
                 >
-                  <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <span className="xp-row tight">
                     <FolderSearch size={14} />
                     定向勾选特定会话复盘（可选）
                   </span>
-                  <span style={{ color: "var(--ink-muted)" }}>
+                  <span className="xp-muted-c">
                     {selectedSourceIds.length > 0 ? `已选 ${selectedSourceIds.length} 个` : showSessionPicker ? "收起" : "展开"}
                   </span>
                 </button>
 
                 {showSessionPicker && (
-                  <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, color: "var(--ink-muted)" }}>
+                  <div className="xp-stack mt">
+                    <div className="xp-between muted">
                       <span>勾选后点顶部按钮将只复盘所选会话</span>
-                      <div style={{ display: "flex", gap: 8 }}>
+                      <div className="xp-actions">
                         {selectedSourceIds.length > 0 && (
                           <button
-                            className="btn btn-ghost"
-                            style={{ height: 22, fontSize: 11, padding: "0 6px" }}
+                            className="btn btn-ghost btn-xs"
                             onClick={() => setSelectedSourceIds([])}
                           >
                             清空选择
                           </button>
                         )}
                         <button
-                          className="btn btn-ghost"
-                          style={{ height: 22, fontSize: 11, padding: "0 6px" }}
+                          className="btn btn-ghost btn-xs"
                           onClick={() => void loadRecentSources(config.lookback_hours, config.sources)}
                         >
                           重新扫描
@@ -758,27 +674,17 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                     </div>
 
                     {sourcesLoading ? (
-                      <div style={{ fontSize: 12, color: "var(--ink-muted)", padding: 10 }}>正在扫描本机近期会话...</div>
+                      <div className="xp-note">正在扫描本机近期会话...</div>
                     ) : recentSources.length === 0 ? (
-                      <div style={{ fontSize: 12, color: "var(--ink-muted)", padding: 10 }}>当前时间窗内未发现匹配的本地会话。</div>
+                      <div className="xp-note">当前时间窗内未发现匹配的本地会话。</div>
                     ) : (
-                      <div style={{ maxHeight: 240, overflowY: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
+                      <div className="xp-scan-list">
                         {recentSources.map((item) => {
                           const checked = selectedSourceIds.includes(item.item_id);
                           return (
                             <label
                               key={item.item_id}
-                              style={{
-                                display: "flex",
-                                alignItems: "flex-start",
-                                gap: 8,
-                                padding: "7px 9px",
-                                borderRadius: 8,
-                                cursor: "pointer",
-                                background: checked ? "rgba(56, 189, 248, 0.1)" : "var(--bg-elevated)",
-                                border: `1px solid ${checked ? "var(--accent)" : "var(--border-hairline)"}`,
-                                fontSize: 12,
-                              }}
+                              className={`xp-scan-item ${checked ? "checked" : ""}`}
                             >
                               <input
                                 type="checkbox"
@@ -789,17 +695,17 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                                   )
                                 }
                               />
-                              <div style={{ minWidth: 0, flex: 1 }}>
-                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                                  <span style={{ color: "var(--accent)", fontSize: 11 }}>{item.source_label}</span>
+                              <div className="xp-grow">
+                                <div className="xp-row tight wrap">
+                                  <span className="xp-accent-sm">{item.source_label}</span>
                                   {item.is_new && (
-                                    <span style={{ fontSize: 10, padding: "0 5px", borderRadius: 999, background: "rgba(52, 211, 153, 0.16)", color: "var(--status-ok, #34d399)" }}>
+                                    <span className="xp-chip ok xs">
                                       新
                                     </span>
                                   )}
-                                  <span style={{ color: "var(--ink-muted)", fontSize: 11 }}>{fmtTime(item.updated_at)}</span>
+                                  <span className="xp-muted sm">{fmtTime(item.updated_at)}</span>
                                 </div>
-                                <div style={{ color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                <div className="xp-ellipsis">
                                   {item.title}
                                 </div>
                               </div>
@@ -815,75 +721,54 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
           </div>
 
           {/* RIGHT: Draft Review + Experience Playbook + Run Logs */}
-          <div style={{ display: "flex", flexDirection: "column", gap: 16, minWidth: 0 }}>
+          <div
+            className="xp-main"
+          >
             {/* Pending Review Drafts Banner */}
             {pendingRun && (
               <section
-                style={{
-                  padding: 16,
-                  borderRadius: 14,
-                  background: "var(--bg-surface)",
-                  border: "1px solid var(--status-warn, #f59e0b)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 12,
-                }}
+                className="card xp-card warn"
               >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <div className="xp-between wrap">
+                  <div className="xp-row">
                     <Sparkles size={16} color="var(--status-warn, #f59e0b)" />
-                    <strong style={{ fontSize: 14.5, color: "var(--ink-primary)" }}>
+                    <strong className="xp-card-title lg">
                       待确认入库的项目经验草稿（{pendingRun.draft_items.length} 条）
                     </strong>
                   </div>
-                  <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                  <span className="xp-muted">
                     来自 {pendingRun.scanned_sessions} 个来源 · {fmtTime(pendingRun.created_at)}
                   </span>
                 </div>
 
-                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div className="xp-stack">
                   {pendingRun.draft_items.map((card) => {
                     const checked = draftChecked[card.card_id] !== false;
                     return (
                       <div
                         key={card.card_id}
-                        style={{
-                          padding: "12px 14px",
-                          borderRadius: 10,
-                          background: checked ? "var(--bg-elevated)" : "transparent",
-                          border: `1px solid ${checked ? "var(--accent)" : "var(--border-hairline)"}`,
-                          opacity: checked ? 1 : 0.6,
-                          display: "flex",
-                          gap: 10,
-                          alignItems: "flex-start",
-                        }}
+                        className={`xp-cand ${checked ? "checked" : ""}`}
                       >
                         <input
                           type="checkbox"
                           checked={checked}
                           onChange={(e) => setDraftChecked((prev) => ({ ...prev, [card.card_id]: e.target.checked }))}
-                          style={{ marginTop: 3 }}
+                          className="xp-mt"
                         />
-                        <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 5 }}>
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                            <strong style={{ fontSize: 13.5, color: "var(--ink-primary)" }}>{card.title}</strong>
+                        <div className="xp-grow col">
+                          <div className="xp-between">
+                            <strong className="xp-strong">{card.title}</strong>
                             {card.source_hint && (
-                              <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>{card.source_hint}</span>
+                              <span className="xp-muted sm">{card.source_hint}</span>
                             )}
                           </div>
-                          <div style={{ fontSize: 12.5, lineHeight: 1.6, color: "var(--ink-secondary)" }}>{card.summary}</div>
+                          <div className="xp-text">{card.summary}</div>
                           {card.keywords?.length > 0 && (
-                            <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                            <div className="xp-chips">
                               {card.keywords.map((kw) => (
                                 <span
                                   key={kw}
-                                  style={{
-                                    fontSize: 11,
-                                    padding: "1px 7px",
-                                    borderRadius: 999,
-                                    background: "rgba(56, 189, 248, 0.12)",
-                                    color: "var(--accent)",
-                                  }}
+                                  className="xp-chip sky xs"
                                 >
                                   #{kw}
                                 </span>
@@ -896,18 +781,16 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                   })}
                 </div>
 
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
+                <div className="xp-actions end">
                   <button
-                    className="btn"
-                    style={{ height: 34, fontSize: 12.5 }}
+                    className="btn xp-btn-m"
                     disabled={applyingRunId === pendingRun.run_id}
                     onClick={() => void handleDiscardDrafts(pendingRun.run_id)}
                   >
                     放弃草稿
                   </button>
                   <button
-                    className="btn btn-primary"
-                    style={{ height: 34, fontSize: 12.5 }}
+                    className="btn btn-primary xp-btn-m"
                     disabled={applyingRunId === pendingRun.run_id}
                     onClick={() => void handleApplyDrafts(pendingRun)}
                   >
@@ -922,18 +805,9 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
 
             {/* Right Tabs Container */}
             <section
-              style={{
-                padding: 16,
-                borderRadius: 14,
-                background: "var(--bg-surface)",
-                border: "1px solid var(--border-hairline)",
-                display: "flex",
-                flexDirection: "column",
-                gap: 14,
-                minHeight: 420,
-              }}
+              className="card xp-card grow"
             >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+              <div className="xp-between wrap">
                 <div className="tab-group">
                   <button
                     className={`tab-btn ${rightTab === "playbook" ? "active" : ""}`}
@@ -950,11 +824,10 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                 </div>
 
                 {rightTab === "playbook" && (
-                  <div style={{ position: "relative", width: 240 }}>
-                    <Search size={13} style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", color: "var(--ink-muted)" }} />
+                  <div className="xp-search">
+                    <Search size={13} className="xp-search-icon" />
                     <input
-                      className="search-input"
-                      style={{ width: "100%", height: 32, paddingLeft: 30, fontSize: 12.5 }}
+                      className="search-input xp-search-input"
                       placeholder="搜索经验、标签、踩坑..."
                       value={expSearch}
                       onChange={(e) => setExpSearch(e.target.value)}
@@ -963,9 +836,10 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                 )}
               </div>
 
+              <div className="xp-list">
               {rightTab === "playbook" ? (
                 filteredExperiences.length === 0 ? (
-                  <div style={{ padding: "52px 16px", textAlign: "center", color: "var(--ink-muted)", fontSize: 13, lineHeight: 1.8 }}>
+                  <div className="xp-empty">
                     {experiences.length === 0 ? (
                       <>
                         还没有沉淀的「项目经验」记忆。<br />
@@ -976,23 +850,15 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                     )}
                   </div>
                 ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div className="xp-stack">
                     {filteredExperiences.map((m) => (
                       <div
                         key={m.memory_id}
-                        style={{
-                          padding: "13px 15px",
-                          borderRadius: 11,
-                          background: "var(--bg-elevated)",
-                          border: "1px solid var(--border-hairline)",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 8,
-                        }}
+                        className="xp-run"
                       >
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11.5, color: "var(--ink-muted)", flexWrap: "wrap" }}>
-                            <span style={{ color: "var(--accent)", fontWeight: 600 }}>项目经验</span>
+                        <div className="xp-between">
+                          <div className="xp-meta wrap">
+                            <span className="xp-accent-strong">项目经验</span>
                             <span>·</span>
                             <span>{m.source_agent || "experience"}</span>
                             <span>·</span>
@@ -1001,8 +867,7 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                             <span>空间 {m.space_id}</span>
                           </div>
                           <button
-                            className="btn btn-ghost"
-                            style={{ height: 24, padding: "0 6px", color: "var(--ink-muted)" }}
+                            className="btn btn-ghost btn-xs"
                             title="移除该条经验"
                             onClick={() => void handleDeleteExperience(m.memory_id)}
                           >
@@ -1010,22 +875,16 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                           </button>
                         </div>
 
-                        <div style={{ fontSize: 13.5, lineHeight: 1.65, color: "var(--ink-primary)", whiteSpace: "pre-wrap" }}>
+                        <div className="xp-body">
                           {m.verbatim_quote || m.summary}
                         </div>
 
                         {(m.keywords?.length > 0 || m.entities?.length > 0) && (
-                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <div className="xp-chips">
                             {(m.keywords || []).map((kw) => (
                               <span
                                 key={`k-${kw}`}
-                                style={{
-                                  fontSize: 11,
-                                  padding: "1px 8px",
-                                  borderRadius: 999,
-                                  background: "rgba(56, 189, 248, 0.12)",
-                                  color: "var(--accent)",
-                                }}
+                                className="xp-chip sky xs"
                               >
                                 #{kw}
                               </span>
@@ -1033,14 +892,7 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                             {(m.entities || []).map((en) => (
                               <span
                                 key={`e-${en}`}
-                                style={{
-                                  fontSize: 11,
-                                  padding: "1px 8px",
-                                  borderRadius: 999,
-                                  background: "var(--bg-surface)",
-                                  color: "var(--ink-secondary)",
-                                  border: "1px solid var(--border-hairline)",
-                                }}
+                                className="xp-chip xs"
                               >
                                 {en}
                               </span>
@@ -1052,47 +904,38 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                   </div>
                 )
               ) : runs.length === 0 ? (
-                <div style={{ padding: "52px 16px", textAlign: "center", color: "var(--ink-muted)", fontSize: 13 }}>
+                <div className="xp-empty">
                   暂无经验总结运行记录。
                 </div>
               ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div className="xp-stack">
                   {runs.map((r) => {
                     const badge = STATUS_BADGE[r.status] || { label: r.status, color: "var(--ink-secondary)" };
                     return (
                       <div
                         key={r.run_id}
-                        style={{
-                          padding: "12px 14px",
-                          borderRadius: 10,
-                          background: "var(--bg-elevated)",
-                          border: "1px solid var(--border-hairline)",
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 6,
-                        }}
+                        className="xp-run"
                       >
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
-                            <span style={{ fontWeight: 600, color: badge.color }}>{badge.label}</span>
-                            <span style={{ color: "var(--ink-muted)" }}>·</span>
-                            <span style={{ color: "var(--ink-primary)" }}>
+                        <div className="xp-between wrap">
+                          <div className="xp-meta">
+                            <span className="xp-badge" style={{ color: badge.color }}>{badge.label}</span>
+                            <span className="xp-muted-c">·</span>
+                            <span className="xp-ink">
                               {r.trigger_type === "schedule" ? "定时触发" : "手动触发"}
                             </span>
-                            <span style={{ color: "var(--ink-muted)" }}>·</span>
-                            <span style={{ color: "var(--ink-secondary)" }}>
+                            <span className="xp-muted-c">·</span>
+                            <span className="xp-ink-2">
                               {r.agent_type}
                               {r.model_override ? ` (${r.model_override})` : ""}
                             </span>
-                            <span style={{ color: "var(--ink-muted)" }}>·</span>
-                            <span style={{ color: "var(--ink-muted)" }}>{fmtTime(r.created_at)}</span>
+                            <span className="xp-muted-c">·</span>
+                            <span className="xp-muted-c">{fmtTime(r.created_at)}</span>
                           </div>
-                          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11.5, color: "var(--ink-muted)" }}>
+                          <div className="xp-meta">
                             <span>扫描 {r.scanned_sessions} 来源 / {r.scanned_messages} 条消息</span>
                             {r.elapsed_ms > 0 && <span>{(r.elapsed_ms / 1000).toFixed(1)}s</span>}
                             <button
-                              className="btn btn-ghost"
-                              style={{ height: 22, padding: "0 5px" }}
+                              className="btn btn-ghost btn-xs"
                               title="删除该条记录"
                               onClick={async () => {
                                 await edcaApi.experienceDeleteRun(r.run_id);
@@ -1104,16 +947,17 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                           </div>
                         </div>
                         {r.summary_note && (
-                          <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>{r.summary_note}</div>
+                          <div className="xp-text">{r.summary_note}</div>
                         )}
                         {r.error_text && (
-                          <div style={{ fontSize: 12.5, color: "var(--status-err, #f87171)", lineHeight: 1.5 }}>{r.error_text}</div>
+                          <div className="xp-err">{r.error_text}</div>
                         )}
                       </div>
                     );
                   })}
                 </div>
               )}
+              </div>
             </section>
           </div>
         </div>

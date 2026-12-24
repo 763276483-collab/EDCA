@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { AgentCatalogSpec, ConnectionRecord, edcaApi } from "../api/edcaClient";
+import "../styles/pages-connections.css";
 
 interface HistoryScanResult {
   agent_type: string;
@@ -344,167 +345,166 @@ export const ConnectionsPage: React.FC = () => {
   });
 
   return (
-    <div className="edca-main">
-      <div className="edca-topbar">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-          <div>
-            <h2 style={{ margin: 0, fontSize: 18 }}>自动扫描与一键连接</h2>
-            <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
-              EDCA 会自动扫描本机已安装的 AI 客户端并直接合并写入配置（修改前自动备份，保留你原有的其他 MCP/规则），无需再手动复制提示词。
-              {autoSummary && (
-                <span style={{ marginLeft: 8, color: "var(--accent)" }}>
-                  已检测 {autoSummary.detected} 个 · 待直连 {autoSummary.ready} 个 · 已连接 {autoSummary.connected} 个
-                </span>
-              )}
+    <div className="conn-page">
+      <div className="scroll-y">
+        <div className="page">
+          <div className="page-head">
+            <div className="conn-head-text">
+              <h2 className="page-title">自动扫描与一键连接</h2>
+              <p className="page-sub">
+                EDCA 会自动扫描本机已安装的 AI 客户端并直接合并写入配置（修改前自动备份，保留你原有的其他 MCP/规则），无需再手动复制提示词。
+                {autoSummary && (
+                  <span className="chip chip-accent conn-summary">
+                    已检测 {autoSummary.detected} 个 · 待直连 {autoSummary.ready} 个 · 已连接 {autoSummary.connected} 个
+                  </span>
+                )}
+              </p>
+            </div>
+            <div className="page-actions">
+              <button className="btn" disabled={scanningLocal} onClick={() => runLocalScan(false)}>
+                {scanningLocal ? "正在扫描…" : "扫描本机 Agent"}
+              </button>
+              <button
+                className="btn btn-primary"
+                disabled={readyCount === 0 || connectingAll}
+                onClick={handleConnectAllDetected}
+                title={readyCount === 0 ? "本机暂无待连接的已检测 Agent" : "自动备份原配置并一键接入全部已检测到的本机 Agent"}
+              >
+                {connectingAll ? "正在一键连接…" : `一键连接全部 (${readyCount})`}
+              </button>
+              <button
+                className="btn"
+                disabled={connectedCount === 0 || bulkImporting}
+                title={connectedCount === 0 ? "请先连接至少一个 Agent" : "自动扫描所有已连接 Agent 的本机历史并去重导入"}
+                onClick={handleBulkImportAll}
+              >
+                {bulkImporting ? "正在读取…" : `读取以往记忆 (${connectedCount})`}
+              </button>
             </div>
           </div>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-            <button className="btn" disabled={scanningLocal} onClick={() => runLocalScan(false)}>
-              {scanningLocal ? "正在扫描…" : "扫描本机 Agent"}
-            </button>
-            <button
-              className="btn btn-primary"
-              disabled={readyCount === 0 || connectingAll}
-              onClick={handleConnectAllDetected}
-              title={readyCount === 0 ? "本机暂无待连接的已检测 Agent" : "自动备份原配置并一键接入全部已检测到的本机 Agent"}
-            >
-              {connectingAll ? "正在一键连接…" : `一键连接全部 (${readyCount})`}
-            </button>
-            <button
-              className="btn"
-              disabled={connectedCount === 0 || bulkImporting}
-              title={connectedCount === 0 ? "请先连接至少一个 Agent" : "自动扫描所有已连接 Agent 的本机历史并去重导入"}
-              onClick={handleBulkImportAll}
-            >
-              {bulkImporting ? "正在读取…" : `读取以往记忆 (${connectedCount})`}
-            </button>
+          {autoMsg && (
+            <div className={`conn-banner conn-banner-${autoMsg.kind}`}>
+              {autoMsg.text}
+            </div>
+          )}
+          {bulkMsg && (
+            <div className="conn-banner conn-banner-ok">
+              {bulkMsg}
+            </div>
+          )}
+
+          <div className="section conn-list">
+            {sortedCatalog.map((spec) => {
+              const conn = connByType.get(spec.agent_type);
+              const isConnected = conn?.status === "connected" && conn?.authorized;
+              const sc = scanMap[spec.agent_type];
+              const canOneClick = Boolean(sc?.auto_connect_supported);
+              const isDetected = Boolean(sc?.detected);
+              const isBusy = connectingAgent === spec.agent_type;
+              const caps = conn?.capabilities || spec.default_capabilities;
+              return (
+                <div key={spec.agent_type} className="card conn-agent">
+                  <div className="conn-agent-main">
+                    <div className="row row-wrap conn-agent-head">
+                      <strong className="conn-agent-name">{spec.display_name}</strong>
+                      <span className="mono conn-agent-cat">{spec.category}</span>
+                      {isConnected && <span className="chip chip-ok">已连接</span>}
+                      {!isConnected && isDetected && canOneClick && (
+                        <span className="chip chip-warn">已检测到 · 可一键连接</span>
+                      )}
+                      {!canOneClick && (
+                        <span className="chip">网页端 / 远程接入</span>
+                      )}
+                    </div>
+                    <div className="conn-agent-notes">
+                      {sc?.detect_reason ? `${sc.detect_reason} · ` : ""}
+                      {spec.notes}
+                    </div>
+                    {sc?.config_path && (
+                      <div className="mono conn-agent-path">
+                        配置：{sc.config_path}
+                        {sc.config_has_edca ? "（已写入 edca-memory）" : ""}
+                      </div>
+                    )}
+                    {spec.history_retention_warning && (
+                      <div className="conn-agent-warn">
+                        提示：{spec.history_retention_warning}
+                      </div>
+                    )}
+                  </div>
+                  <div className="conn-caps">
+                    {capLabels.map(([k, lbl]) => {
+                      const v = caps[k] || "未实测";
+                      return (
+                        <span
+                          key={k}
+                          className={
+                            v === "已验证" || v === "已授权"
+                              ? "chip chip-ok"
+                              : v === "当前不支持"
+                              ? "chip conn-cap-off"
+                              : "chip"
+                          }
+                        >
+                          {lbl}：{v}
+                        </span>
+                      );
+                    })}
+                  </div>
+                  <div className="conn-agent-actions">
+                    {canOneClick && !isConnected && (
+                      <button
+                        className="btn btn-primary btn-sm"
+                        disabled={isBusy}
+                        onClick={() => handleOneClickConnect(spec)}
+                      >
+                        {isBusy ? "连接中…" : "一键连接"}
+                      </button>
+                    )}
+                    {!canOneClick && (
+                      <button className="btn btn-primary btn-sm" onClick={() => openWizard(spec)}>
+                        {conn ? "管理远程连接" : "网页端向导"}
+                      </button>
+                    )}
+                    {canOneClick && isConnected && (
+                      <button className="btn btn-sm" onClick={() => openHistoryModal(spec)}>
+                        读取以往记忆
+                      </button>
+                    )}
+                    {canOneClick && (
+                      <button className="btn btn-ghost btn-sm" onClick={() => openWizard(spec)}>
+                        提示词/详情
+                      </button>
+                    )}
+                    {conn && (
+                      <button
+                        className="btn btn-sm"
+                        onClick={async () => {
+                          if (canOneClick) {
+                            const r = await edcaApi.oneClickDisconnect({
+                              agent_type: spec.agent_type,
+                              connection_id: conn.connection_id,
+                              remove_config: true,
+                            });
+                            setAutoMsg({
+                              kind: "ok",
+                              text: `已断开 ${spec.display_name}${r.config_rollback?.rolled_back ? "，并已从配置文件安全移除 edca-memory 条目" : ""}。`,
+                            });
+                          } else {
+                            await edcaApi.disconnect({ connection_id: conn.connection_id });
+                          }
+                          await reload();
+                        }}
+                      >
+                        断开
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
-        {autoMsg && (
-          <div
-            style={{
-              fontSize: 12.5,
-              color: autoMsg.kind === "err" ? "var(--status-err)" : autoMsg.kind === "warn" ? "var(--status-warn)" : "var(--status-ok)",
-              background: autoMsg.kind === "err" ? "var(--status-err-bg)" : autoMsg.kind === "warn" ? "var(--status-warn-bg)" : "var(--status-ok-bg)",
-              padding: "9px 13px",
-              borderRadius: 10,
-              border: "1px solid rgba(255,255,255,0.08)",
-            }}
-          >
-            {autoMsg.text}
-          </div>
-        )}
-        {bulkMsg && (
-          <div style={{ fontSize: 12, color: "var(--status-ok)", background: "var(--status-ok-bg)", padding: "8px 12px", borderRadius: 8 }}>
-            {bulkMsg}
-          </div>
-        )}
-      </div>
-
-      <div className="timeline-scroll">
-        {sortedCatalog.map((spec) => {
-          const conn = connByType.get(spec.agent_type);
-          const isConnected = conn?.status === "connected" && conn?.authorized;
-          const sc = scanMap[spec.agent_type];
-          const canOneClick = Boolean(sc?.auto_connect_supported);
-          const isDetected = Boolean(sc?.detected);
-          const isBusy = connectingAgent === spec.agent_type;
-          const caps = conn?.capabilities || spec.default_capabilities;
-          return (
-            <div key={spec.agent_type} className="agent-row">
-              <div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <strong>{spec.display_name}</strong>
-                  <span className="mono" style={{ color: "var(--ink-muted)" }}>{spec.category}</span>
-                  {isConnected && <span className="status-pill ok">已连接</span>}
-                  {!isConnected && isDetected && canOneClick && (
-                    <span className="status-pill warn">已检测到 · 可一键连接</span>
-                  )}
-                  {!canOneClick && (
-                    <span className="status-pill" style={{ color: "var(--ink-muted)" }}>网页端 / 远程接入</span>
-                  )}
-                </div>
-                <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 4 }}>
-                  {sc?.detect_reason ? `${sc.detect_reason} · ` : ""}
-                  {spec.notes}
-                </div>
-                {sc?.config_path && (
-                  <div className="mono" style={{ fontSize: 11, color: "var(--ink-muted)", marginTop: 3 }}>
-                    配置：{sc.config_path}
-                    {sc.config_has_edca ? "（已写入 edca-memory）" : ""}
-                  </div>
-                )}
-                {spec.history_retention_warning && (
-                  <div style={{ fontSize: 12, color: "var(--status-warn)", marginTop: 4 }}>
-                    提示：{spec.history_retention_warning}
-                  </div>
-                )}
-              </div>
-              <div className="cap-grid">
-                {capLabels.map(([k, lbl]) => {
-                  const v = caps[k] || "未实测";
-                  return (
-                    <span
-                      key={k}
-                      className={v === "已验证" || v === "已授权" ? "cap-chip verified" : v === "当前不支持" ? "cap-chip unsupported" : "cap-chip"}
-                    >
-                      {lbl}：{v}
-                    </span>
-                  );
-                })}
-              </div>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
-                {canOneClick && !isConnected && (
-                  <button
-                    className="btn btn-primary"
-                    disabled={isBusy}
-                    onClick={() => handleOneClickConnect(spec)}
-                  >
-                    {isBusy ? "连接中…" : "一键连接"}
-                  </button>
-                )}
-                {!canOneClick && (
-                  <button className="btn btn-primary" onClick={() => openWizard(spec)}>
-                    {conn ? "管理远程连接" : "网页端向导"}
-                  </button>
-                )}
-                {canOneClick && isConnected && (
-                  <button className="btn" onClick={() => openHistoryModal(spec)}>
-                    读取以往记忆
-                  </button>
-                )}
-                {canOneClick && (
-                  <button className="btn btn-ghost" style={{ fontSize: 12 }} onClick={() => openWizard(spec)}>
-                    提示词/详情
-                  </button>
-                )}
-                {conn && (
-                  <button
-                    className="btn"
-                    onClick={async () => {
-                      if (canOneClick) {
-                        const r = await edcaApi.oneClickDisconnect({
-                          agent_type: spec.agent_type,
-                          connection_id: conn.connection_id,
-                          remove_config: true,
-                        });
-                        setAutoMsg({
-                          kind: "ok",
-                          text: `已断开 ${spec.display_name}${r.config_rollback?.rolled_back ? "，并已从配置文件安全移除 edca-memory 条目" : ""}。`,
-                        });
-                      } else {
-                        await edcaApi.disconnect({ connection_id: conn.connection_id });
-                      }
-                      await reload();
-                    }}
-                  >
-                    断开
-                  </button>
-                )}
-              </div>
-            </div>
-          );
-        })}
       </div>
 
       {/* 连接向导弹窗 */}
@@ -512,13 +512,13 @@ export const ConnectionsPage: React.FC = () => {
         <div className="modal-backdrop" onClick={() => setSelected(null)}>
           <div className="modal-dialog" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <div style={{ minWidth: 0 }}>
-                <strong style={{ fontSize: 17, display: "block" }}>连接向导：{selected.display_name}</strong>
-                <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 4 }}>
+              <div className="conn-modal-title">
+                <strong className="conn-modal-name">连接向导：{selected.display_name}</strong>
+                <div className="conn-modal-sub">
                   先点击「1. 确认授权」，再复制下方提示词发给 {selected.display_name}，Agent 会自动完成本地接入与握手。
                 </div>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+              <div className="row conn-modal-tools">
                 <div className="tab-group">
                   <button
                     className={`tab-btn ${wizardMode === "copy" ? "active" : ""}`}
@@ -537,10 +537,10 @@ export const ConnectionsPage: React.FC = () => {
               </div>
             </div>
 
-            <div style={{ display: "flex", gap: 12, marginBottom: 12, flexWrap: "wrap", alignItems: "center" }}>
-              <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>授权访问的记忆空间：</span>
+            <div className="row row-wrap conn-spaces-row">
+              <span className="conn-hint">授权访问的记忆空间：</span>
               {spaces.map((sp) => (
-                <label key={sp.space_id} style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13 }}>
+                <label key={sp.space_id} className="conn-check">
                   <input
                     type="checkbox"
                     checked={chosenSpaces.includes(sp.space_id)}
@@ -552,26 +552,15 @@ export const ConnectionsPage: React.FC = () => {
             </div>
 
             {selected.agent_type === "chatgpt_web" && remoteStatus && (
-              <div
-                style={{
-                  border: "1px solid var(--border-strong)",
-                  borderRadius: 10,
-                  padding: 14,
-                  marginBottom: 14,
-                  background: "var(--bg-app)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 10,
-                }}
-              >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <strong style={{ fontSize: 14 }}>远程 Streamable HTTP MCP 服务（默认关闭）</strong>
-                    <span className={`status-pill ${remoteStatus.running ? "ok" : "warn"}`}>
+              <div className="conn-remote">
+                <div className="row row-between row-wrap conn-remote-head">
+                  <div className="row">
+                    <strong className="conn-remote-title">远程 Streamable HTTP MCP 服务（默认关闭）</strong>
+                    <span className={`chip ${remoteStatus.running ? "chip-ok" : "chip-warn"}`}>
                       {remoteStatus.running ? `运行中 · 127.0.0.1:${remoteStatus.port}` : "已关闭"}
                     </span>
                   </div>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <div className="row row-wrap conn-remote-btns">
                     <button
                       className="btn btn-primary"
                       disabled={remoteBusy}
@@ -635,10 +624,9 @@ export const ConnectionsPage: React.FC = () => {
                   </div>
                 </div>
 
-                <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 8, alignItems: "center" }}>
+                <div className="conn-remote-url">
                   <input
-                    className="search-input"
-                    style={{ height: 34, fontSize: 12 }}
+                    className="search-input conn-input-sm"
                     placeholder="粘贴你的 HTTPS 隧道地址（例如 https://xxxx.trycloudflare.com）"
                     value={publicUrlInput}
                     onChange={(e) => setPublicUrlInput(e.target.value)}
@@ -662,14 +650,13 @@ export const ConnectionsPage: React.FC = () => {
                   </button>
                 </div>
 
-                <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", fontSize: 12 }}>
+                <div className="row row-wrap conn-remote-info">
                   <span>
                     ChatGPT MCP 地址：<strong className="mono">{remoteStatus.mcp_endpoint_url || "（填完 HTTPS 隧道地址后自动生成）"}</strong>
                   </span>
                   {remoteStatus.mcp_endpoint_url && (
                     <button
-                      className="btn"
-                      style={{ height: 26, padding: "0 10px", fontSize: 12 }}
+                      className="btn btn-sm"
                       onClick={async () => {
                         await copyTextToClipboard(remoteStatus.mcp_endpoint_url);
                         setRemoteNotice("已复制 ChatGPT MCP 连接地址！");
@@ -679,8 +666,7 @@ export const ConnectionsPage: React.FC = () => {
                     </button>
                   )}
                   <button
-                    className="btn"
-                    style={{ height: 26, padding: "0 10px", fontSize: 12 }}
+                    className="btn btn-sm"
                     onClick={async () => {
                       await copyTextToClipboard(remoteStatus.tunnel_command);
                       setRemoteNotice("已复制 Cloudflare Tunnel 启动命令！");
@@ -690,13 +676,12 @@ export const ConnectionsPage: React.FC = () => {
                   </button>
                 </div>
 
-                <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center", fontSize: 12, color: "var(--ink-secondary)" }}>
+                <div className="row row-wrap conn-remote-info conn-remote-info-sub">
                   <span>
-                    OAuth 授权口令（Passcode）：<strong className="mono" style={{ color: "var(--ink-primary)" }}>{remoteStatus.passcode}</strong>
+                    OAuth 授权口令（Passcode）：<strong className="mono conn-strong">{remoteStatus.passcode}</strong>
                   </span>
                   <button
-                    className="btn"
-                    style={{ height: 26, padding: "0 10px", fontSize: 12 }}
+                    className="btn btn-sm"
                     onClick={async () => {
                       await copyTextToClipboard(remoteStatus.passcode);
                       setRemoteNotice("已复制 OAuth 授权口令！");
@@ -708,7 +693,7 @@ export const ConnectionsPage: React.FC = () => {
                 </div>
 
                 {remoteNotice && (
-                  <div style={{ fontSize: 12, color: "var(--status-ok)" }}>{remoteNotice}</div>
+                  <div className="conn-notice-ok">{remoteNotice}</div>
                 )}
               </div>
             )}
@@ -717,31 +702,20 @@ export const ConnectionsPage: React.FC = () => {
               <div>
                 <textarea
                   readOnly
+                  className="textarea conn-prompt"
                   value={loadingPrompt ? "正在生成专属连接提示词..." : copyPrompt}
                   rows={14}
                   onFocus={(e) => e.currentTarget.select()}
-                  style={{
-                    width: "100%",
-                    fontFamily: "var(--font-mono)",
-                    fontSize: 12,
-                    lineHeight: 1.55,
-                    padding: 12,
-                    borderRadius: 8,
-                    border: "1px solid var(--border-hairline)",
-                    background: "var(--bg-app)",
-                    color: "var(--ink-primary)",
-                    resize: "vertical",
-                  }}
                 />
               </div>
             ) : (
-              <div style={{ fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.75 }}>
+              <div className="conn-auto-info">
                 <div>目标配置文件：<span className="mono">{selected.config_path_template}</span></div>
                 <div>生效与撤销：{selected.restart_required}；点击「断开」即撤销本地授权，或手动删除配置中的 `edca-memory` 条目。</div>
               </div>
             )}
 
-            <div style={{ display: "flex", gap: 8, marginTop: 14, alignItems: "center", flexWrap: "wrap" }}>
+            <div className="row row-wrap conn-modal-actions">
               <button
                 className="btn btn-primary"
                 onClick={async () => {
@@ -766,7 +740,7 @@ export const ConnectionsPage: React.FC = () => {
                 读取以往记忆
               </button>
               <button className="btn" onClick={() => setSelected(null)}>关闭</button>
-              {statusMsg && <span style={{ fontSize: 12, color: "var(--status-ok)" }}>{statusMsg}</span>}
+              {statusMsg && <span className="conn-notice-ok">{statusMsg}</span>}
             </div>
           </div>
         </div>
@@ -777,19 +751,18 @@ export const ConnectionsPage: React.FC = () => {
         <div className="modal-backdrop" onClick={() => setHistoryAgent(null)}>
           <div className="modal-dialog" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <div style={{ minWidth: 0 }}>
-                <strong style={{ fontSize: 17, display: "block" }}>读取以往记忆：{historyAgent.display_name}</strong>
-                <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 4 }}>
+              <div className="conn-modal-title">
+                <strong className="conn-modal-name">读取以往记忆：{historyAgent.display_name}</strong>
+                <div className="conn-modal-sub">
                   要用大模型逐条审核，请选「只归档会话」。直接导入会按原有规则提炼并写入长期记忆。
                 </div>
               </div>
               <button className="modal-close-btn" aria-label="关闭" onClick={() => setHistoryAgent(null)}>×</button>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 8, marginBottom: 12 }}>
+            <div className="conn-path-row">
               <input
                 className="search-input"
-                style={{ height: 36 }}
                 placeholder="可选：留空则自动扫描默认位置，或粘贴本机历史文件/文件夹路径（.jsonl / .json / .md / .txt）"
                 value={customPath}
                 onChange={(e) => { setCustomPath(e.target.value); setScanResult(null); }}
@@ -799,11 +772,10 @@ export const ConnectionsPage: React.FC = () => {
               </button>
             </div>
 
-            <div style={{ display: "flex", gap: 12, alignItems: "center", marginBottom: 12, flexWrap: "wrap" }}>
-              <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>导入到记忆空间：</span>
+            <div className="row row-wrap conn-space-row">
+              <span className="conn-hint">导入到记忆空间：</span>
               <select
-                className="space-select"
-                style={{ width: 180, marginBottom: 0 }}
+                className="space-select conn-space-select"
                 value={historySpace}
                 onChange={(e) => setHistorySpace(e.target.value)}
               >
@@ -812,82 +784,51 @@ export const ConnectionsPage: React.FC = () => {
                 ))}
               </select>
               {scanResult && (
-                <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                <span className="conn-scan-summary">
                   发现 <strong>{scanResult.file_count}</strong> 个文件 · 读取 <strong>{scanResult.total_turns_found}</strong> 条记录 · 预计提炼 <strong>{scanResult.extractable_memories_estimate}</strong> 条长期记忆
                 </span>
               )}
             </div>
 
             {scanningHistory ? (
-              <div style={{ padding: 24, textAlign: "center", color: "var(--ink-muted)" }}>
+              <div className="conn-scan-loading">
                 正在只读扫描 {historyAgent.display_name} 的本机历史与记忆文件...
               </div>
             ) : scanResult ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div className="conn-scan-body">
                 {scanResult.sample_items.length > 0 ? (
-                  <div
-                    style={{
-                      maxHeight: 260,
-                      overflowY: "auto",
-                      border: "1px solid var(--border-hairline)",
-                      borderRadius: 8,
-                      background: "var(--bg-app)",
-                      padding: 10,
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                    }}
-                  >
+                  <div className="conn-samples">
                     {scanResult.sample_items.map((it) => (
-                      <div
-                        key={it.turn_key}
-                        style={{
-                          background: "var(--bg-paper)",
-                          border: "1px solid var(--border-hairline)",
-                          borderRadius: 6,
-                          padding: "8px 10px",
-                          fontSize: 12,
-                        }}
-                      >
-                        <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginBottom: 4, color: "var(--ink-muted)" }}>
+                      <div key={it.turn_key} className="conn-sample">
+                        <div className="row row-between conn-sample-head">
                           <span className="mono">{it.source_name} · {it.recorded_at.slice(0, 10)}</span>
                           {it.will_extract_memory ? (
-                            <span className="cap-chip verified">直接导入时提炼</span>
+                            <span className="chip chip-ok">直接导入时提炼</span>
                           ) : (
-                            <span className="cap-chip">仅留原文</span>
+                            <span className="chip">仅留原文</span>
                           )}
                         </div>
-                        <div style={{ color: "var(--ink-primary)", lineHeight: 1.5 }}>{it.text}</div>
+                        <div className="conn-sample-text">{it.text}</div>
                       </div>
                     ))}
                   </div>
                 ) : (
-                  <div
-                    style={{
-                      padding: 14,
-                      borderRadius: 8,
-                      background: "var(--bg-app)",
-                      border: "1px solid var(--border-hairline)",
-                      fontSize: 12,
-                      color: "var(--ink-secondary)",
-                      lineHeight: 1.7,
-                    }}
-                  >
+                  <div className="conn-empty-box">
                     <div><strong>未在默认本机目录发现可读的历史记录文件。</strong></div>
                     <div>已检查路径：<span className="mono">{scanResult.checked_paths.join(" ； ")}</span></div>
-                    <div style={{ marginTop: 6 }}>
+                    <div className="conn-empty-tip">
                       你可以：1）在上方输入框粘贴该 Agent 的导出文件或历史目录路径后点「重新扫描」；2）或点击下方「复制自助同步提示词」，直接发给已连接的 {historyAgent.display_name} 让它主动把以往记忆通过 `edca_save` 写入 EDCA。
                     </div>
                   </div>
                 )}
 
                 {historyMsg && (
-                  <div style={{ fontSize: 12, color: "var(--status-ok)", background: "var(--status-ok-bg)", padding: "8px 12px", borderRadius: 8 }}>
+                  <div className="conn-banner conn-banner-ok">
                     {historyMsg}
                   </div>
                 )}
 
-                <div style={{ display: "flex", gap: 8, marginTop: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <div className="row row-wrap conn-modal-actions conn-modal-actions-tight">
                   <button
                     className="btn btn-primary"
                     disabled={importingHistory || !scanResult.total_turns_found}

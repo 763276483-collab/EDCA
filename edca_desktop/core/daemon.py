@@ -12,24 +12,25 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from .adapters.auto_connect import one_click_connect_agent, one_click_disconnect_agent, scan_local_agents
 from .adapters.config_patcher import apply_config_patch, preview_config_patch, rollback_config_patch
 from .adapters.registry import AGENT_CATALOG, generate_copy_prompt_for_agent, generate_minimal_mcp_snippet, get_agent_spec
 from .auth import PairingManager, load_or_create_ipc_secret, verify_token
-from .curation import Curator, InvalidDraft
-from .db import DesktopDB, now_iso
+from .curation import AmbiguousSessionError, Curator, InvalidDraft
+from .db import DesktopDB, LockBudgetExceeded, _acquire_lock_budget, now_iso
 from .experience_service import ExperienceService
 from .group_chat import GroupChatService
 from .history_importer import import_agent_history, scan_agent_history
 from .paths import EDCAPaths, resolve_paths
 from .recuration import HistoricalReCurator
+from .usage_ledger import UsageLedgerService
 from .remote_mcp_server import RemoteMCPManager
 from .device_link import DeviceLink
 from .memory_index import MemoryIndexManager
-from .retrieval_service import RetrievalAndMemoryService, SharedBGEHolder, SharedUIEHolder, seed_isolated_demo_db
+from .retrieval_service import RetrievalAndMemoryService, RetrievalTelemetry, SharedBGEHolder, SharedUIEHolder, seed_isolated_demo_db
 from .semantic import sanitize_semantic_tags
 from .voice import VoiceAssistantService
 
@@ -75,6 +76,7 @@ class EDCACoreApp:
         self.bge_holder = SharedBGEHolder()
         self.uie_holder = SharedUIEHolder()
         self.memory_index = MemoryIndexManager()
+        self.retrieval_telemetry = RetrievalTelemetry()
         self.pairing = PairingManager(ttl_seconds=600)
         self.remote_mcp = RemoteMCPManager(
             str(self.paths.root_data_dir),
@@ -88,6 +90,7 @@ class EDCACoreApp:
         self.recurator = HistoricalReCurator(self)
         self.group_chat = GroupChatService(self)
         self.experience = ExperienceService(self)
+        self.usage_ledger = UsageLedgerService(self.paths.db_dir)
         # Voice assistant disabled by default (user requested removal 2026-12-19);
         # set EDCA_ENABLE_VOICE=1 only if explicitly re-enabling the archived module.
         self.voice = VoiceAssistantService(self) if os.environ.get("EDCA_ENABLE_VOICE") == "1" else None
@@ -125,8 +128,49 @@ class EDCACoreApp:
             sync_mcp_peer=self._sync_device_link_mcp_peer,
         )
         self.device_link.restore()
+        self._recovery_stop = threading.Event()
+        self._recovery_wake = threading.Event()
+        self._recovery_thread: Optional[threading.Thread] = None
         if not self.device_link.is_client_mode():
+            try:
+                self.service(db_override=self.main_db).recover_pending_extraction_tasks(limit=32, max_batches=20)
+            except Exception:
+                pass
+            self._start_recovery_scheduler()
             self._ensure_local_models_loaded()
+
+    def _start_recovery_scheduler(self) -> None:
+        if self._recovery_thread is not None and self._recovery_thread.is_alive():
+            return
+        self._recovery_stop.clear()
+        self._recovery_wake.clear()
+
+        def _loop() -> None:
+            while not self._recovery_stop.is_set():
+                try:
+                    wait_sec = self.main_db.next_extraction_wake_seconds(default_idle=1.0, max_sleep=5.0)
+                except Exception:
+                    wait_sec = 1.0
+                woken = self._recovery_wake.wait(timeout=wait_sec)
+                self._recovery_wake.clear()
+                if self._recovery_stop.is_set():
+                    break
+                if woken or wait_sec <= 0.1 or self._recovery_thread is not None:
+                    try:
+                        self.service(db_override=self.main_db).recover_pending_extraction_tasks(limit=32, max_batches=10)
+                    except Exception:
+                        pass
+
+        self._recovery_thread = threading.Thread(target=_loop, name="edca-extraction-recovery", daemon=True)
+        self._recovery_thread.start()
+
+    def _stop_recovery_scheduler(self) -> None:
+        self._recovery_stop.set()
+        self._recovery_wake.set()
+        th = self._recovery_thread
+        if th is not None and th.is_alive():
+            th.join(timeout=2.0)
+        self._recovery_thread = None
 
     def _ensure_local_models_loaded(self) -> None:
         if not self._auto_load_models or os.environ.get("EDCA_DISABLE_MODEL_AUTOLOAD") == "1":
@@ -150,6 +194,7 @@ class EDCACoreApp:
         is_agent_route = method == "POST" and path in (
             "/api/agent/handshake",
             "/api/agent/retrieve",
+            "/api/agent/verify-injection",
             "/api/agent/fragment",
             "/api/agent/ingest",
         )
@@ -234,19 +279,24 @@ class EDCACoreApp:
             capabilities={"search_memory": "已授权", "explicit_save": "已授权", "remote_tailscale": "已授权"},
         )
 
+    def _resolve_active_db_with_deadline(self, deadline: float) -> DesktopDB:
+        return self.demo_db if self.main_db.get_settings(deadline=deadline).get("active_db_mode", "main") == "demo" else self.main_db
+
     @property
     def active_db(self) -> DesktopDB:
         return self.demo_db if self.main_db.get_settings().get("active_db_mode", "main") == "demo" else self.main_db
 
-    def service(self) -> RetrievalAndMemoryService:
+    def service(self, db_override: Optional[DesktopDB] = None) -> RetrievalAndMemoryService:
         return RetrievalAndMemoryService(
-            self.active_db,
+            db_override if db_override is not None else self.active_db,
             self.bge_holder,
             self.uie_holder,
             memory_index=getattr(self, "memory_index", None),
+            telemetry=getattr(self, "retrieval_telemetry", None),
         )
 
     def close(self) -> None:
+        self._stop_recovery_scheduler()
         self.device_link.close()
         self.curator.clear()
         try:
@@ -453,7 +503,15 @@ class EDCACoreApp:
             fused.pop("_vector", None)
         return (201, {"memory": fused})
 
-    def handle_request(self, method: str, path: str, query: Dict[str, Any], body: Dict[str, Any]) -> Any:
+    def handle_request(
+        self,
+        method: str,
+        path: str,
+        query: Dict[str, Any],
+        body: Dict[str, Any],
+        *,
+        url_encoded: bool = False,
+    ) -> Any:
         if path.startswith("/api/device-link/"):
             action = path[len("/api/device-link/"):]
             code, resp = self.device_link.handle(method, action, body)
@@ -467,6 +525,8 @@ class EDCACoreApp:
         if method == "POST" and path.startswith("/api/curation/"):
             try:
                 return 200, self.curator.handle(path[len("/api/curation/"):], body)
+            except AmbiguousSessionError as exc:
+                return 409, {"error": str(exc), "code": "session_ambiguous", "candidates": exc.candidates}
             except InvalidDraft as exc:
                 return 400, {"error": str(exc)}
             except Exception:
@@ -481,7 +541,8 @@ class EDCACoreApp:
             st = self.main_db.get_settings()
             is_client = hasattr(self, "device_link") and self.device_link.is_client_mode()
             idx_stats = self.memory_index.stats() if hasattr(self, "memory_index") else None
-            return (200, {"ok": True, "version": "0.9.1", "started_at": self.started_at, "device_role": "client" if is_client else "host", "remote_target_host": self.device_link.role_config.get("target_host", "") if hasattr(self, "device_link") else "", "active_db_mode": st.get("active_db_mode", "main"), "is_paused": st.get("is_paused", False), "private_mode": st.get("private_mode", False), "paused_until": st.get("paused_until"), "bge": self.bge_holder.info(), "uie": self.uie_holder.info(), "memory_index": idx_stats, "migration_backup_path": self.main_db.last_migration_backup_path, "paths": {"data_dir": str(self.paths.root_data_dir), "main_db": str(self.paths.main_db_path), "models_dir": str(self.paths.models_dir)}})
+            ret_stats = self.retrieval_telemetry.snapshot() if hasattr(self, "retrieval_telemetry") else None
+            return (200, {"ok": True, "version": "0.9.1", "started_at": self.started_at, "device_role": "client" if is_client else "host", "remote_target_host": self.device_link.role_config.get("target_host", "") if hasattr(self, "device_link") else "", "active_db_mode": st.get("active_db_mode", "main"), "is_paused": st.get("is_paused", False), "private_mode": st.get("private_mode", False), "paused_until": st.get("paused_until"), "bge": self.bge_holder.info(), "uie": self.uie_holder.info(), "memory_index": idx_stats, "retrieval_stats": ret_stats, "migration_backup_path": self.main_db.last_migration_backup_path, "paths": {"data_dir": str(self.paths.root_data_dir), "main_db": str(self.paths.main_db_path), "models_dir": str(self.paths.models_dir)}})
 
         if method == "POST" and path == "/api/demo/enter":
             if len(self.demo_db.list_memories()) == 0:
@@ -541,13 +602,47 @@ class EDCACoreApp:
         if method == "GET" and path == "/api/memories":
             space, tab, agent, q_str = query.get("space", ["all"])[0], query.get("tab", ["all"])[0], query.get("agent", ["all"])[0], query.get("q", [""])[0].strip()
             if q_str:
-                spaces_list = [s["space_id"] for s in self.active_db.list_spaces()] if space == "all" else [space]
-                res = self.service().retrieve_k2_pack(q_str, spaces_list, max_k=20, budget_chars=4000, record_delivery=False)
-                mems = [m for it in res["items"] if (m := self.active_db.get_memory(it["memory_id"])) is not None]
+                t_q0 = time.perf_counter()
+                q_dl = t_q0 + 0.8
+                try:
+                    t_db = self._resolve_active_db_with_deadline(q_dl)
+                    st_q = t_db.get_settings(deadline=q_dl)
+                    q_timeout_ms = float(st_q.get("hot_retrieval_timeout_ms", 800))
+                    q_dl = t_q0 + max(0.0, q_timeout_ms / 1000.0)
+                    spaces_list = [s["space_id"] for s in t_db.list_spaces(deadline=q_dl)] if space == "all" else [space]
+                except LockBudgetExceeded:
+                    to_res = RetrievalAndMemoryService(self.main_db, self.bge_holder, self.uie_holder, memory_index=getattr(self, "memory_index", None), telemetry=getattr(self, "retrieval_telemetry", None))._timeout_busy_response(
+                        t_q0, "not_executed", reason="active_db_lock_budget_exceeded"
+                    )
+                    if hasattr(self, "retrieval_telemetry"):
+                        self.retrieval_telemetry.record(to_res, caller_source="ui_search")
+                    return (503, {"memories": [], "error": "timeout_busy", **to_res})
+                res = self.service(db_override=t_db).retrieve_k2_pack(q_str, spaces_list, max_k=20, budget_chars=4000, record_delivery=False, t0=t_q0, deadline=q_dl)
+                status = str(res.get("status") or "unknown")
+                meta_out = {
+                    "status": status,
+                    "retryable": bool(res.get("retryable", status in ("timeout_busy", "busy_transaction"))),
+                    "timed_out": bool(res.get("timed_out", status == "timeout_busy")),
+                    "close_reason": res.get("close_reason"),
+                    "retrieval_mode": res.get("retrieval_mode"),
+                    "semantic_executed": bool(res.get("semantic_executed", False)),
+                    "degraded": bool(res.get("degraded", False)),
+                    "degrade_reason": res.get("degrade_reason"),
+                    "bge_encoded": bool(res.get("bge_encoded", False)),
+                    "valid_vectors_scored": int(res.get("valid_vectors_scored", 0)),
+                    "all_hits_count": int(res.get("all_hits_count", 0)),
+                    "elapsed_ms": res.get("elapsed_ms"),
+                    "stage_timings_ms": res.get("stage_timings_ms"),
+                }
+                if status in ("timeout_busy", "busy_transaction"):
+                    return (503, {"memories": [], "error": status, **meta_out})
+                if status in ("blocked_private_mode", "unauthorized_or_paused", "auto_inject_disabled"):
+                    return (403, {"memories": [], "error": status, **meta_out})
+                mems = [m for it in res["items"] if (m := t_db.get_memory(it["memory_id"])) is not None]
                 for m, it in zip(mems, res["items"]):
                     m.pop("_vector", None)
                     m["search_clues"], m["raw_score"] = it["match_clues"], it["raw_score"]
-                return (200, {"memories": mems, "retrieval_mode": res["retrieval_mode"], "elapsed_ms": res["elapsed_ms"]})
+                return (200, {"memories": mems, **meta_out})
             mems = self.active_db.list_memories(space_id=space, tab=tab, source_agent=agent)
             for m in mems:
                 m.pop("_vector", None)
@@ -604,8 +699,71 @@ class EDCACoreApp:
                 m.pop("_vector", None)
             return (200 if m else 404, {"memory": m})
 
+        if method == "GET" and path == "/api/memories/conflicts":
+            sp = query.get("space", [None])[0]
+            st_filter = query.get("status", ["unresolved"])[0]
+            return (200, {"conflicts": self.active_db.list_conflicts(space_id=sp, status=st_filter)})
+
+        if method == "POST" and path.startswith("/api/memories/conflicts/") and path.endswith("/resolve"):
+            parts = path.strip("/").split("/")
+            if len(parts) == 5:
+                cid = parts[3]
+                if "expected_version" not in body:
+                    return (400, {"ok": False, "error": "expected_version_required"})
+                try:
+                    exp_v = int(body["expected_version"])
+                except (TypeError, ValueError):
+                    return (400, {"ok": False, "error": "invalid_expected_version"})
+                return self.active_db.resolve_conflict(
+                    cid,
+                    str(body.get("action") or ""),
+                    expected_version=exp_v,
+                    winner_memory_id=body.get("winner_memory_id"),
+                    new_summary=body.get("summary") or body.get("new_summary"),
+                    new_quote=body.get("verbatim_quote") or body.get("new_quote"),
+                    source_message_id=body.get("source_message_id"),
+                    note=str(body.get("note") or ""),
+                    resolved_by="local_ui",
+                )
+
+        if method == "GET" and path.startswith("/api/memories/") and path.endswith("/history"):
+            mid = path.split("/")[3]
+            return (200, {"history": self.active_db.get_memory_history(mid)})
+
+        if method == "GET" and path == "/api/extraction-tasks":
+            limit_val = 50
+            try:
+                limit_val = max(1, min(200, int(query.get("limit", ["50"])[0])))
+            except Exception:
+                pass
+            st_filter = query.get("status", [None])[0]
+            with self.active_db._lock:
+                if st_filter:
+                    rows = self.active_db.conn.execute(
+                        "SELECT message_id, space_id, session_id, source_channel, role, status, "
+                        "extract_required, attempt_count, max_attempts, next_retry_at, "
+                        "result_memory_id, result_action, last_error_code, created_at, updated_at "
+                        "FROM extraction_tasks WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
+                        (st_filter, limit_val),
+                    ).fetchall()
+                else:
+                    rows = self.active_db.conn.execute(
+                        "SELECT message_id, space_id, session_id, source_channel, role, status, "
+                        "extract_required, attempt_count, max_attempts, next_retry_at, "
+                        "result_memory_id, result_action, last_error_code, created_at, updated_at "
+                        "FROM extraction_tasks ORDER BY updated_at DESC LIMIT ?",
+                        (limit_val,),
+                    ).fetchall()
+            return (200, {"tasks": [dict(r) for r in rows]})
+
         if method == "POST" and path.startswith("/api/memories/") and path.endswith("/revise"):
-            m = self.active_db.revise_memory(path.split("/")[3], body.get("summary", ""), body.get("verbatim_quote"), body.get("effective_at"))
+            m = self.active_db.revise_memory(
+                path.split("/")[3],
+                body.get("summary", ""),
+                body.get("verbatim_quote"),
+                body.get("effective_at"),
+                source_message_id=body.get("source_message_id"),
+            )
             if m:
                 m.pop("_vector", None)
             return (200 if m else 404, {"memory": m})
@@ -663,15 +821,97 @@ class EDCACoreApp:
                     return (400, {"error": str(exc)})
 
         if method == "GET" and path == "/api/sessions":
-            return (200, {"sessions": self.active_db.list_sessions(query.get("space", [None])[0], query.get("agent", [None])[0], query.get("q", [""])[0])})
-        if method == "GET" and path.startswith("/api/sessions/") and path.endswith("/messages"):
-            return (200, {"messages": self.active_db.get_session_messages(path.split("/")[3])})
-        if method == "POST" and path.startswith("/api/sessions/") and path.endswith("/exclude"):
-            sid = path.split("/")[3]
-            self.active_db.set_session_excluded(sid, bool(body.get("excluded", True)))
-            return (200, {"session_id": sid, "excluded": bool(body.get("excluded", True))})
-        if method == "DELETE" and path.startswith("/api/sessions/"):
-            return (200, self.active_db.delete_session_cascade(path.split("/")[3]))
+            return (200, {"sessions": self.active_db.list_sessions(query.get("space", [None])[0] or query.get("space_id", [None])[0], query.get("agent", [None])[0], query.get("q", [""])[0])})
+        if path.startswith("/api/sessions/"):
+            # One path segment identifies one session. Reject extra segments
+            # instead of shortening a host reference containing a slash.
+            parts = path[len("/api/sessions/"):].split("/")
+            valid_route = (
+                (method == "DELETE" and len(parts) == 1)
+                or (method == "GET" and parts[1:] == ["messages"])
+                or (method == "POST" and parts[1:] == ["exclude"])
+            )
+            if not valid_route or not parts[0]:
+                return (400, {"ok": False, "error": "invalid_session_route", "messages": []})
+            if url_encoded:
+                try:
+                    ref = unquote(parts[0], errors="strict")
+                except UnicodeDecodeError:
+                    return (400, {"ok": False, "error": "invalid_session_route", "messages": []})
+            else:
+                ref = parts[0]
+            if not ref.strip() or ref != ref.strip() or "\x00" in ref:
+                return (400, {"ok": False, "error": "invalid_session_route", "messages": []})
+
+            def _scope_value(*keys: str) -> Tuple[Optional[str], bool]:
+                values = []
+                for key in keys:
+                    values.extend(query.get(key, []))
+                    if key in body and body[key] is not None:
+                        values.append(body[key])
+                if any(not isinstance(v, str) or not v.strip() for v in values):
+                    return (None, False)
+                distinct = {v.strip() for v in values}
+                return (next(iter(distinct), None), len(distinct) <= 1)
+
+            def _live_choices(rows):
+                return [
+                    {k: c[k] for k in ("internal_session_id", "space_id", "connection_id")}
+                    for c in rows
+                    if c.get("deleted_at") is None
+                ]
+
+            sp_val, sp_ok = _scope_value("space", "space_id")
+            cid_val, cid_ok = _scope_value("connection_id")
+            if not sp_ok or not cid_ok:
+                reason = "space_scope_mismatch" if not sp_ok else "connection_scope_mismatch"
+                return (400, {"ok": False, "error": reason, "messages": []})
+            db = self.active_db
+            if method == "GET":
+                row, r_err, cands = db.resolve_session_scope(
+                    ref, space_id=sp_val, connection_id=cid_val, include_deleted=True
+                )
+                if r_err == "session_ambiguous":
+                    return (409, {"ok": False, "error": r_err, "candidates": _live_choices(cands), "messages": []})
+                if r_err == "session_scope_mismatch":
+                    return (400, {"ok": False, "error": r_err, "messages": []})
+                if r_err or row is None or row["deleted_at"] is not None:
+                    # Preserve the legacy empty result without a broad messages query.
+                    return (200, {"messages": []})
+                messages = db.get_session_messages(
+                    row["internal_session_id"], space_id=row["space_id"], connection_id=row["connection_id"]
+                )
+                if any(
+                    m["owner_id"] != row["owner_id"]
+                    or m["session_id"] != row["session_id"]
+                    or m["space_id"] != row["space_id"]
+                    or m["connection_id"] != row["connection_id"]
+                    for m in messages
+                ):
+                    return (409, {"ok": False, "error": "session_scope_mismatch", "messages": []})
+                return (200, {"messages": messages})
+            if method == "POST":
+                excl_res = db.set_session_excluded(
+                    ref, bool(body.get("excluded", True)), space_id=sp_val, connection_id=cid_val
+                )
+                if excl_res.get("error") == "session_ambiguous":
+                    return (409, {**excl_res, "candidates": _live_choices(excl_res.get("candidates", []))})
+                if excl_res.get("error") == "session_scope_mismatch":
+                    return (400, excl_res)
+                if excl_res.get("error") == "session_not_found":
+                    return (404, excl_res)
+                return (200, excl_res)
+            if method == "DELETE":
+                del_res = db.delete_session_cascade(ref, space_id=sp_val, connection_id=cid_val)
+                if del_res.get("error") == "session_ambiguous":
+                    return (409, del_res)
+                if del_res.get("error") == "session_scope_mismatch":
+                    return (400, del_res)
+                if del_res.get("error") == "session_not_found":
+                    return (404, del_res)
+                if del_res.get("error"):
+                    return (409, del_res)
+                return (200, del_res)
 
         if method == "GET" and path == "/api/connections/catalog":
             return (200, {"catalog": AGENT_CATALOG, "connections": self.active_db.list_connections()})
@@ -846,23 +1086,144 @@ class EDCACoreApp:
             })
 
         if method == "POST" and path == "/api/agent/handshake":
-            conn = self.active_db.get_connection(body["connection_id"])
-            if not conn or not conn["authorized"]:
-                return (403, {"ok": False, "reason": "unauthorized_connection"})
-            if conn["status"] == "paused":
-                return (403, {"ok": False, "reason": "connection_paused", "status": "paused"})
-            if conn["status"] == "disconnected":
-                return (403, {"ok": False, "reason": "connection_disconnected", "status": "disconnected"})
-            self.active_db.mark_connection_handshake(body["connection_id"])
-            return (200, {"ok": True, "connection_id": body["connection_id"], "allowed_spaces": conn["allowed_spaces"], "retrieval_mode": self.bge_holder.info()["retrieval_mode"]})
+            t_h0 = time.perf_counter()
+            rem_ms = body.get("remaining_budget_ms")
+            rem_f = float(rem_ms) if isinstance(rem_ms, (int, float)) and not isinstance(rem_ms, bool) else None
+            boot_s = min(0.8, max(0.0, rem_f / 1000.0)) if rem_f is not None else 0.8
+            hs_dl = t_h0 + boot_s
+            cid = str(body.get("connection_id") or "")
+
+            def _hs_timeout() -> Tuple[int, Dict[str, Any]]:
+                return (200, {
+                    "ok": False,
+                    "status": "timeout_busy",
+                    "reason": "timeout_busy",
+                    "timed_out": True,
+                    "retryable": True,
+                    "elapsed_ms": round((time.perf_counter() - t_h0) * 1000.0, 3),
+                })
+
+            try:
+                use_demo = False
+                hs_res: Optional[Dict[str, Any]] = None
+                with _acquire_lock_budget(self.main_db._lock, hs_dl):
+                    st_hs = self.main_db.get_settings(deadline=hs_dl)
+                    cfg_ms = float(st_hs.get("hot_retrieval_timeout_ms", 800))
+                    eff_ms = min(cfg_ms, max(0.0, rem_f)) if rem_f is not None else cfg_ms
+                    hs_dl = min(hs_dl, t_h0 + max(0.0, eff_ms / 1000.0))
+                    use_demo = (st_hs.get("active_db_mode", "main") == "demo")
+                    if not use_demo:
+                        outcome, payload = self.main_db._handshake_connection_once_locked(cid, hs_dl)
+                        if outcome == "done":
+                            hs_res = payload
+                        elif outcome == "timeout":
+                            return _hs_timeout()
+                if hs_res is None:
+                    target_db = self.demo_db if use_demo else self.main_db
+                    hs_res = target_db.handshake_connection(cid, deadline=hs_dl)
+            except LockBudgetExceeded:
+                return _hs_timeout()
+
+            if not hs_res.get("ok"):
+                http_code = int(hs_res.get("http_status", 403))
+                err_body = {k: v for k, v in hs_res.items() if k != "http_status"}
+                return (http_code, err_body)
+            return (200, {
+                "ok": True,
+                "connection_id": cid,
+                "allowed_spaces": hs_res["allowed_spaces"],
+                "perms": hs_res["perms"],
+                "retrieval_mode": self.bge_holder.info()["retrieval_mode"],
+            })
         if method == "POST" and path == "/api/agent/retrieve":
-            return (200, self.service().retrieve_k2_pack(body.get("query", ""), body.get("spaces", []), body.get("connection_id"), body.get("agent_type", "unknown"), body.get("session_id", "default"), body.get("recent_history", []), body.get("query_time"), body.get("as_of"), record_delivery=True, explicit_search=bool(body.get("explicit_search", False))))
+            t_r0 = time.perf_counter()
+            rem_ms = body.get("remaining_budget_ms")
+            rem_f = float(rem_ms) if isinstance(rem_ms, (int, float)) and not isinstance(rem_ms, bool) else None
+            r_dl = t_r0 + (min(0.8, max(0.0, rem_f / 1000.0)) if rem_f is not None else 0.8)
+            try:
+                t_db = self._resolve_active_db_with_deadline(r_dl)
+            except LockBudgetExceeded:
+                to_res = RetrievalAndMemoryService(self.main_db, self.bge_holder, self.uie_holder, memory_index=getattr(self, "memory_index", None), telemetry=getattr(self, "retrieval_telemetry", None))._timeout_busy_response(
+                    t_r0, "not_executed", reason="active_db_lock_budget_exceeded"
+                )
+                src_ch = body.get("source_channel")
+                caller_s = src_ch if src_ch in ("mcp", "hook", "group_chat") else ("mcp" if str(body.get("session_id", "")).startswith("mcp_") else "other")
+                to_res["caller_source"] = caller_s
+                if hasattr(self, "retrieval_telemetry"):
+                    self.retrieval_telemetry.record(to_res, caller_source=caller_s)
+                return (200, to_res)
+            raw_extra_sids = body.get("extra_session_ids")
+            extra_sids = [str(s) for s in raw_extra_sids if isinstance(s, str)] if isinstance(raw_extra_sids, list) else []
+            return (200, self.service(db_override=t_db).retrieve_k2_pack(
+                body.get("query", ""),
+                body.get("spaces", []),
+                body.get("connection_id"),
+                body.get("agent_type", "unknown"),
+                body.get("session_id", "default"),
+                body.get("recent_history", []),
+                body.get("query_time"),
+                body.get("as_of"),
+                record_delivery=bool(body.get("record_delivery", True)),
+                explicit_search=bool(body.get("explicit_search", False)),
+                auto_inject=body.get("auto_inject") if "auto_inject" in body else None,
+                source_channel=body.get("source_channel"),
+                t0=t_r0,
+                remaining_budget_ms=rem_f,
+                extra_session_ids=extra_sids,
+            ))
+        if method == "POST" and path == "/api/agent/verify-injection":
+            t_v0 = time.perf_counter()
+            rem_ms = body.get("remaining_budget_ms")
+            rem_f = float(rem_ms) if isinstance(rem_ms, (int, float)) and not isinstance(rem_ms, bool) else None
+            v_dl = t_v0 + (min(0.8, max(0.0, rem_f / 1000.0)) if rem_f is not None else 0.5)
+            try:
+                v_db = self._resolve_active_db_with_deadline(v_dl)
+            except LockBudgetExceeded:
+                return (200, {"ok": False, "status": "timeout_busy", "delivery_recorded": False})
+            raw_extra = body.get("extra_session_ids")
+            extra_sids = [str(s) for s in raw_extra if isinstance(s, str)] if isinstance(raw_extra, list) else []
+            raw_sigs = body.get("memory_sigs")
+            mem_sigs = {str(k): str(v) for k, v in raw_sigs.items()} if isinstance(raw_sigs, dict) else {}
+            raw_items = body.get("delivered_items")
+            dlv_items = [x for x in raw_items if isinstance(x, dict)] if isinstance(raw_items, list) else []
+            return (200, v_db.verify_injection_before_return(
+                connection_id=str(body.get("connection_id") or ""),
+                agent_type=str(body.get("agent_type") or "unknown"),
+                space_id=str(body.get("space_id") or ""),
+                session_id=str(body.get("session_id") or "default"),
+                memory_sigs=mem_sigs,
+                delivered_items=dlv_items,
+                query=str(body.get("query") or ""),
+                extra_session_ids=extra_sids,
+                record_delivery=bool(body.get("record_delivery", False)),
+                require_auto_inject=bool(body.get("require_auto_inject", True)),
+                deadline=v_dl,
+            ))
         if method == "POST" and path == "/api/agent/fragment":
             return self.service().read_authorized_fragment(body.get("connection_id", ""), body.get("memory_id", ""))
         if method == "POST" and path == "/api/agent/ingest":
-            return (200, self.service().ingest_turn_event(
+            raw_tk = body.get("turn_key")
+            if isinstance(raw_tk, bool) or raw_tk is None:
+                tk_val = ""
+            elif isinstance(raw_tk, int):
+                tk_val = str(raw_tk)
+            else:
+                tk_val = str(raw_tk).strip()
+            raw_tk_src = body.get("turn_key_source")
+            tk_source = (
+                str(raw_tk_src).strip()
+                if isinstance(raw_tk_src, str) and raw_tk_src.strip()
+                else ("explicit" if tk_val else "context_chain")
+            )
+            raw_ek = body.get("event_key")
+            ek_val = None if (isinstance(raw_ek, bool) or raw_ek is None) else (str(raw_ek).strip() or None)
+            raw_ek_src = body.get("event_key_source")
+            ek_src = str(raw_ek_src).strip() if isinstance(raw_ek_src, str) and raw_ek_src.strip() else None
+            raw_op = body.get("operation_id")
+            op_val = None if (isinstance(raw_op, bool) or raw_op is None) else (str(raw_op).strip() or None)
+            res_ing = self.service().ingest_turn_event(
                 body["connection_id"], body.get("agent_type", "unknown"), body.get("session_id", "default"),
-                body.get("space_id", "personal"), body.get("turn_key", f"t_{int(time.time()*1000)}"),
+                body.get("space_id", "personal"), tk_val,
                 body.get("role", "user"), body.get("text", ""), int(body.get("msg_version", 1)),
                 body.get("source_channel", "hook"), body.get("recorded_at"),
                 source_file_path=body.get("source_file_path"),
@@ -873,7 +1234,15 @@ class EDCACoreApp:
                 confidence=body.get("confidence"),
                 entities=body.get("entities"),
                 curation_status=body.get("curation_status"),
-            ))
+                turn_key_source=tk_source,
+                event_key=ek_val,
+                event_key_source=ek_src,
+                operation_id=op_val,
+                weak_identity=bool(body.get("weak_identity", False)),
+            )
+            if res_ing.get("retryable"):
+                self._recovery_wake.set()
+            return (200, res_ing)
 
         if method == "GET" and path == "/api/settings":
             return (200, {"settings": self.main_db.get_settings(), "bge": self.bge_holder.info(), "uie": self.uie_holder.info()})
@@ -1044,6 +1413,8 @@ class EDCACoreApp:
                         extra_msg_kwargs["max_steps"] = int(body.get("max_steps") or 5)
                     if "budget_minutes" in body:
                         extra_msg_kwargs["budget_minutes"] = int(body.get("budget_minutes") or 40)
+                    if "delivery_mode" in body:
+                        extra_msg_kwargs["delivery_mode"] = str(body.get("delivery_mode") or "queue")
                     res = self.group_chat.send_user_message(
                         gid,
                         str(body.get("content") or ""),
@@ -1056,6 +1427,16 @@ class EDCACoreApp:
                     return (200, self.group_chat.cancel_run(gid))
                 if method == "PATCH" and sub == "policy":
                     return (200, self.group_chat.update_group_policy(gid, body))
+                if method == "PATCH" and sub == "wakeup-policy":
+                    allowed_wp = (
+                        "quota_auto_wakeup",
+                        "quota_wakeup_buffer_minutes",
+                        "quota_fallback_wait_minutes",
+                    )
+                    clean_wp = {k: body[k] for k in allowed_wp if k in body}
+                    if not clean_wp:
+                        return (400, {"ok": False, "error": "invalid_wakeup_policy"})
+                    return (200, self.group_chat.update_group_policy(gid, clean_wp))
                 if method == "POST" and sub == "summarize-handoff":
                     res = self.group_chat.summarize_group_handoff(
                         gid,
@@ -1075,6 +1456,18 @@ class EDCACoreApp:
                 if method == "POST" and sub == "goals":
                     res = self.group_chat.create_group_goal(gid, body)
                     return (200 if res.get("ok") else 400, res)
+            if len(parts) == 5 and parts[0] == "api" and parts[1] == "groups" and parts[3] == "queue":
+                gid, q_or_action = parts[2], parts[4]
+                if method == "POST" and q_or_action == "clear":
+                    return (200, self.group_chat.clear_queued_messages(gid))
+                if method == "DELETE":
+                    res = self.group_chat.delete_queued_message(gid, q_or_action)
+                    return (200 if res.get("ok") else 404, res)
+            if len(parts) == 6 and parts[0] == "api" and parts[1] == "groups" and parts[3] == "queue" and parts[5] == "promote":
+                gid, qid = parts[2], parts[4]
+                if method == "POST":
+                    res = self.group_chat.promote_queued_message(gid, qid)
+                    return (200 if res.get("ok") else 404, res)
             if len(parts) == 5 and parts[0] == "api" and parts[1] == "groups" and parts[3] == "attachments":
                 gid, att_id = parts[2], parts[4]
                 if method == "GET":
@@ -1171,6 +1564,20 @@ class EDCACoreApp:
                     res = self.experience.discard_run_drafts(rid)
                     return (200 if res.get("ok") else 400, res)
 
+        # ---- Unified Local Token & Cost Usage Ledger API ----
+        if path == "/api/usage/report" and method == "GET":
+            yr_raw = (query.get("year", [""])[0] or "").strip()
+            yr = int(yr_raw) if yr_raw.isdigit() else None
+            src = (query.get("source", ["all"])[0] or "all").strip()
+            refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            return (200, self.usage_ledger.get_report(year=yr, source=src, force_refresh=refresh))
+        if path == "/api/usage/refresh" and method == "POST":
+            yr_raw = str(body.get("year") or "").strip()
+            yr = int(yr_raw) if yr_raw.isdigit() else None
+            src = str(body.get("source") or "all").strip()
+            rebuild = bool(body.get("rebuild"))
+            return (200, self.usage_ledger.get_report(year=yr, source=src, force_refresh=True, rebuild=rebuild))
+
         return (404, {"error": f"Unknown route {method} {path}"})
 
 
@@ -1235,7 +1642,13 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
             except (ValueError, RecursionError):
                 self._send_json(400, {"error": "请求格式错误。"})
                 return
-            code, resp = app.handle_request(method, parsed.path, parse_qs(parsed.query), body)
+            code, resp = app.handle_request(
+                method,
+                parsed.path,
+                parse_qs(parsed.query, keep_blank_values=True),
+                body,
+                url_encoded=True,
+            )
             self._send_json(code, resp)
             if app.shutdown_event.is_set():
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
