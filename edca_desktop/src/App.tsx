@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
@@ -22,7 +22,8 @@ import {
   MemoryItem,
   RECOMMENDED_CATEGORIES,
 } from "./api/edcaClient";
-import { MemoryStarfield, getClusterKey, getKindLabel } from "./components/MemoryStarfield";
+import { KindFilter, MemoryStarfield, getClusterKey, getKindLabel } from "./components/MemoryStarfield";
+import { kinds } from "./components/constellation";
 import { FusionModal } from "./components/FusionModal";
 import { FusionWorkbenchPage } from "./pages/FusionWorkbenchPage";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
@@ -36,7 +37,7 @@ import { CuratorPage } from "./pages/CuratorPage";
 import { ReCuratePage } from "./pages/ReCuratePage";
 
 const TOP_NAV = [
-  ["starfield", "星海图谱"],
+  ["starfield", "记忆星空"],
   ["groups", "群聊协作"],
   ["experience", "经验总结"],
   ["usage", "用量统计"],
@@ -46,14 +47,6 @@ const TOP_NAV = [
 ] as const;
 
 type NavKey = (typeof TOP_NAV)[number][0];
-
-const CLUSTER_COLORS: Record<string, string> = {
-  fused: "var(--cluster-fused)",
-  experience: "var(--cluster-experience)",
-  decision_fact: "var(--cluster-fact)",
-  preference: "var(--cluster-preference)",
-  plan: "var(--cluster-plan)",
-};
 
 const SETTINGS_TOOL_META: Record<SettingsToolKey, { title: string; hint: string }> = {
   fusion: {
@@ -92,7 +85,13 @@ export const App: React.FC = () => {
   const [suggestions, setSuggestions] = useState<FusionSuggestion[]>([]);
   const [selected, setSelected] = useState<MemoryItem | null>(null);
 
-  // Inspector panel state (collapsed by default for full-screen starfield!)
+  const [kindFilter, setKindFilter] = useState<KindFilter>("all");
+  const [fusionView, setFusionView] = useState(false);
+  const [graphState, setGraphState] = useState<"loading" | "ready" | "error">("loading");
+  const [connected, setConnected] = useState(false);
+  const graphRequest = useRef(0);
+  const scope = useRef({ space: activeSpace, q: query });
+  // Inspector panel
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<"detail" | "list" | "suggestions">("detail");
   const [listFilter, setListFilter] = useState<"all" | "fused" | "pinned" | "pending_semantic" | "pending_confirm">("all");
@@ -134,39 +133,63 @@ export const App: React.FC = () => {
     document.documentElement.setAttribute("data-theme", resolved);
   }, []);
 
-  const refreshGraph = useCallback(
-    async (spaceOverride?: string, queryOverride?: string) => {
-      const sp = spaceOverride ?? activeSpace;
-      const q = queryOverride ?? query;
-      const g = await edcaApi.getMemoryGraph({ space: sp, q });
+  const refreshGraph = useCallback(async () => {
+    const params = scope.current;
+    const request = ++graphRequest.current;
+    setGraphState("loading");
+    try {
+      const g = await edcaApi.getMemoryGraph(params);
+      if (request !== graphRequest.current || params !== scope.current) return;
       setNodes(g.nodes);
       setEdges(g.edges);
       setSuggestions(g.suggestions);
       if (g.spaces.length > 0) setSpaces(g.spaces);
-      setSelected((prev) => {
-        if (!prev) return null;
-        return g.nodes.find((n) => n.memory_id === prev.memory_id) || null;
-      });
-    },
-    [activeSpace, query]
-  );
+      setSelected(prev => prev ? g.nodes.find(n => n.memory_id === prev.memory_id) || null : null);
+      setGraphState("ready");
+    } catch {
+      if (request !== graphRequest.current || params !== scope.current) return;
+      setGraphState("error");
+      setNodes([]); setEdges([]); setSuggestions([]); setSelected(null);
+    }
+  }, []);
 
-  const refreshAll = useCallback(async () => {
+  const refreshStatus = useCallback(async () => {
     const [h, st] = await Promise.all([edcaApi.health(), edcaApi.getSettings()]);
     setHealth(h);
     applyTheme(st.settings?.theme || "dark");
-    await refreshGraph();
-  }, [applyTheme, refreshGraph]);
+  }, [applyTheme]);
+
+  const refreshAll = useCallback(async () => {
+    await Promise.all([refreshStatus(), refreshGraph()]);
+  }, [refreshStatus, refreshGraph]);
+
+  const connect = useCallback(async () => {
+    setGraphState("loading");
+    try {
+      await initEndpoint();
+      await refreshStatus();
+      setConnected(true);
+    } catch {
+      setHealth(null);
+      setGraphState("error");
+    }
+  }, [refreshStatus]);
+
+  useEffect(() => { void connect(); }, [connect]);
 
   useEffect(() => {
-    initEndpoint()
-      .then(refreshAll)
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    refreshGraph(activeSpace, query).catch(() => {});
-  }, [activeSpace, query, refreshGraph]);
+    const switched = activeSpace !== scope.current.space;
+    scope.current = { space: activeSpace, q: query.trim() };
+    if (switched) {
+      setNodes([]); setEdges([]); setSuggestions([]); setSelected(null);
+      setFusionDraftIds([]); setFusionPickMode(false); setInspectorOpen(false);
+      setKindFilter("all"); setFusionView(false);
+    }
+    if (!connected) return;
+    setGraphState("loading");
+    const timer = window.setTimeout(refreshGraph, query.trim() && !switched ? 250 : 0);
+    return () => { window.clearTimeout(timer); graphRequest.current++; };
+  }, [activeSpace, query, connected, refreshGraph]);
 
   const spaceNameMap = useMemo(() => new Map(spaces.map((s) => [s.space_id, s.name])), [spaces]);
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.memory_id, n])), [nodes]);
@@ -184,8 +207,24 @@ export const App: React.FC = () => {
     return Array.from(seen.values()).slice(0, 6);
   }, [selected, edges, nodeMap]);
 
+  const graphResults = useMemo(() => {
+    const fusionIds = new Set(fusionDraftIds);
+    if (fusionView) {
+      for (const s of suggestions) for (const id of s.memory_ids) fusionIds.add(id);
+      for (const e of edges) if (e.kind === "fusion") { fusionIds.add(e.source); fusionIds.add(e.target); }
+    }
+    const searching = !!query.trim();
+    return nodes.filter(n => {
+      const key = getClusterKey(n);
+      if (kindFilter !== "all" && key !== kindFilter) return false;
+      if (fusionView && key !== "fused" && !fusionIds.has(n.memory_id)) return false;
+      return !searching || (graphState === "ready" && (n.match_score || 0) > 0);
+    }).sort((a, b) => (searching ? (b.match_score || 0) - (a.match_score || 0) : 0) ||
+      b.recorded_at.localeCompare(a.recorded_at));
+  }, [nodes, kindFilter, query, fusionView, edges, suggestions, fusionDraftIds, graphState]);
+
   const filteredListNodes = useMemo(() => {
-    return nodes.filter((n) => {
+    return graphResults.filter((n) => {
       if (listFilter === "fused") return Boolean(n.is_fused || n.kind === "fused" || n.fusion);
       if (listFilter === "pinned") return n.pinned;
       if (listFilter === "pending_semantic") {
@@ -194,7 +233,17 @@ export const App: React.FC = () => {
       if (listFilter === "pending_confirm") return n.status === "pending_confirm";
       return true;
     });
-  }, [nodes, listFilter]);
+  }, [graphResults, listFilter]);
+
+  const inspectNode = (node: MemoryItem) => {
+    setSelected(node);
+    setInspectorTab("detail");
+    setInspectorOpen(true);
+    setShowWhy(false);
+    setRevising(false);
+    setEditingMeta(false);
+    setDeleteTarget(null);
+  };
 
   const startEditMeta = (mem: MemoryItem) => {
     setEditKeywords([...(mem.keywords || [])]);
@@ -277,16 +326,14 @@ export const App: React.FC = () => {
     setFusionPickMode(false);
     setRecentFusedId(res.memory.memory_id);
     await refreshGraph();
-    setSelected(res.memory);
-    setInspectorTab("detail");
+    inspectNode(res.memory);
     setNav("starfield");
   };
 
   const handleJumpToStar = (memoryId: string) => {
     const target = nodeMap.get(memoryId);
     if (target) {
-      setSelected(target);
-      setInspectorTab("detail");
+      inspectNode(target);
       setNav("starfield");
     }
   };
@@ -310,8 +357,7 @@ export const App: React.FC = () => {
     setShowAddModal(false);
     await refreshGraph();
     if (res.memory) {
-      setSelected(res.memory);
-      setInspectorTab("detail");
+      inspectNode(res.memory);
       setNav("starfield");
     }
   };
@@ -324,7 +370,7 @@ export const App: React.FC = () => {
   }, [fusionModalConfig, nodeMap]);
 
   return (
-    <div className="obs-root">
+    <div className={nav === "starfield" ? "obs-root sky-home" : "obs-root"}>
       {/* Strict 3-Zone Top Navigation Bar */}
       <header className="obs-topbar">
         <button className="obs-brand" onClick={() => setNav("starfield")}>
@@ -367,10 +413,10 @@ export const App: React.FC = () => {
           ) : (
             <span
               className="obs-status-badge"
-              title={health?.is_paused ? "已暂停写入新记忆，可随时恢复" : "本机 127.0.0.1 记忆服务正常运行中"}
+              title={!health ? "未获取服务状态" : health.is_paused ? "已暂停写入新记忆，可随时恢复" : "本机记忆服务运行中"}
             >
-              <span className={`obs-status-dot ${health?.is_paused ? "paused" : ""}`} />
-              {health?.is_paused ? "已暂停记录" : "本机运行中"}
+              <span className={`obs-status-dot ${!health || health.is_paused ? "paused" : ""}`} />
+              {!health ? (graphState === "error" ? "连接失败" : "连接中") : health.is_paused ? "已暂停记录" : "本机运行中"}
             </span>
           )}
           <button
@@ -388,10 +434,9 @@ export const App: React.FC = () => {
       </header>
 
       <div className="obs-workspace">
-        {/* VIEW 1: Neural Memory Starfield & Observatory Inspector */}
+        {/* Memory map and the selected memory inspector */}
         {nav === "starfield" && (
-          <div className={`starfield-layout ${inspectorOpen ? "inspector-open" : "inspector-collapsed"}`}>
-            <MemoryStarfield
+          <MemoryStarfield
               nodes={nodes}
               edges={edges}
               suggestions={suggestions}
@@ -402,96 +447,48 @@ export const App: React.FC = () => {
               recentFusedId={recentFusedId}
               searchQuery={query}
               inspectorOpen={inspectorOpen}
-              onToggleInspector={() => {
-                setInspectorOpen((prev) => {
-                  const next = !prev;
-                  if (next && !selected) setInspectorTab("list");
-                  return next;
-                });
+              graphState={graphState}
+              onRetry={() => { void (connected ? refreshGraph() : connect()); }}
+              kind={kindFilter}
+              setKind={value => { setKindFilter(value); setSelected(null); if (inspectorOpen) setInspectorTab("list"); }}
+              results={graphResults}
+              fusionView={fusionView}
+              setFusionView={value => { setFusionView(value); setSelected(null); if (inspectorOpen) setInspectorTab("list"); }}
+              activeSpace={activeSpace}
+              onSpace={setActiveSpace}
+              onSearch={value => {
+                setQuery(value);
+                setSelected(null);
+                if (inspectorOpen) { setInspectorTab("list"); setListFilter("all"); }
               }}
-              onSelectNode={(node) => {
-                setSelected(node);
-                setInspectorTab("detail");
-                setInspectorOpen(true);
-                setShowWhy(false);
-                setRevising(false);
-                setEditingMeta(false);
-                setDeleteTarget(null);
+              paused={!!health?.is_paused}
+              onTogglePause={async () => {
+                await edcaApi.setPause(health?.is_paused ? "resume" : "manual");
+                await refreshAll();
               }}
-              onClearSelection={() => setSelected(null)}
+              onInspect={tab => {
+                if (tab) { setInspectorTab(tab); setListFilter("all"); }
+                setInspectorOpen(!!tab);
+                setSelected(null);
+              }}
+              onSelectNode={inspectNode}
+              onClearSelection={() => {
+                setSelected(null);
+                if (inspectorTab === "detail") setInspectorOpen(false);
+              }}
               onToggleFusionPick={toggleFusionPick}
               onSetFusionPickMode={setFusionPickMode}
               onOpenFusionModal={openFusionModal}
               onClearFusionDraft={() => setFusionDraftIds([])}
-            />
-
-            {/* Right Observatory Inspector (collapsible Liquid Glass drawer) */}
-            <aside
-              className={`obs-inspector ${inspectorOpen ? "open" : "collapsed"}`}
-              aria-label="记忆检验与融合面板"
-              aria-hidden={!inspectorOpen}
             >
+            <aside className="obs-inspector sky-pane" aria-label="记忆检验与融合面板">
               <div className="obs-inspector-head">
-                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                  <div style={{ position: "relative", flex: 1, minWidth: 0 }}>
-                    <Search
-                      size={14}
-                      style={{
-                        position: "absolute",
-                        left: 11,
-                        top: "50%",
-                        transform: "translateY(-50%)",
-                        color: "var(--ink-muted)",
-                        pointerEvents: "none",
-                      }}
-                    />
-                    <input
-                      className="search-input"
-                      style={{ width: "100%", paddingLeft: 32, height: 36 }}
-                      value={query}
-                      onChange={(e) => setQuery(e.target.value)}
-                      placeholder="搜索记忆内容、关键词、人名或项目..."
-                    />
-                  </div>
-                  <button
-                    className="btn btn-ghost"
-                    style={{ width: 34, height: 34, padding: 0, flexShrink: 0 }}
-                    onClick={() => setInspectorOpen(false)}
-                    title="收起面板，回到全屏星空"
-                    aria-label="收起记忆列表面板"
-                  >
-                    <PanelRightClose size={16} />
-                  </button>
+                <div className="sky-inspector-title">
+                  <strong>记忆管理</strong>
+                  <button type="button" onClick={() => { setInspectorOpen(false); setSelected(null); }}
+                    title="收起面板" aria-label="收起记忆列表面板"><PanelRightClose size={16} /></button>
                 </div>
-
-                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                  <select
-                    className="space-select"
-                    style={{ flex: 1, height: 34 }}
-                    value={activeSpace}
-                    onChange={(e) => setActiveSpace(e.target.value)}
-                    aria-label="切换记忆空间"
-                  >
-                    <option value="all">全部空间（{nodes.length}）</option>
-                    {spaces.map((s) => (
-                      <option key={s.space_id} value={s.space_id}>
-                        {s.name}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    className="btn"
-                    style={{ height: 34, fontSize: 12, padding: "0 10px" }}
-                    onClick={async () => {
-                      await edcaApi.setPause(health?.is_paused ? "resume" : "manual");
-                      await refreshAll();
-                    }}
-                  >
-                    {health?.is_paused ? "恢复记录" : "暂停记录"}
-                  </button>
-                </div>
-
-                <div className="tab-group" style={{ width: "100%", display: "grid", gridTemplateColumns: "1fr 1fr 1fr" }}>
+                <div className="tab-group" style={{ width: "100%", display: "grid", gridTemplateColumns: "1fr 1fr 1.22fr" }}>
                   <button
                     className={`tab-btn ${inspectorTab === "detail" ? "active" : ""}`}
                     onClick={() => setInspectorTab("detail")}
@@ -513,14 +510,14 @@ export const App: React.FC = () => {
                 </div>
               </div>
 
-              <div className="obs-inspector-scroll">
+              <div className="obs-inspector-scroll" key={inspectorTab === "detail" ? selected?.memory_id : inspectorTab}>
                 {inspectorTab === "detail" &&
                   (selected ? (
                     <>
                       <div>
                         <div className="meta-line" style={{ marginBottom: 8 }}>
                           <span className="chip chip-accent">
-                            <span className="cluster-dot" style={{ background: CLUSTER_COLORS[getClusterKey(selected)] }} />
+                            <span className="cluster-dot" style={{ background: kinds[getClusterKey(selected)].color }} />
                             {selected.category || getKindLabel(selected)}
                           </span>
                           <span className="chip">{spaceNameMap.get(selected.space_id) || selected.space_id}</span>
@@ -859,7 +856,7 @@ export const App: React.FC = () => {
                             <div
                               key={node.memory_id}
                               className="lineage-item"
-                              onClick={() => setSelected(node)}
+                              onClick={() => inspectNode(node)}
                             >
                               <div className="meta-line" style={{ marginBottom: 3 }}>
                                 <span style={{ color: kind === "fusion" ? "var(--accent)" : "var(--ink-secondary)" }}>
@@ -907,7 +904,7 @@ export const App: React.FC = () => {
                     <div className="empty">
                       <div className="empty-icon"><Sparkles size={22} /></div>
                       <div className="empty-title">尚未选中星辰</div>
-                      <div className="empty-hint">点击左侧星海中的任意记忆节点，即可查看原话出处、关联网络与融合谱系。</div>
+                      <div className="empty-hint">点击左侧星图中的任意记忆节点，即可查看原话出处、关联网络与融合谱系。</div>
                     </div>
                   ))}
 
@@ -944,13 +941,18 @@ export const App: React.FC = () => {
                         <div
                           key={m.memory_id}
                           className={`memory-row ${selected?.memory_id === m.memory_id ? "selected" : ""}`}
-                          onClick={() => {
-                            setSelected(m);
-                            setInspectorTab("detail");
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={e => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              inspectNode(m);
+                            }
                           }}
+                          onClick={() => inspectNode(m)}
                         >
                           <div className="memory-row-head">
-                            <span className="cluster-dot" style={{ background: CLUSTER_COLORS[getClusterKey(m)] }} />
+                            <span className="cluster-dot" style={{ background: kinds[getClusterKey(m)].color }} />
                             <div className="memory-summary clamp-2">{m.summary}</div>
                           </div>
                           <div className="memory-meta">
@@ -971,17 +973,17 @@ export const App: React.FC = () => {
                 {inspectorTab === "suggestions" && (
                   <>
                     <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
-                      系统根据语义重叠度与跨端线索自动发现可融合的记忆簇，融合后会在星海中心生成带完整原话谱系的新主星。
+                      根据同一空间内的共同标签推荐。融合前可以预览内容和来源。
                     </div>
                     {suggestions.length === 0 ? (
                       <div className="empty">
                         <div className="empty-icon"><GitMerge size={22} /></div>
                         <div className="empty-title">暂无自动融合推荐</div>
-                        <div className="empty-hint">你可以在星海右上角点击「圈选融合」自由选择任意 2 条记忆。</div>
+                        <div className="empty-hint">你可以在星图右上角点击「圈选融合」自由选择任意 2 条记忆。</div>
                       </div>
                     ) : (
                       suggestions.map((sug) => (
-                        <div key={sug.id} className="suggestion-card">
+                        <div id={"suggest-" + sug.id} key={sug.id} className="suggestion-card">
                           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                             <Sparkles size={14} color="var(--accent)" />
                             <strong style={{ fontSize: 13.5 }}>{sug.topic}</strong>
@@ -1005,11 +1007,13 @@ export const App: React.FC = () => {
                               className="btn"
                               style={{ height: 30, fontSize: 12 }}
                               onClick={() => {
+                                setInspectorOpen(false);
+                                setSelected(null);
                                 setFusionDraftIds(sug.memory_ids);
                                 setFusionPickMode(true);
                               }}
                             >
-                              在星海预览
+                              在星图预览
                             </button>
                           </div>
                         </div>
@@ -1019,7 +1023,7 @@ export const App: React.FC = () => {
                 )}
               </div>
             </aside>
-          </div>
+          </MemoryStarfield>
         )}
 
         {/* VIEW 2: Multi-Agent Group Chat */}

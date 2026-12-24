@@ -288,7 +288,10 @@ export async function initEndpoint(): Promise<void> {
     return;
   }
   const proto = window.location.protocol;
-  if (proto === "tauri:" || proto === "file:") {
+  // On Windows WebView2 serves the embedded Tauri app on a virtual HTTP origin.
+  const nativeOrigin = window.location.origin === "http://tauri.localhost" ||
+    window.location.origin === "https://tauri.localhost";
+  if (proto === "tauri:" || proto === "file:" || nativeOrigin) {
     // Do not fall back to a hardcoded port or plaintext env secret.
     if (typeof w.__TAURI_INTERNALS__?.invoke === "function") {
       const ep = await w.__TAURI_INTERNALS__.invoke<{ url?: string; token_ready?: boolean }>("get_core_endpoint");
