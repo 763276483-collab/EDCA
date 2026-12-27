@@ -70,6 +70,16 @@ $url = "http://127.0.0.1:$Port/"
 Write-Host "EDCA Desktop v0.9 running at $url (data: $DataDir)"
 
 if (-not $NoBrowser) {
+  # Use the native shell for an EDCA-themed caption and native window controls.
+  $shellPath = Join-Path $AppRoot "EDCA.exe"
+  if (Test-Path -LiteralPath $shellPath -PathType Leaf) {
+    try {
+      Start-Process -FilePath $shellPath -WorkingDirectory $AppRoot -ErrorAction Stop
+      return
+    } catch {
+      Write-Warning "Could not launch EDCA.exe. Opening the web interface."
+    }
+  }
   $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
   if (-not (Test-Path $edge)) { $edge = "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe" }
   if (Test-Path $edge) {

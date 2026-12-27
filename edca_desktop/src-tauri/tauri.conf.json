@@ -5,7 +5,7 @@
   "identifier": "app.edca.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:1420",
+    "devUrl": "http://localhost:3000",
     "beforeBuildCommand": "npm run build",
     "frontendDist": "../dist"
   },
@@ -13,7 +13,9 @@
     "windows": [
       {
         "label": "main",
-        "title": "EDCA — 本地长期记忆笔记本",
+        "create": false,
+        "theme": "Dark",
+        "title": "EDCA R6 正式版 · 记忆星空",
         "width": 1240,
         "height": 800,
         "minWidth": 820,
@@ -35,9 +37,6 @@
     ],
     "targets": [
       "nsis"
-    ],
-    "externalBin": [
-      "binaries/edca-bridge"
     ],
     "windows": {
       "nsis": {
