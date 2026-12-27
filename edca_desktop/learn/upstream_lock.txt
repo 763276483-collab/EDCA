@@ -1,0 +1,16 @@
+# Pinned Linux Python 3.12.16 dependencies for upstream google-research/harness2
+# Upstream commit: 6868817518876de8fd170c6a8354daca273b6191 (Apache-2.0)
+# Generated via: uv pip freeze --python /mnt/d/EDCA_Harness2_Runtime/venv312/bin/python
+et-xmlfile==2.0.0
+-e file:///mnt/d/EDCA_Desktop_Release/edca_desktop/third_party/harness2
+iniconfig==2.3.1
+lxml==6.2.1
+openpyxl==3.1.5
+packaging==26.4
+pillow==13.0.0
+pluggy==1.7.0
+pygments==2.21.1
+pytest==9.2.0
+python-pptx==1.0.2
+typing-extensions==4.16.0
+xlsxwriter==3.3.7

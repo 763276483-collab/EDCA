@@ -97,6 +97,8 @@ class EDCACoreApp:
         from .mobile_chat import MobileChat
         self.mobile_chat = MobileChat(self)
         self.experience = ExperienceService(self)
+        from learn.service import ExperienceLearningService
+        self.learn = ExperienceLearningService(self.paths.root_data_dir, bge_holder=self.bge_holder)
         self.usage_ledger = UsageLedgerService(self.paths.db_dir)
         # Voice assistant disabled by default (user requested removal 2026-12-19);
         # set EDCA_ENABLE_VOICE=1 only if explicitly re-enabling the archived module.
@@ -402,10 +404,12 @@ class EDCACoreApp:
         return self.demo_db if self.main_db.get_settings().get("active_db_mode", "main") == "demo" else self.main_db
 
     def service(self, db_override: Optional[DesktopDB] = None) -> RetrievalAndMemoryService:
+        target = db_override if db_override is not None else self.active_db
         return RetrievalAndMemoryService(
-            db_override if db_override is not None else self.active_db,
+            target,
             self.bge_holder,
             self.uie_holder,
+            public_learning=getattr(self,"learn",None) if target is self.main_db else None,
             memory_index=getattr(self, "memory_index", None),
             telemetry=getattr(self, "retrieval_telemetry", None),
             enrichment_worker=getattr(self, "enrichment_worker", None),
@@ -426,6 +430,11 @@ class EDCACoreApp:
             pass
         try:
             self.experience.shutdown()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "learn") and self.learn is not None:
+                self.learn.close()
         except Exception:
             pass
         self.shutdown_event.set()
@@ -1410,7 +1419,13 @@ class EDCACoreApp:
             mem_sigs = {str(k): str(v) for k, v in raw_sigs.items()} if isinstance(raw_sigs, dict) else {}
             raw_items = body.get("delivered_items")
             dlv_items = [x for x in raw_items if isinstance(x, dict)] if isinstance(raw_items, list) else []
+            ref = body.get("public_reference")
+            if ref:
+                from learn.recall import still_current
+                if v_db is not self.main_db or not still_current(self.learn, str(body.get("query") or ""), ref):
+                    return (200, {"ok": False, "status": "external_reference_changed"})
             return (200, v_db.verify_injection_before_return(
+                verified_public_only=bool(ref and not mem_sigs and not dlv_items),
                 connection_id=str(body.get("connection_id") or ""),
                 agent_type=str(body.get("agent_type") or "unknown"),
                 space_id=str(body.get("space_id") or ""),
@@ -1768,6 +1783,9 @@ class EDCACoreApp:
                     return (200 if res.get("ok") else 404, res)
 
         # ---- Standalone Cross-Project Experience Distillation API ----
+        if path == "/api/experience/brief" and method == "GET":
+            from .daily_brief import daily_brief
+            return (200, daily_brief(self))
         if path == "/api/experience/overview" and method == "GET":
             return (200, self.experience.get_overview())
         if path == "/api/experience/config" and method == "PATCH":
@@ -1812,6 +1830,90 @@ class EDCACoreApp:
                 if action == "discard":
                     res = self.experience.discard_run_drafts(rid)
                     return (200 if res.get("ok") else 400, res)
+
+        # ---- EDCA x Google Research Harness² Experience Learning API ----
+        if path == "/api/learn/overview" and method == "GET":
+            return (200, self.learn.get_overview())
+        if path == "/api/learn/summary-test" and method == "POST":
+            from learn.config import LearnConfig
+            from learn.reading import summarize
+            from learn.summary_agents import explain
+            try:
+                cfg = LearnConfig.from_dict({k:v for k,v in body.items() if k.startswith("summary_")})
+                summarize(cfg, {"README.md":"Cache frequently used records in a local index. Refresh the index after each update."})
+                return (200, {"ok": True, "message": "测试通过，模型返回的引文已核对"})
+            except Exception as exc:
+                return (200, {"ok": False, "message": explain(exc)})
+        if path == "/api/learn/config" and method == "PATCH":
+            try:
+                return (200, {"ok": True, "config": self.learn.update_config(body)})
+            except (TypeError,ValueError):
+                return (400, {"error": "请检查模型名称、授权和端口设置"})
+        if path == "/api/learn/collect" and method == "POST":
+            res = self.learn.run_daily_discovery(
+                trigger_slot=body.get("trigger_slot"),
+                offline_fixture=bool(body.get("offline_fixture", False)),
+                resume_from_run_id=body.get("resume_from_run_id"),
+            )
+            return (200 if res.get("ok") else 400, res)
+        if path == "/api/learn/evidence/extract" and method == "POST":
+            try:
+                res = self.learn.ingest_static_repo_evidence(
+                    repo_id=int(body.get("repo_id") or 0),
+                    full_name=str(body.get("full_name") or ""),
+                    sha=str(body.get("sha") or ""),
+                    files=body.get("files") if isinstance(body.get("files"), dict) else {},
+                    repo_family=str(body.get("repo_family") or ""),
+                    is_fork=bool(body.get("is_fork", False)),
+                )
+                return (200, res)
+            except Exception as exc:
+                return (400, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if path == "/api/learn/trials/run" and method == "POST":
+            res = self.learn.run_controlled_trial(
+                task_type=str(body.get("task_type") or "rank_snapshots"),
+                mode=str(body.get("mode") or "parallel"),
+                k=int(body.get("k") or 2),
+                seed=int(body.get("seed") or 7),
+                job_id=body.get("job_id"),
+                evidence_ids=body.get("evidence_ids"),
+                context=str(body.get("context") or "缺少昨日快照时标记历史不足，保留负增长与按数字 repo_id 关联"),
+                fixture_payload=body.get("fixture_payload") if isinstance(body.get("fixture_payload"), dict) else None,
+                lesson_id=body.get("lesson_id"),
+            )
+            return (200 if res.get("ok") else 400, res)
+        if path.startswith("/api/learn/lessons/") and method == "POST":
+            lparts = [unquote(p) for p in path.strip("/").split("/")]
+            if len(lparts) == 5:
+                lid, laction = lparts[3], lparts[4]
+                try:
+                    if laction == "approve":
+                        res = self.learn.approve_lesson(
+                            lesson_id=lid,
+                            trial_id=str(body.get("trial_id") or ""),
+                            job_id=body.get("job_id"),
+                        )
+                        return (200 if res.get("ok") else 400, res)
+                    if laction == "revoke":
+                        res = self.learn.revoke_lesson(
+                            lesson_id=lid,
+                            reason=str(body.get("reason") or "user_revoked"),
+                        )
+                        return (200, res)
+                except Exception as exc:
+                    return (400, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        if path == "/api/learn/retrieve" and method == "POST":
+            res = self.learn.retrieve_lessons(
+                query=str(body.get("query") or ""),
+                scope=str(body.get("scope") or "snapshot_growth_ranking"),
+                branch=str(body.get("branch") or "production"),
+                already_injected_ids=body.get("already_injected_ids"),
+            )
+            return (200, res)
+        if path == "/api/learn/eval/four-arm" and method == "POST":
+            seeds = body.get("seeds") if isinstance(body.get("seeds"), list) else [7, 42, 2024]
+            n_boot = int(body.get("n_bootstrap") or 5000)
+            return (200, self.learn.run_four_arm_eval(seeds=[int(s) for s in seeds], n_bootstrap=n_boot))
 
         # ---- Unified Local Token & Cost Usage Ledger API ----
         if path == "/api/usage/report" and method == "GET":

@@ -6854,6 +6854,7 @@ class DesktopDB:
         record_delivery: bool = False,
         require_auto_inject: bool = True,
         deadline: Optional[float] = None,
+        verified_public_only: bool = False,
     ) -> Dict[str, Any]:
         """Final pre-return check for Hook injections (post-ingest, pre-injectSteps).
 
@@ -6918,6 +6919,8 @@ class DesktopDB:
                             return _abort("session_excluded")
 
                     if not memory_sigs:
+                        if verified_public_only and not delivered_items:
+                            return {"ok": True, "status": "ok", "delivery_recorded": False}
                         return _abort("missing_memory_sigs")
                     for mid, exp_sig in memory_sigs.items():
                         mrow = self.conn.execute(

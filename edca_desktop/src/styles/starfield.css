@@ -1,73 +1,4 @@
 /* Desktop memory map. Keep the sky dark under both application themes. */
-.sky-home .obs-topbar {
-  padding-inline: clamp(18px, 2vw, 38px);
-  background: var(--bg-app);
-  box-shadow: none;
-  height: 64px;
-}
-[data-theme="dark"] .sky-home .obs-topbar {
-  background: linear-gradient(180deg, rgba(8, 12, 22, 0.96), rgba(6, 10, 19, 0.92));
-  border-bottom-color: rgba(148, 179, 224, 0.14);
-}
-.sky-home .obs-topbar::after {
-  opacity: 0.42;
-}
-.sky-home .obs-brand { font-size: 18px; letter-spacing: .045em; }
-.sky-home .obs-brand img {
-  box-shadow: 0 2px 12px rgba(56, 189, 248, 0.24), 0 0 0 1px rgba(255, 255, 255, 0.12);
-}
-.sky-home .obs-brand-tag {
-  border-radius: 5px;
-  color: var(--ink-secondary);
-  background: var(--bg-subtle);
-  border-color: var(--border-subtle);
-}
-.sky-home .obs-nav {
-  height: 100%;
-  background: none;
-  border: 0;
-  padding: 0;
-  gap: clamp(0px, .48vw, 12px);
-  border-radius: 0;
-}
-.sky-home .obs-nav-link { height: 100%; padding-inline: clamp(8px, 1vw, 22px); border-radius: 0; }
-.sky-home .obs-nav-link.active { background: transparent; box-shadow: none; color: var(--accent); }
-.sky-home .obs-nav-link.active::after {
-  width: auto;
-  left: 10px;
-  right: 10px;
-  margin: 0;
-  bottom: 0;
-  height: 2px;
-  background: linear-gradient(90deg, rgba(56, 189, 248, 0.9), var(--accent), rgba(167, 139, 250, 0.8));
-  box-shadow: 0 0 12px rgba(94, 234, 212, 0.45);
-}
-.sky-home .obs-status-badge {
-  border: 0;
-  background: none;
-  box-shadow: none;
-  backdrop-filter: none;
-  -webkit-backdrop-filter: none;
-  padding: 0 6px;
-  max-width: 18vw;
-  text-overflow: ellipsis;
-  overflow: hidden;
-  display: block;
-  line-height: 30px;
-}
-.sky-home .obs-status-dot { display: inline-block; margin-right: 9px; vertical-align: 1px; }
-.sky-home .obs-topbar-action .btn-primary {
-  background: var(--accent-gradient);
-  color: var(--accent-ink);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), 0 6px 20px rgba(45, 212, 191, 0.24);
-  border: 0;
-  border-radius: 9px;
-}
-.sky-home .obs-topbar-action .btn-primary:hover {
-  filter: brightness(1.06) saturate(1.06);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.58), 0 10px 26px rgba(45, 212, 191, 0.36);
-}
-
 .sky {
   --pad: clamp(16px, 1.8vw, 40px);
   --inset: clamp(15px, 1.38vw, 26px);
@@ -555,8 +486,6 @@
 .sky-immersive .sky-actions .sky-index { display: inline-flex; }
 
 @media (max-width: 1150px) {
-  .sky-home .obs-topbar { gap: 12px; padding-inline: 15px; }
-  .sky-home .obs-nav-link { font-size: 13px; padding-inline: 7px; }
   .sky-heading { gap: 12px; }
   .sky-heading label::before { margin-right: 5px; }
   .sky-toolbar { gap: 12px; }
@@ -567,8 +496,6 @@
   .sky-right { flex-basis: 240px; }
 }
 @media (max-width: 1000px) {
-  .sky-home .obs-brand-tag, .sky-home .obs-status-badge { display: none; }
-  .sky-home .obs-nav { gap: 0; }
   .sky-actions > div button svg, .sky-search kbd { display: none; }
   .sky-actions .sky-index { display: inline-flex; }
   .sky-right { display: none; }
@@ -577,7 +504,6 @@
 @media (max-width: 870px) {
   .sky-actions .sky-merge span { display: none; }
   .sky .obs-inspector { flex-basis: 330px; }
-  .sky-home .obs-nav-link { font-size: 12px; padding-inline: 6px; }
 }
 @media (max-width: 755px) {
   .sky { --pad: 10px; }
@@ -588,7 +514,6 @@
   .sky-actions { margin-inline: auto; }
 }
 @media (max-height: 750px) {
-  .sky-home .obs-topbar { height: 54px; }
   .sky { --pad: 14px; --inset: 14px; --gutter: 12px; }
   .sky-toolbar { height: 65px; }
   .sky-numbers { margin-block: 12px; }

@@ -1,0 +1,14 @@
+.brief-scroll {flex:1;overflow:auto;min-width:0;background:radial-gradient(ellipse at 52% 8%,rgba(45,212,191,.075),transparent 60%)}
+.brief-main {width:min(740px,92%);margin:clamp(24px,6vh,70px) auto;color:var(--ink-primary)}
+.brief-bar,.brief-notice,.brief-dates {display:flex;align-items:center;justify-content:space-between;gap:12px}
+.brief-bar strong {font-size:19px}
+.brief-main button,.brief-notice button {cursor:pointer;font:inherit;color:var(--ink-secondary);background:none;border:0;font-size:14px;padding:7px}
+.brief-sheet {padding:clamp(22px,4vw,48px);margin:18px 0;border-radius:22px;background:var(--glass-bg-strong);border:1px solid var(--border-subtle);box-shadow:0 14px 48px rgba(0,0,0,.08)}
+.brief-sheet .brief-bar,.brief-sheet footer {color:var(--ink-secondary);font-size:13px}
+.brief-sheet .brief-bar span:last-child,.brief-main button:hover,.brief-main button[aria-pressed=true],.brief-notice button:first-child {color:var(--accent)}
+.brief-sheet h1 {font-size:clamp(22px,2.4vw,30px);margin:28px 0 18px}
+.brief-sheet h3 {font-size:14px;color:var(--ink-secondary);margin:24px 0 10px}
+.brief-sheet p {line-height:1.8;font-size:16px;margin:10px 0;overflow-wrap:anywhere}
+.brief-sheet footer {border-top:1px solid var(--border-subtle);padding-top:18px;margin-top:24px;line-height:1.65}
+.brief-dates {flex-wrap:wrap;justify-content:center}
+.brief-notice {position:fixed;right:24px;bottom:24px;z-index:50;border:1px solid var(--border-subtle);border-radius:14px;padding:8px 12px;background:var(--bg-app);box-shadow:0 6px 28px rgba(0,0,0,.18)}

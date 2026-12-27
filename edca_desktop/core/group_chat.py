@@ -5895,7 +5895,7 @@ class GroupChatService:
                 return empty_bundle
             items = res.get("items") or []
             res_sigs = dict(res.get("memory_sigs") or {})
-            if not items:
+            if not items and not res.get("public_line"):
                 return empty_bundle
             lines: List[str] = []
             captured_items: List[Dict[str, Any]] = []
@@ -5938,6 +5938,11 @@ class GroupChatService:
                         "raw_score": c.get("raw_score"),
                         "version_sig": sig,
                     })
+            public_ref = None
+            public_line = res.get("public_line") or ""
+            if public_line and used_chars+len(public_line)+int(bool(lines))<=_GROUP_MEM_INNER_MAX_CHARS:
+                lines.append(public_line)
+                public_ref = res.get("public_reference")
             if not lines:
                 return empty_bundle
             notice = str(res.get("boundary_notice") or AGENT_DATA_BOUNDARY_NOTICE)
@@ -5954,6 +5959,7 @@ class GroupChatService:
                 "real_session_id": real_sid,
                 "query": (query or "")[:300],
                 "memory_items": captured_items,
+                "public_reference": public_ref,
                 "expected_sigs": captured_sigs,
                 "delivery_recorded": bool(res.get("delivery_recorded")),
             }
@@ -6202,6 +6208,10 @@ class GroupChatService:
             return {"ok": True, "reason": "ok", "delivery_recorded": False, "memory_retrieved": False}
         db = self.app.active_db
         if has_bundle and memory_bundle is not None:
+            if memory_bundle.get("public_reference"):
+                from learn.recall import still_current
+                if db is not self.app.main_db or not still_current(self.app.learn, memory_bundle["query"], memory_bundle["public_reference"]):
+                    return {"ok":False,"reason":"external_reference_changed","delivery_recorded":False}
             ver = db.verify_and_record_group_delivery(
                 connection_id=str(memory_bundle.get("connection_id") or ""),
                 agent_type=str(memory_bundle.get("agent_type") or ""),

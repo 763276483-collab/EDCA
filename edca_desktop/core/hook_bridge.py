@@ -499,6 +499,7 @@ def process_hook_event(
             "session_id": session_id,
             "query": user_text,
             "memory_sigs": ret.get("memory_sigs") or {},
+            "public_reference": ret.get("public_reference"),
             "delivered_items": ret.get("items") or [],
             "record_delivery": True,
             "require_auto_inject": True,

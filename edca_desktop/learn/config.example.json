@@ -1,0 +1,47 @@
+{
+  "enabled": false,
+  "allow_paid_model_calls": false,
+  "daily_time_local": "09:00",
+  "local_tz_offset_hours": 8,
+  "schedule_enabled": false,
+  "topics": [
+    "ai-memory",
+    "retrieval-augmented-generation",
+    "agent-tools",
+    "context-engineering",
+    "agent-harness"
+  ],
+  "watchlist": [
+    "google-research/harness2"
+  ],
+  "allowed_licenses": [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "MPL-2.0",
+    "ISC",
+    "GPL-3.0",
+    "LGPL-3.0",
+    "Unlicense"
+  ],
+  "top_leaderboard_n": 5,
+  "max_deep_read_per_day": 3,
+  "snapshot_window_tolerance_minutes": 30,
+  "evidence_budget_chars": 256,
+  "max_concurrency": 1,
+  "max_candidates_k": 2,
+  "max_total_calls": 20,
+  "max_job_timeout_s": 120,
+  "max_retries": 1,
+  "max_cost_usd": 0.0,
+  "max_message_bytes": 65536,
+  "wsl_distro": "Ubuntu",
+  "wsl_runtime_dir": "/mnt/d/EDCA_Harness2_Runtime",
+  "wsl_harness2_dir": "/mnt/d/EDCA_Desktop_Release/edca_desktop/third_party/harness2",
+  "require_sandbox_isolation": true,
+  "allowed_model_endpoints": [],
+  "allowed_model_ids": [],
+  "legacy_lr_weights_path": "",
+  "github_api_base": "https://api.github.com"
+}

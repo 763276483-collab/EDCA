@@ -235,6 +235,8 @@ def handle_jsonrpc_message(msg: Dict[str, Any], connection_id: str, agent_type: 
             "conflict_memory_ids": list(res.get("conflict_memory_ids") or []),
             "references": refs,
         }
+        if res.get("public_reference"):
+            meta["external_sources"] = [{k: res["public_reference"][k] for k in ("id","status","source","url","sha")}]
         if status in ("timeout_busy", "busy_transaction"):
             return _tool(req_id, {
                 "error": status,

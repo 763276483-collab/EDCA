@@ -961,6 +961,7 @@ export const edcaApi = {
   deviceLinkExportClientKit: () =>
     req<DeviceLinkClientKitResult>("POST", "/api/device-link/export-client-kit", {}),
   // Cross-Project Experience Distillation API
+  dailyBrief: () => req<DailyBrief>("GET","/api/experience/brief"),
   experienceOverview: () => req<ExperienceOverview>("GET", "/api/experience/overview"),
   experienceUpdateConfig: (patch: Partial<ExperienceConfig>) =>
     req<{ ok: boolean; config: ExperienceConfig }>("PATCH", "/api/experience/config", patch),
@@ -1002,6 +1003,30 @@ export const edcaApi = {
     req<{ ok: boolean; run?: ExperienceRun; error?: string }>("POST", `/api/experience/runs/${run_id}/discard`, {}),
   experienceDeleteRun: (run_id: string) =>
     req<{ ok: boolean; run_id: string }>("DELETE", `/api/experience/runs/${run_id}`),
+  // EDCA x Harness² Experience Learning API
+  testSummary: (patch:Partial<LearnConfigData>) => req<{ok:boolean;message:string}>("POST","/api/learn/summary-test",patch),
+  learnOverview: () => req<LearnOverview>("GET", "/api/learn/overview"),
+  learnUpdateConfig: (patch: Partial<LearnConfigData>) =>
+    req<{ ok: boolean; config: LearnConfigData }>("PATCH", "/api/learn/config", patch),
+  learnCollect: (payload?: { offline_fixture?: boolean; trigger_slot?: string; resume_from_run_id?: string }) =>
+    req<any>("POST", "/api/learn/collect", payload || {}),
+  learnRunTrial: (payload?: {
+    task_type?: "rank_snapshots" | "rank_downloads" | "cross_task_probe" | "upstream_demo";
+    mode?: "parallel" | "sequential";
+    k?: number;
+    seed?: number;
+    evidence_ids?: string[];
+    context?: string;
+    lesson_id?: string;
+  }) => req<any>("POST", "/api/learn/trials/run", payload || {}),
+  learnApproveLesson: (lesson_id: string, trial_id: string) =>
+    req<any>("POST", `/api/learn/lessons/${encodeURIComponent(lesson_id)}/approve`, { trial_id }),
+  learnRevokeLesson: (lesson_id: string, reason?: string) =>
+    req<any>("POST", `/api/learn/lessons/${encodeURIComponent(lesson_id)}/revoke`, { reason: reason || "user_revoked" }),
+  learnRetrieve: (payload: { query: string; scope: string; branch?: "production" | "experiment" }) =>
+    req<any>("POST", "/api/learn/retrieve", payload),
+  learnRunFourArmEval: (payload?: { seeds?: number[]; n_bootstrap?: number }) =>
+    req<{ ok: boolean; report: any }>("POST", "/api/learn/eval/four-arm", payload || {}),
 };
 
 export interface DeviceLinkPeer {
@@ -1601,6 +1626,10 @@ export interface ExperienceMemoryItem {
   curation_status: string;
 }
 
+export interface DailyBrief {
+  automatic:boolean; personal:boolean; external:boolean;
+  days:Array<{date:string;saved:number;read:number;personal:string[];public:string[];note:string;pending:boolean;ready:boolean}>;
+}
 export interface ExperienceOverview {
   ok: boolean;
   config: ExperienceConfig;
@@ -1610,4 +1639,76 @@ export interface ExperienceOverview {
   runs: ExperienceRun[];
   experience_count: number;
   experiences: ExperienceMemoryItem[];
+}
+
+export interface LearnConfigData {
+  summary_provider: string;
+  summary_backup: string;
+  summary_model: string;
+  summary_port: number;
+  summary_cloud_consent: boolean;
+  enabled: boolean;
+  allow_paid_model_calls: boolean;
+  daily_time_local: string;
+  local_tz_offset_hours: number;
+  schedule_enabled: boolean;
+  topics: string[];
+  watchlist: string[];
+  top_leaderboard_n: number;
+  max_deep_read_per_day: number;
+  evidence_budget_chars: number;
+  max_concurrency: number;
+  max_candidates_k: number;
+  max_total_calls: number;
+  max_job_timeout_s: number;
+  max_cost_usd: number;
+}
+
+export interface LearnOverview {
+  readings: {repo:string; sha:string; model:string; message:string; url?:string; date:string}[];
+  ok: boolean;
+  config: LearnConfigData;
+  next_scheduled_utc: string;
+  environment: {
+    available: boolean;
+    isolation_mode: string;
+    sandbox_verified: boolean;
+    python_version?: string;
+    upstream_commit?: string;
+    reason?: string;
+  };
+  budget: {
+    calls_used: number;
+    calls_limit: number;
+    cost_usd_used: number;
+    cost_usd_limit: number;
+    allow_paid_model_calls: boolean;
+    max_concurrency: number;
+    max_candidates_k: number;
+  };
+  state_pointers: {
+    production: { snapshot_id: string; active_lesson_ids: string[]; updated_at: string };
+    experiment: { snapshot_id: string; active_lesson_ids: string[]; updated_at: string };
+    invalidation_generation: number;
+  };
+  collector_runs: any[];
+  leaderboard: {
+    board_title: string;
+    coverage_disclaimer: string;
+    ranked_total: number;
+    insufficient_total: number;
+    is_first_run_cold_start: boolean;
+    top_leaderboard: any[];
+    insufficient_history: any[];
+    first_run_trial_reads: any[];
+  };
+  deep_read_candidates: any[];
+  evidence: any[];
+  lessons: any[];
+  trials: any[];
+  adoptions: any[];
+  weekly_commonality: { warning: string; total_patterns: number; patterns: any[] };
+  daily_report_markdown: string;
+  audit_logs: any[];
+  four_arm_eval: any | null;
 }

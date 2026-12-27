@@ -743,7 +743,7 @@ class ExperienceService:
         agent_type: str,
         model_override: str,
         prompt: str,
-        timeout_sec: int = 360,
+        timeout_sec: int = 720,
     ) -> Dict[str, Any]:
         t0 = time.monotonic()
         if self._custom_executor is not None:
@@ -755,6 +755,13 @@ class ExperienceService:
             res.setdefault("elapsed_ms", int((time.monotonic() - t0) * 1000))
             return res
 
+        if agent_type == "workbuddy":
+            from learn.summary_agents import invoke, explain
+            try:
+                text = invoke(agent_type, model_override, prompt, timeout_sec)
+                return {"ok": True, "text": text, "elapsed_ms": int((time.monotonic()-t0)*1000)}
+            except Exception as exc:
+                return {"ok": False, "error": explain(exc), "elapsed_ms": int((time.monotonic()-t0)*1000)}
         if not self.app.group_chat._agent_cache:
             self.app.group_chat.probe_agents(refresh=True)
         agent_info = (self.app.group_chat._agent_cache or {}).get(agent_type) or {}

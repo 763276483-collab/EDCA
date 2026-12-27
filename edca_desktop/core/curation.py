@@ -104,14 +104,14 @@ def _snapshot(db, space, sessions, manual, existing, batch_id):
     return data, sources, resolved_sessions
 
 
-def local_model(port, model=None, packet=None):
+def local_model(port, model=None, packet=None, *, instructions=INSTRUCTIONS):
     """Fixed loopback, no proxy, redirect, user-supplied URL, tool or EDCA token."""
     require(type(port) is int and 1024 <= port <= 65535, "请填写有效的本机端口（1024–65535）。")
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=180 if packet else 5)
     try:
         if packet:
             payload = {"model": field(model, 200), "stream": False, "temperature": 0,
-                       "messages": [{"role": "system", "content": INSTRUCTIONS},
+                       "messages": [{"role": "system", "content": instructions},
                                     {"role": "user", "content": json.dumps(packet, ensure_ascii=False)}]}
             conn.request("POST", "/v1/chat/completions", json.dumps(payload, ensure_ascii=False).encode(),
                          {"Content-Type": "application/json"})

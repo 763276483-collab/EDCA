@@ -123,6 +123,10 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
 
   const loadModels = useCallback(async (atype: string) => {
     if (!atype) return;
+    if (atype==="workbuddy") {
+      setModels(["auto","glm-5v-turbo","glm-5.1","glm-5.0-turbo","glm-5.0","glm-4.7","kimi-k2.5","minimax-m2.7","deepseek-v3-2-volc"].map(id=>({id,label:id,source:"WorkBuddy CLI"})));
+      return;
+    }
     setModelsLoading(true);
     try {
       const res = await edcaApi.groupListModels(atype as any);
@@ -238,7 +242,7 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
         "ok",
         selectedSourceIds.length > 0
           ? `已启动定向经验复盘（${selectedSourceIds.length} 个会话）`
-          : "已启动跨项目经验总结，完成后会自动刷新"
+          : "已启动内部复盘，完成后会自动刷新"
       );
       void loadOverview(true);
     } catch (e: any) {
@@ -343,7 +347,7 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
               </span>
             </div>
             <div className="xp-sub">
-              复用本机已接入的 Agent，自动扫描 Codex / Antigravity / Claude / 群聊等非群聊与历史会话，只提炼可复用的「场景 → 根因 → 解法/避坑」存入「项目经验」。
+              所选引擎将处理勾选的历史会话与已有经验摘要，可能发送至对应服务并消耗额度。此处的设置独立于公开项目学习。
             </div>
           </div>
 
@@ -415,6 +419,7 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                         {a.display_name}
                       </option>
                     ))}
+                    <option value="workbuddy">WorkBuddy（内置 CLI）</option>
                   </select>
                 </label>
 
@@ -426,6 +431,7 @@ export const ExperiencePage: React.FC<ExperiencePageProps> = ({ spaces, onMemori
                     onChange={(e) => setConfig({ ...config, model_override: e.target.value })}
                   >
                     <option value="">默认模型</option>
+                    {config.model_override && !models.some(m=>m.id===config.model_override) && <option value={config.model_override}>{config.model_override}</option>}
                     {models.map((m) => (
                       <option key={m.id} value={m.id}>
                         {m.label}

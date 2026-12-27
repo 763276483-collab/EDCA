@@ -1,3 +1,4 @@
+import {BriefNotice} from "./DailyPage";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -31,7 +32,8 @@ const FusionWorkbenchPage = lazy(() => import("./pages/FusionWorkbenchPage").the
 const ConnectionsPage = lazy(() => import("./pages/ConnectionsPage").then((m) => ({ default: m.ConnectionsPage })));
 const DeviceLinkPage = lazy(() => import("./pages/DeviceLinkPage").then((m) => ({ default: m.DeviceLinkPage })));
 const GroupChatPage = lazy(() => import("./pages/GroupChatPage").then((m) => ({ default: m.GroupChatPage })));
-const ExperiencePage = lazy(() => import("./pages/ExperiencePage").then((m) => ({ default: m.ExperiencePage })));
+const ExperienceCenter = lazy(() => import("./pages/ExperienceCenter").then(m=>({default:m.ExperienceCenter})));
+
 const UsagePage = lazy(() => import("./pages/UsagePage").then((m) => ({ default: m.UsagePage })));
 const SessionsPage = lazy(() => import("./pages/SessionsPage").then((m) => ({ default: m.SessionsPage })));
 const SettingsPage = lazy(() => import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })));
@@ -48,7 +50,7 @@ const LazyFallback: React.FC = () => (
 const TOP_NAV = [
   ["starfield", "记忆星空"],
   ["groups", "群聊协作"],
-  ["experience", "经验总结"],
+  ["experience", "经验中心"],
   ["usage", "用量统计"],
   ["device-link", "设备互联"],
   ["connections", "连接"],
@@ -411,7 +413,7 @@ export const App: React.FC = () => {
   }, [fusionModalConfig, nodeMap]);
 
   return (
-    <div className={nav === "starfield" ? "obs-root sky-home" : "obs-root"}>
+    <div className="obs-root">
       {/* Strict 3-Zone Top Navigation Bar */}
       <header className="obs-topbar">
         <button className="obs-brand" onClick={() => setNav("starfield")}>
@@ -473,6 +475,7 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
+      {health&&<BriefNotice show={nav!=="experience"} open={()=>setNav("experience")}/>}
 
       <div className="obs-workspace">
         {/* Memory map and the selected memory inspector */}
@@ -1075,7 +1078,7 @@ export const App: React.FC = () => {
 
             {/* VIEW 2.2: Standalone Cross-Project Experience Distillation */}
             {nav === "experience" && (
-              <ExperiencePage
+              <ExperienceCenter
                 spaces={spaces}
                 onMemoriesChanged={() => {
                   void refreshGraph({ silent: hasLoadedGraph.current });

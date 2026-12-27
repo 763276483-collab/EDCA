@@ -2262,3 +2262,16 @@ select option {
     padding: 14px 16px 28px;
   }
 }
+
+
+/* Keep the shared header usable when the desktop window is narrow. */
+@media (max-width: 1150px) {
+  .obs-nav-link { font-size: 13px; padding-inline: 7px; }
+}
+@media (max-width: 1000px) {
+  .obs-topbar .obs-brand-tag, .obs-topbar .obs-status-badge { display: none; }
+  .obs-nav { gap: 0; }
+}
+@media (max-width: 870px) {
+  .obs-nav-link { font-size: 12px; padding-inline: 6px; }
+}
