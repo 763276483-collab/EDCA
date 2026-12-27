@@ -26,6 +26,30 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .db import new_id, now_iso
+from .group_collaboration import (
+    ANTIGRAVITY_DEFAULT_EFFORTS,
+    CODEX_DEFAULT_EFFORTS,
+    EFFORT_LABELS_ZH,
+    assess_task_difficulty,
+    classify_agent_error,
+    compute_blocking_wakeup_time,
+    evaluate_quota_recovery,
+    evaluate_window_budget_with_quota,
+    infer_row_pool,
+    infer_row_window_key,
+    init_budget_state,
+    matching_window_budgets_for_call,
+    normalize_budget_spec,
+    normalize_effort_mode,
+    normalize_effort_value,
+    parse_agy_help_effort_capability,
+    parse_member_model_and_effort,
+    parse_remaining_pct,
+    parse_reset_text_datetime,
+    resolve_agent_quota_pool,
+    resolve_reasoning_effort,
+    validate_and_normalize_budget_spec,
+)
 from .privacy import AGENT_DATA_BOUNDARY_NOTICE, sanitize_for_agent_boundary
 from .semantic import CURATION_STATUS_LABELS
 from .voice.agent_runner import (
@@ -357,6 +381,59 @@ def _extract_dsh_session_meta(path: Path) -> Optional[Dict[str, Any]]:
         "updated_at": _iso_from_mtime(path),
         "file_path": str(path),
     }
+
+
+def _count_local_agent_sessions(agent_type: str, cap: int = 25) -> int:
+    """Fast filename-only session count for quota cards (avoids reading/parsing JSONL files)."""
+    atype = (agent_type or "").strip().lower()
+    home = Path.home()
+    count = 0
+    if atype == "antigravity":
+        root = home / ".gemini" / "antigravity" / "brain"
+        if root.is_dir():
+            try:
+                with os.scandir(str(root)) as it:
+                    for entry in it:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        if os.path.isfile(os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")):
+                            count += 1
+                            if count >= cap:
+                                return count
+            except OSError:
+                pass
+        return count
+    if atype == "codex":
+        roots = [home / ".codex" / "sessions"]
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            roots.append(Path(appdata) / "Codex" / "sessions")
+        for r in roots:
+            if not r.is_dir():
+                continue
+            for _d, _subdirs, fnames in os.walk(str(r)):
+                for fn in fnames:
+                    if fn.endswith(".jsonl"):
+                        count += 1
+                        if count >= cap:
+                            return count
+        return count
+    if atype == "dsh":
+        roots = [home / ".dsh" / "sessions", home / ".deepseek"]
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            roots.append(Path(appdata) / "DeepSeek")
+        for r in roots:
+            if not r.is_dir():
+                continue
+            for _d, _subdirs, fnames in os.walk(str(r)):
+                for fn in fnames:
+                    if fn.endswith((".jsonl", ".json")):
+                        count += 1
+                        if count >= cap:
+                            return count
+        return count
+    return 0
 
 
 def discover_local_agent_sessions(agent_type: str, limit: int = 40) -> List[Dict[str, Any]]:
@@ -752,6 +829,50 @@ def _parse_agy_models_output(raw_text: str) -> List[Dict[str, Any]]:
     return out
 
 
+_AGY_EFFORT_CAP_LOCK = threading.Lock()
+_AGY_EFFORT_CAP_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+def _probe_agy_effort_capability(agent_info: Dict[str, Any], *, force_refresh: bool = False) -> Dict[str, Any]:
+    """Detect & cache whether the local Antigravity (`agy`) CLI supports standalone `--effort`."""
+    exe = _resolve_agy_exe(agent_info)
+    if not exe or not Path(exe).exists():
+        return {
+            "supported": False,
+            "efforts": [],
+            "note": "未在本机找到可执行的 Antigravity CLI，无法确认 --effort 支持",
+        }
+    now_m = time.monotonic()
+    with _AGY_EFFORT_CAP_LOCK:
+        cached = _AGY_EFFORT_CAP_CACHE.get(exe)
+        if not force_refresh and cached is not None and (now_m - cached[0]) < 300.0:
+            return dict(cached[1])
+    rc, out, err = _run_model_probe_cmd([exe, "--help"], timeout=8.0)
+    combined = (out or "") + ("\n" + err if err else "")
+    if rc == 0 and combined.strip():
+        cap = parse_agy_help_effort_capability(combined)
+    elif "--effort" in combined:
+        cap = parse_agy_help_effort_capability(combined)
+    else:
+        cap = {
+            "supported": False,
+            "efforts": [],
+            "note": "无法确认当前 Antigravity CLI 是否支持 --effort，已回退默认设置",
+        }
+    with _AGY_EFFORT_CAP_LOCK:
+        _AGY_EFFORT_CAP_CACHE[exe] = (time.monotonic(), dict(cap))
+    return cap
+
+
+def _build_effort_options_list(efforts: List[str]) -> List[Dict[str, str]]:
+    if not efforts:
+        return []
+    opts = [{"id": "", "label": "沿用默认推理强度"}]
+    for lv in efforts:
+        opts.append({"id": lv, "label": EFFORT_LABELS_ZH.get(lv, lv)})
+    return opts
+
+
 def _discover_antigravity_models(agent_info: Dict[str, Any], home_override: Optional[Path] = None) -> Dict[str, Any]:
     exe = _resolve_agy_exe(agent_info)
     models_by_id: Dict[str, Dict[str, Any]] = {}
@@ -849,13 +970,21 @@ def _discover_antigravity_models(agent_info: Dict[str, Any], home_override: Opti
     if found_in_t:
         sources.append("recent_transcripts")
 
+    agy_cap = _probe_agy_effort_capability(agent_info)
+    agy_efforts = list(agy_cap.get("efforts") or []) if agy_cap.get("supported") else []
+    model_rows = list(models_by_id.values())
+    if agy_efforts:
+        for mr in model_rows:
+            if not mr.get("efforts"):
+                mr["efforts"] = list(agy_efforts)
     return {
         "agent_type": "antigravity",
-        "models": list(models_by_id.values()),
+        "models": model_rows,
         "default_model": default_model,
         "default_effort": "",
-        "supports_reasoning_effort": False,
-        "effort_options": [],
+        "supports_reasoning_effort": bool(agy_cap.get("supported")),
+        "effort_options": _build_effort_options_list(agy_efforts),
+        "effort_capability_note": str(agy_cap.get("note") or ""),
         "sources": sorted(set(sources)),
         **({"error": error} if error and not models_by_id else {}),
     }
@@ -1242,8 +1371,9 @@ def build_group_agent_argv(
     model_override: str = "",
     dsh_patch_path: Optional[str] = None,
     extra_workspaces: Optional[List[str]] = None,
+    effort_override: Optional[str] = None,
 ) -> Tuple[Optional[List[str]], Optional[bytes], str]:
-    """Build CLI argv for group chat execution (supports read/write code mode & session resume)."""
+    """Build CLI argv for group chat execution (supports read/write code mode, session resume & reasoning effort)."""
     if agent_type == "dsh":
         dsh_base, _ = _resolve_dsh_command(agent_info)
         if not dsh_base:
@@ -1277,7 +1407,11 @@ def build_group_agent_argv(
         argv = [*codex_base, "exec", "--json", "-s", sandbox, "-C", cwd, "--skip-git-repo-check"]
         for extra_dir in clean_extras:
             argv.extend(["--add-dir", extra_dir])
-        base_model, effort = _parse_codex_model_and_effort(model)
+        base_model, member_effort = _parse_codex_model_and_effort(model)
+        if effort_override is not None:
+            effort = "" if effort_override == "__default__" else normalize_effort_value(effort_override)
+        else:
+            effort = member_effort
         if base_model:
             argv.extend(["--model", base_model])
         if effort:
@@ -1294,8 +1428,16 @@ def build_group_agent_argv(
             argv.extend(["--settings", '{"permissions":{"allow":["mcp(*)"]}}'])
         else:
             argv.append("--dangerously-skip-permissions")
-        if model:
-            argv.extend(["--model", model])
+        # NEVER concatenate effort into --model; always split base model and pass standalone --effort!
+        base_model, member_effort = parse_member_model_and_effort("antigravity", model)
+        if effort_override is not None:
+            effort = "" if effort_override == "__default__" else normalize_effort_value(effort_override)
+        else:
+            effort = member_effort
+        if base_model:
+            argv.extend(["--model", base_model])
+        if effort:
+            argv.extend(["--effort", effort])
         if sid:
             argv.extend(["--conversation", sid])
         if cwd:
@@ -1347,9 +1489,11 @@ def parse_lead_dispatch(raw_text: str) -> Tuple[str, List[Dict[str, str]], bool]
 
 
 class _ActiveRun:
-    def __init__(self, run_id: str, group_id: str) -> None:
+    def __init__(self, run_id: str, group_id: str, mission_id: str = "", trigger: str = "user") -> None:
         self.run_id = run_id
         self.group_id = group_id
+        self.mission_id = mission_id
+        self.trigger = trigger
         self.cancel_event = threading.Event()
         self.lock = threading.Lock()
         self.procs: List[subprocess.Popen[bytes]] = []
@@ -1360,6 +1504,12 @@ class _ActiveRun:
         self.followups: List[str] = []
         self.followup_count: int = 0
         self.quota_paused: bool = False
+        self.budget_paused: bool = False
+        self.failed: bool = False
+        self.failure_reason: str = ""
+        self.pause_kind: str = ""
+        self.pause_reason: str = ""
+        self.current_effort: Optional[Dict[str, Any]] = None
         self.logs: List[Dict[str, str]] = []
 
     def register_proc(self, proc: subprocess.Popen[bytes]) -> None:
@@ -1383,6 +1533,17 @@ class _ActiveRun:
             self.followup_count += 1
             return self.followup_count
 
+    def peek_followups(self) -> List[str]:
+        with self.lock:
+            return list(self.followups)
+
+    def ack_followups(self, count: int) -> None:
+        n = max(0, int(count or 0))
+        if n <= 0:
+            return
+        with self.lock:
+            del self.followups[:n]
+
     def pop_followups(self) -> List[str]:
         with self.lock:
             items = list(self.followups)
@@ -1401,10 +1562,15 @@ class _ActiveRun:
         with self.lock:
             return {
                 "run_id": self.run_id,
+                "mission_id": self.mission_id,
                 "phase": self.phase,
                 "active_members": list(self.active_members),
                 "round_index": self.round_index,
                 "cancelled": self.cancel_event.is_set(),
+                "quota_paused": self.quota_paused,
+                "budget_paused": self.budget_paused,
+                "pause_kind": self.pause_kind,
+                "pause_reason": self.pause_reason,
                 "elapsed_sec": max(0, int(time.time() - self.started_at)),
                 "followup_count": self.followup_count,
                 "pending_followups": len(self.followups),
@@ -1524,14 +1690,39 @@ def _normalize_codex_quota_payload(
                 continue
             if not math.isfinite(used):
                 continue
-            remaining = max(0, min(100, int(round(100.0 - used))))
+            remaining_exact = max(0.0, min(100.0, 100.0 - used))
+            remaining = int(round(remaining_exact))
             raw_mins = w.get("windowDurationMins") if w.get("windowDurationMins") is not None else w.get("window_minutes")
             win_label = _codex_window_label(raw_mins)
             reset_raw = w.get("resetsAt") if w.get("resetsAt") is not None else w.get("resets_at")
+            reset_ts: Optional[float] = None
+            reset_iso = ""
+            try:
+                if reset_raw is not None and math.isfinite(float(reset_raw)) and float(reset_raw) > 0:
+                    reset_ts = float(reset_raw)
+                    reset_iso = datetime.fromtimestamp(reset_ts).astimezone().isoformat(timespec="seconds")
+            except Exception:
+                reset_ts = None
+            pool_id = "codex_spark" if "spark" in f"{bid} {b_name}".lower() else "codex"
+            try:
+                win_mins_int = int(round(float(raw_mins))) if raw_mins is not None else None
+            except Exception:
+                win_mins_int = None
+            win_key = infer_row_window_key({"window_minutes": win_mins_int, "label": win_label})
             rows.append({
+                "agent_type": "codex",
+                "pool": pool_id,
+                "pool_label": "Codex Spark" if pool_id == "codex_spark" else "Codex 主池",
+                "window_key": win_key,
+                "window_minutes": win_mins_int,
                 "label": f"{prefix} {win_label}",
                 "remaining": f"{remaining}%",
+                "remaining_pct": round(remaining_exact, 4),
+                "used_pct": round(max(0.0, min(100.0, used)), 4),
                 "reset_at": _format_quota_reset(reset_raw),
+                "reset_ts": reset_ts,
+                "reset_iso": reset_iso,
+                "exhausted": remaining_exact <= 0.0,
             })
     if not rows:
         return None
@@ -1766,17 +1957,8 @@ def _read_recent_codex_quota_from_logs(
 
 
 def _is_quota_exhausted_error(error_text: str) -> bool:
-    s = str(error_text or "").strip().lower()
-    if not s:
-        return False
-    return bool(
-        re.search(
-            r"\b429\b|rate[ _-]?limit|quota|usage[ _-]?limit|limit[ _-]?reached|too many requests|"
-            r"insufficient[ _-]?(?:quota|balance|credit)|exceeded your current|"
-            r"额度|配额|限流|已达上限|达到上限|次数用尽|余额不足|用完了",
-            s,
-        )
-    )
+    """Return True ONLY for genuine subscription quota exhaustion (excluding auth/probe/transient/budget errors)."""
+    return classify_agent_error(error_text) == "quota_exhausted"
 
 
 def _parse_wakeup_hint_from_error(error_text: str, now_dt: datetime) -> Optional[datetime]:
@@ -1820,99 +2002,148 @@ def _parse_wakeup_hint_from_error(error_text: str, now_dt: datetime) -> Optional
     return None
 
 
-def _resolve_quota_wakeup_time(
+def _parse_agy_usage_rows(raw_out: str, now: datetime) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for line in str(raw_out or "").splitlines():
+        parts = [p.strip() for p in line.split("\t") if p.strip()]
+        if len(parts) < 3:
+            continue
+        group_name, metric, value = parts[0], parts[1], parts[2]
+        reset_at = parts[3] if len(parts) >= 4 else ""
+        low_grp = group_name.lower()
+        pool = "claude_gpt" if any(t in low_grp for t in ("claude", "gpt", "anthropic", "openai")) else "gemini"
+        short_group = "Gemini" if pool == "gemini" else ("Claude/GPT" if pool == "claude_gpt" else group_name)
+        low_m = metric.lower()
+        short_metric = "5h" if ("five" in low_m or "5h" in low_m or "5-hour" in low_m) else ("周" if "week" in low_m else metric)
+        win_key = "5h" if short_metric == "5h" else ("weekly" if short_metric == "周" else infer_row_window_key({"label": metric}))
+        rem_pct = parse_remaining_pct({"remaining": value})
+        dt = parse_reset_text_datetime(reset_at, now) if reset_at else None
+        rows.append({
+            "agent_type": "antigravity",
+            "pool": pool,
+            "pool_label": group_name,
+            "window_key": win_key,
+            "label": f"{short_group} {short_metric}",
+            "remaining": value,
+            "remaining_pct": round(rem_pct, 4) if rem_pct is not None else None,
+            "used_pct": round(100.0 - rem_pct, 4) if rem_pct is not None else None,
+            "reset_at": reset_at,
+            "reset_ts": dt.timestamp() if dt is not None else None,
+            "reset_iso": dt.isoformat(timespec="seconds") if dt is not None else "",
+            "exhausted": rem_pct is not None and rem_pct <= 0.0,
+        })
+    return rows
+
+
+def _resolve_quota_wakeup_details(
     agent_type: str,
     agent_info: Dict[str, Any],
     error_text: str,
     policy: Dict[str, Any],
     now_dt: Optional[datetime] = None,
-) -> Tuple[datetime, str]:
+    *,
+    model_override: str = "",
+    quota_info: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     now = now_dt or datetime.now().astimezone()
     if now.tzinfo is None:
         now = now.astimezone()
     try:
-        buffer_mins = max(1, min(60, int(policy.get("quota_wakeup_buffer_minutes") or 3)))
+        raw_buf = policy.get("quota_wakeup_buffer_minutes")
+        buffer_mins = max(0, min(60, int(3 if raw_buf is None else raw_buf)))
     except Exception:
         buffer_mins = 3
     try:
-        fallback_mins = max(5, min(720, int(policy.get("quota_fallback_wait_minutes") or 60)))
+        raw_fb = policy.get("quota_fallback_wait_minutes")
+        fallback_mins = max(5, min(720, int(60 if raw_fb is None else raw_fb)))
     except Exception:
         fallback_mins = 60
 
     atype = (agent_type or "").strip().lower()
-    if atype == "codex":
+    rows: List[Dict[str, Any]] = []
+    src_note = ""
+
+    if quota_info is not None:
+        if quota_info.get("quota_available") and not quota_info.get("quota_stale"):
+            rows = list(quota_info.get("quota_rows") or [])
+            src_note = str(quota_info.get("quota_source") or f"{atype} 实时额度")
+    elif atype == "codex":
         q_data, _ = _probe_codex_quota_rpc(agent_info, timeout=8.0)
         src_note = "Codex 官方实时额度"
         if not q_data:
             q_data = _read_recent_codex_quota_from_logs()
             src_note = "Codex 会话日志快照"
         if q_data and q_data.get("rows"):
-            candidates: List[Tuple[datetime, str]] = []
-            exhausted: List[Tuple[datetime, str]] = []
-            for row in q_data["rows"]:
-                raw_reset = str(row.get("reset_at") or "").strip()
-                if not raw_reset:
-                    continue
-                try:
-                    dt = datetime.fromisoformat(raw_reset.replace(" ", "T"))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=now.tzinfo)
-                    dt = dt.astimezone(now.tzinfo)
-                except Exception:
-                    continue
-                if dt <= now:
-                    continue
-                rem_m = re.search(r"(\d+)", str(row.get("remaining") or ""))
-                rem_pct = int(rem_m.group(1)) if rem_m else 100
-                label = str(row.get("label") or "额度窗口")
-                candidates.append((dt, label))
-                if rem_pct <= 5:
-                    exhausted.append((dt, label))
-            pick = exhausted[0] if exhausted else (sorted(candidates, key=lambda x: x[0])[0] if candidates else None)
-            if pick:
-                reset_dt, win_lbl = pick
-                wake_dt = reset_dt + timedelta(minutes=buffer_mins)
-                return (
-                    wake_dt,
-                    f"{src_note}：{win_lbl} 将于 {reset_dt.strftime('%m-%d %H:%M')} 重置（+{buffer_mins} 分钟缓冲）",
-                )
-
+            rows = list(q_data["rows"])
     elif atype == "antigravity":
         exe = _resolve_agy_exe(agent_info)
         if exe and Path(exe).exists():
             rc, out, _ = _run_model_probe_cmd([exe, "usage"], timeout=10.0)
             if rc == 0 and out:
-                exhausted_ag: List[Tuple[datetime, str]] = []
-                for line in out.splitlines():
-                    parts = [p.strip() for p in line.split("\t") if p.strip()]
-                    if len(parts) >= 4:
-                        grp, metric, val, raw_reset = parts[0], parts[1], parts[2], parts[3]
-                        rem_m = re.search(r"(\d+)", val)
-                        rem_pct = int(rem_m.group(1)) if rem_m else 100
-                        try:
-                            dt = datetime.fromisoformat(raw_reset.replace("Z", "+00:00"))
-                            if dt.tzinfo is None:
-                                dt = dt.replace(tzinfo=now.tzinfo)
-                            dt = dt.astimezone(now.tzinfo)
-                        except Exception:
-                            continue
-                        if dt > now and rem_pct <= 5:
-                            exhausted_ag.append((dt, f"{grp} {metric}"))
-                if exhausted_ag:
-                    reset_dt, win_lbl = sorted(exhausted_ag, key=lambda x: x[0])[0]
-                    wake_dt = reset_dt + timedelta(minutes=buffer_mins)
-                    return (
-                        wake_dt,
-                        f"Antigravity 官方额度：{win_lbl} 将于 {reset_dt.strftime('%m-%d %H:%M')} 重置（+{buffer_mins} 分钟缓冲）",
-                    )
+                rows = _parse_agy_usage_rows(out, now)
+                src_note = "Antigravity 官方额度"
+
+    if rows:
+        calc = compute_blocking_wakeup_time(
+            agent_type=atype,
+            model_override=model_override,
+            quota_rows=rows,
+            now=now,
+            buffer_minutes=buffer_mins,
+            fallback_wait_minutes=fallback_mins,
+            exhausted_threshold_pct=5.0,
+        )
+        if calc.get("known_reset") or calc.get("blocking_windows"):
+            reason = f"{src_note}：{calc['reason']}" if src_note else calc["reason"]
+            return {
+                "wakeup_at": calc["wakeup_at"],
+                "reason": reason,
+                "known_reset": bool(calc.get("known_reset")),
+                "pool": calc.get("pool") or resolve_agent_quota_pool(atype, model_override),
+                "blocking_windows": list(calc.get("blocking_windows") or []),
+            }
 
     hint_dt = _parse_wakeup_hint_from_error(error_text, now)
     if hint_dt:
         wake_dt = max(now + timedelta(minutes=1), hint_dt + timedelta(minutes=buffer_mins))
-        return (wake_dt, f"错误提示预计 {hint_dt.strftime('%m-%d %H:%M')} 恢复（+{buffer_mins} 分钟缓冲）")
+        return {
+            "wakeup_at": wake_dt,
+            "reason": f"错误提示预计 {hint_dt.strftime('%m-%d %H:%M')} 恢复（+{buffer_mins} 分钟缓冲）",
+            "known_reset": True,
+            "pool": resolve_agent_quota_pool(atype, model_override),
+            "blocking_windows": [],
+        }
 
     wake_dt = now + timedelta(minutes=fallback_mins)
-    return (wake_dt, f"未检测到精确重置时间，按默认策略等待 {fallback_mins} 分钟后重试")
+    return {
+        "wakeup_at": wake_dt,
+        "reason": f"未检测到精确重置时间，按策略将在 {fallback_mins} 分钟后复查额度",
+        "known_reset": False,
+        "pool": resolve_agent_quota_pool(atype, model_override),
+        "blocking_windows": [],
+    }
+
+
+def _resolve_quota_wakeup_time(
+    agent_type: str,
+    agent_info: Dict[str, Any],
+    error_text: str,
+    policy: Dict[str, Any],
+    now_dt: Optional[datetime] = None,
+    *,
+    model_override: str = "",
+    quota_info: Optional[Dict[str, Any]] = None,
+) -> Tuple[datetime, str]:
+    details = _resolve_quota_wakeup_details(
+        agent_type,
+        agent_info,
+        error_text,
+        policy,
+        now_dt,
+        model_override=model_override,
+        quota_info=quota_info,
+    )
+    return (details["wakeup_at"], details["reason"])
 
 
 class GroupChatService:
@@ -1925,10 +2156,18 @@ class GroupChatService:
     ) -> None:
         self.app = app
         self._custom_executor = custom_executor
+        self._now_fn: Callable[[], datetime] = lambda: datetime.now().astimezone()
+        self._quota_provider: Optional[Callable[[str, bool], Dict[str, Any]]] = None
+        self._cli_capability_provider: Optional[Callable[[str, str], Dict[str, Any]]] = None
         self._lock = threading.RLock()
         self._active_runs: Dict[str, _ActiveRun] = {}
         self._queued_messages: Dict[str, List[Dict[str, Any]]] = {}
+        self._dispatching_mission_ids: set[str] = set()
         self._session_locks: Dict[str, threading.Lock] = {}
+        # A final response is visible before the Codex CLI has released its writer.
+        self._finishing_codex: Dict[str, subprocess.Popen] = {}
+        self._budget_pool_locks: Dict[Tuple[str, str], threading.Lock] = {}
+        self._schedule_locks: Dict[str, threading.Lock] = {}
         self._tls = threading.local()
         self._agent_cache: Optional[Dict[str, Dict[str, Any]]] = None
         self._agent_cache_at: float = 0.0
@@ -1937,6 +2176,10 @@ class GroupChatService:
         self._fast_probe_lock = threading.Lock()
         self._fast_agent_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self._model_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self._codex_cap_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._quota_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+        self._quota_lock = threading.Lock()
+        self._reconcile_startup_missions()
         self._sched_stop = threading.Event()
         self._sched_thread = threading.Thread(
             target=self._scheduler_loop,
@@ -1944,6 +2187,202 @@ class GroupChatService:
             name="edca-group-scheduler",
         )
         self._sched_thread.start()
+
+    def _reconcile_startup_missions(self) -> None:
+        """Reconcile orphaned `queued` DB rows ONLY once at service startup (never on read-path GET)."""
+        try:
+            for attr in ("main_db", "demo_db"):
+                db = getattr(self.app, attr, None)
+                if db is not None and hasattr(db, "reconcile_orphaned_queued_missions_on_startup"):
+                    db.reconcile_orphaned_queued_missions_on_startup()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _merge_ordered_unique_followups(*lists: Any) -> List[str]:
+        out: List[str] = []
+        for seq in lists:
+            if not isinstance(seq, list):
+                continue
+            for item in seq:
+                s = str(item or "").strip()
+                if s and s not in out:
+                    out.append(s)
+        return out
+
+    def _append_mission_pending_followup(self, mission_id: str, followup_text: str) -> None:
+        mid = str(mission_id or "").strip()
+        txt = str(followup_text or "").strip()
+        if not mid or not txt:
+            return
+        try:
+            db = self.app.active_db
+            m = db.get_group_mission(mid)
+            if not m:
+                return
+            cp = dict(m.get("checkpoint") or {})
+            merged = self._merge_ordered_unique_followups(cp.get("pending_followups") or [], [txt])
+            cp["pending_followups"] = merged
+            db.update_group_mission(mid, {"checkpoint": cp})
+        except Exception:
+            pass
+
+    def _ack_mission_pending_followups(self, mission_id: str, consumed_items: List[str]) -> None:
+        mid = str(mission_id or "").strip()
+        if not mid or not consumed_items:
+            return
+        try:
+            db = self.app.active_db
+            m = db.get_group_mission(mid)
+            if not m:
+                return
+            cp = dict(m.get("checkpoint") or {})
+            cur = [str(x or "").strip() for x in (cp.get("pending_followups") or []) if str(x or "").strip()]
+            if not cur:
+                return
+            rem = list(cur)
+            for c in consumed_items:
+                cs = str(c or "").strip()
+                if cs in rem:
+                    rem.remove(cs)
+            if rem != cur:
+                cp["pending_followups"] = rem
+                db.update_group_mission(mid, {"checkpoint": cp})
+        except Exception:
+            pass
+
+    def _attach_unconsumed_followups_to_checkpoint(
+        self,
+        mission_id: str,
+        run: Optional[_ActiveRun],
+        base_checkpoint: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Coexist unconsumed interjects alongside step checkpoint without overwriting step progress."""
+        existing_cp: Dict[str, Any] = {}
+        if mission_id:
+            try:
+                m = self.app.active_db.get_group_mission(mission_id)
+                if m and isinstance(m.get("checkpoint"), dict):
+                    existing_cp = dict(m["checkpoint"])
+            except Exception:
+                existing_cp = {}
+        merged = dict(base_checkpoint) if isinstance(base_checkpoint, dict) else dict(existing_cp)
+        if "wakeup_step_retries" in existing_cp and "wakeup_step_retries" not in merged:
+            merged["wakeup_step_retries"] = dict(existing_cp.get("wakeup_step_retries") or {})
+        run_fus = run.peek_followups() if run is not None else []
+        merged_fus = self._merge_ordered_unique_followups(
+            existing_cp.get("pending_followups") or [],
+            merged.get("pending_followups") or [],
+            run_fus,
+        )
+        if merged_fus:
+            merged["pending_followups"] = merged_fus
+        return merged
+
+    def _now(self) -> datetime:
+        now = self._now_fn()
+        if now.tzinfo is None:
+            now = now.astimezone()
+        return now
+
+    def _get_budget_pool_lock(self, agent_type: str, pool: str) -> threading.Lock:
+        key = (str(agent_type or "").strip().lower(), str(pool or "").strip().lower())
+        with self._lock:
+            lk = self._budget_pool_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._budget_pool_locks[key] = lk
+            return lk
+
+    def _get_schedule_lock(self, schedule_id: str) -> threading.Lock:
+        key = str(schedule_id or "").strip()
+        with self._lock:
+            lk = self._schedule_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._schedule_locks[key] = lk
+            return lk
+
+    @staticmethod
+    def _norm_dir_key(path_str: str) -> str:
+        s = str(path_str or "").strip()
+        if not s:
+            return ""
+        try:
+            return os.path.normcase(os.path.normpath(os.path.abspath(s)))
+        except Exception:
+            return os.path.normcase(s)
+
+    @classmethod
+    def _norm_dir_list(cls, items: Any) -> List[str]:
+        if not isinstance(items, list):
+            return []
+        return sorted({cls._norm_dir_key(str(x)) for x in items if str(x or "").strip()})
+
+    def _get_live_quota_for_agent(self, agent_type: str, *, refresh: bool = True) -> Dict[str, Any]:
+        atype = str(agent_type or "").strip().lower()
+        if self._quota_provider is not None:
+            try:
+                res = self._quota_provider(atype, refresh)
+                if isinstance(res, dict):
+                    return res
+            except Exception as exc:
+                return {
+                    "agent_type": atype,
+                    "quota_available": False,
+                    "quota_stale": False,
+                    "quota_status": f"quota probe unavailable: {type(exc).__name__}: {exc}",
+                    "quota_rows": [],
+                }
+        meta = SUPPORTED_GROUP_AGENTS.get(atype) or {"display_name": atype}
+        info = self._resolve_agent_info_fast(atype)
+        now_ms = int(self._now().timestamp() * 1000)
+        return self._probe_single_agent_quota(atype, meta, info, now_ms)
+
+    def _get_effort_capability(self, agent_type: str, model_override: str = "") -> Dict[str, Any]:
+        atype = str(agent_type or "").strip().lower()
+        if self._cli_capability_provider is not None:
+            try:
+                cap = self._cli_capability_provider(atype, model_override)
+                if isinstance(cap, dict):
+                    return cap
+            except Exception:
+                pass
+        if atype == "codex":
+            now_m = time.monotonic()
+            cached = self._codex_cap_cache
+            if cached is None or (now_m - cached[0]) >= 300.0:
+                try:
+                    disc = _discover_codex_models()
+                except Exception:
+                    disc = {}
+                self._codex_cap_cache = (now_m, disc)
+            else:
+                disc = cached[1]
+            base_model, _ = parse_member_model_and_effort("codex", model_override)
+            target_model = base_model or str(disc.get("default_model") or "")
+            models = disc.get("models") or []
+            if target_model:
+                for m in models:
+                    if isinstance(m, dict) and m.get("id") == target_model and m.get("efforts"):
+                        return {
+                            "supported": True,
+                            "efforts": list(m["efforts"]),
+                            "note": "",
+                        }
+            return {
+                "supported": True,
+                "efforts": list(CODEX_DEFAULT_EFFORTS),
+                "note": "",
+            }
+        if atype == "antigravity":
+            info = self._resolve_agent_info_fast("antigravity")
+            return _probe_agy_effort_capability(info)
+        return {
+            "supported": False,
+            "efforts": [],
+            "note": f"{atype} 暂不支持动态思考强度参数，已沿用默认设置",
+        }
 
     def shutdown(self) -> None:
         self._sched_stop.set()
@@ -2000,7 +2439,7 @@ class GroupChatService:
 
     def poll_due_schedules(self, now_dt: Optional[datetime] = None) -> List[Dict[str, Any]]:
         """Check and trigger any enabled group schedules whose next_run_at <= now."""
-        now = now_dt or datetime.now().astimezone()
+        now = now_dt or self._now()
         if now.tzinfo is None:
             now = now.astimezone()
         db = getattr(self.app, "active_db", None)
@@ -2038,6 +2477,342 @@ class GroupChatService:
                 triggered.append(res)
         return triggered
 
+    def _validate_wakeup_environment(
+        self,
+        *,
+        schedule_id: str,
+        group_id: str,
+        mission_id: str,
+        wmeta: Dict[str, Any],
+        now: datetime,
+        check_schedule: bool = True,
+        check_due: bool = True,
+    ) -> Dict[str, Any]:
+        """Re-read live schedule, policy, group, mission, workspace, extra dirs, permissions & member pool."""
+        db = self.app.active_db
+        live_sched = None
+        if check_schedule:
+            live_sched = db.get_group_schedule(schedule_id)
+            if not live_sched or live_sched.get("group_id") != group_id:
+                return {"ok": False, "code": "schedule_deleted", "error": "唤醒预约已被删除，终止自动唤醒。", "disable": False}
+            if not live_sched.get("enabled"):
+                return {"ok": False, "code": "schedule_disabled", "error": "唤醒预约已停用或已被其他调度消费，终止自动唤醒。", "disable": False}
+            if str(live_sched.get("schedule_kind") or "") != "quota_wakeup":
+                return {"ok": False, "code": "schedule_kind_changed", "error": "预约类型已变更，终止自动唤醒。", "disable": False}
+            if check_due:
+                raw_n = str(live_sched.get("next_run_at") or "").strip()
+                if raw_n:
+                    try:
+                        due_dt = datetime.fromisoformat(raw_n)
+                        if due_dt.tzinfo is None:
+                            due_dt = due_dt.replace(tzinfo=now.tzinfo)
+                        if due_dt > now:
+                            return {"ok": False, "code": "not_due_yet", "error": "唤醒预约已延期尚未到期。", "disable": False}
+                    except Exception:
+                        pass
+
+        group = db.get_group(group_id)
+        if not group:
+            return {"ok": False, "code": "group_deleted", "error": "群组已不存在，自动唤醒已失效。", "disable": True}
+
+        policy = self.get_group_policy(group_id)
+        if not policy.get("quota_auto_wakeup", True):
+            return {"ok": False, "code": "cancelled_policy", "error": "群聊已关闭额度恢复自动唤醒策略，取消本次唤醒。", "disable": True}
+
+        mission = db.get_group_mission(mission_id) if mission_id else None
+        if not mission or mission.get("group_id") != group_id:
+            return {"ok": False, "code": "mission_missing", "error": "对应任务记录不存在，自动唤醒已作废。", "disable": True}
+
+        mstatus = str(mission.get("status") or "")
+        if mstatus in ("paused_budget", "paused_untrackable"):
+            return {"ok": False, "code": "blocked_task_budget", "error": "任务因用户设定的任务预算上限/无法核算暂停，禁止通过额度唤醒绕过。", "disable": True}
+        if mstatus in ("cancelled", "completed"):
+            return {"ok": False, "code": f"mission_{mstatus}", "error": f"任务已处于 {mstatus} 状态，旧唤醒已失效。", "disable": True}
+        if mstatus != "paused_quota":
+            return {"ok": False, "code": "mission_not_waiting_quota", "error": f"任务当前状态为 {mstatus}，无需执行额度唤醒。", "disable": True}
+
+        max_calls = mission.get("max_calls")
+        if max_calls is not None and int(mission.get("calls_used") or 0) >= int(max_calls):
+            msg = f"用户设定的任务调用次数上限已耗尽（{mission['calls_used']}/{max_calls} 次），禁止自动唤醒绕过。"
+            db.update_group_mission(mission_id, {"status": "paused_budget", "pause_kind": "budget_calls", "pause_reason": msg})
+            return {"ok": False, "code": "blocked_task_budget", "error": msg, "disable": True}
+
+        # Check workspace_dir & extra_workspaces unchanged since schedule snapshot
+        orig_ws = self._norm_dir_key(str(wmeta.get("workspace_dir") or ""))
+        cur_ws = self._norm_dir_key(str(group.get("workspace_dir") or ""))
+        if orig_ws and cur_ws != orig_ws:
+            return {
+                "ok": False,
+                "code": "workspace_changed",
+                "error": f"群聊工作目录已变更（原：{wmeta.get('workspace_dir')} → 现：{group.get('workspace_dir')}），已停止自动唤醒，请人工确认后手动继续。",
+                "disable": True,
+                "notify_user": True,
+            }
+        if "extra_workspaces" in wmeta:
+            orig_extras = self._norm_dir_list(wmeta.get("extra_workspaces"))
+            cur_extras = self._norm_dir_list(policy.get("extra_workspaces"))
+            if cur_extras != orig_extras:
+                return {
+                    "ok": False,
+                    "code": "extra_workspaces_changed",
+                    "error": "群聊附加工作目录已变更，为安全起见已停止自动唤醒，请人工确认后手动继续。",
+                    "disable": True,
+                    "notify_user": True,
+                }
+
+        orig_access = str(wmeta.get("access_mode") or "").strip()
+        cur_access = str(group.get("access_mode") or "").strip()
+        if orig_access and cur_access != orig_access:
+            if not (orig_access != "read_only" and cur_access == "read_only"):
+                return {
+                    "ok": False,
+                    "code": "permission_changed",
+                    "error": f"群聊执行权限已变更（{orig_access} → {cur_access}），已停止自动唤醒，请人工确认。",
+                    "disable": True,
+                    "notify_user": True,
+                }
+
+        members = [m for m in db.list_group_members(group_id) if m.get("enabled")]
+        if not members:
+            return {"ok": False, "code": "no_enabled_members", "error": "群聊已无可用成员，取消自动唤醒。", "disable": True}
+        exhausted_mid = str(wmeta.get("exhausted_member_id") or (live_sched or {}).get("target_member_id") or "").strip()
+        check_member = next((m for m in members if m["member_id"] == exhausted_mid), None)
+        if exhausted_mid and check_member is None:
+            return {"ok": False, "code": "member_removed", "error": "原受限成员已移除或停用，取消自动唤醒。", "disable": True, "notify_user": True}
+        if check_member is None:
+            check_member = next((m for m in members if m.get("role") == "lead"), members[0])
+
+        orig_atype = str(wmeta.get("agent_type") or "").strip().lower()
+        cur_atype = str(check_member.get("agent_type") or "").strip().lower()
+        if orig_atype and cur_atype and cur_atype != orig_atype:
+            return {
+                "ok": False,
+                "code": "member_agent_changed",
+                "error": "目标成员的 Agent 类型已变更，已停止自动唤醒，请人工确认。",
+                "disable": True,
+                "notify_user": True,
+            }
+        orig_pool = str(wmeta.get("pool") or "").strip().lower()
+        cur_pool = resolve_agent_quota_pool(cur_atype or orig_atype, str(check_member.get("model_override") or ""))
+        if orig_pool and cur_pool != orig_pool:
+            return {
+                "ok": False,
+                "code": "member_pool_changed",
+                "error": f"成员模型池已变更（{orig_pool} → {cur_pool}），已停止自动唤醒，请人工确认。",
+                "disable": True,
+                "notify_user": True,
+            }
+
+        return {
+            "ok": True,
+            "schedule": live_sched,
+            "group": group,
+            "policy": policy,
+            "mission": mission,
+            "member": check_member,
+        }
+
+    def _execute_quota_wakeup_schedule(
+        self,
+        sched: Dict[str, Any],
+        now: datetime,
+    ) -> Dict[str, Any]:
+        """Re-verify quota, policy, mission budget, cancel status, workspace, members & permissions before AND after probe."""
+        db = self.app.active_db
+        sid = sched["schedule_id"]
+        gid = sched["group_id"]
+        mid = str(sched.get("mission_id") or "").strip()
+        wmeta = dict(sched.get("wakeup_meta") or {})
+        sched_lock = self._get_schedule_lock(sid)
+
+        if not sched_lock.acquire(blocking=False):
+            return {"ok": False, "skipped": True, "reason": "concurrent_wakeup_inflight", "schedule": sched}
+
+        try:
+            def _stop_sched(ver: Dict[str, Any]) -> Dict[str, Any]:
+                code = str(ver.get("code") or "invalidated")
+                err_msg = str(ver.get("error") or "自动唤醒已取消。")
+                upd = sched
+                if ver.get("disable"):
+                    live_s = db.get_group_schedule(sid)
+                    if live_s:
+                        upd = db.update_group_schedule(sid, {
+                            "enabled": False,
+                            "next_run_at": "",
+                            "last_run_at": now.isoformat(timespec="seconds"),
+                            "last_status": code,
+                            "last_error": err_msg,
+                        }) or live_s
+                if ver.get("notify_user"):
+                    try:
+                        if mid and db.get_group_mission(mid):
+                            db.update_group_mission(mid, {"pause_reason": err_msg})
+                        if db.get_group(gid):
+                            db.add_group_message(
+                                group_id=gid,
+                                sender_type="system",
+                                sender_name="系统",
+                                content=f"🛑 {err_msg}",
+                                meta={"quota_wakeup_stopped": True, "reason": code, "mission_id": mid, "schedule_id": sid},
+                            )
+                    except Exception:
+                        pass
+                return {"ok": False, "skipped": True, "reason": code, "error": err_msg, "schedule": upd, "model_invoked": False}
+
+            # Step A: Pre-probe validation
+            pre = self._validate_wakeup_environment(
+                schedule_id=sid, group_id=gid, mission_id=mid, wmeta=wmeta, now=now, check_schedule=True, check_due=True
+            )
+            if not pre["ok"]:
+                return _stop_sched(pre)
+
+            live_sched = pre["schedule"]
+            policy = pre["policy"]
+            check_member = pre["member"]
+            expected_next = str(live_sched.get("next_run_at") or "")
+
+            # Defer cleanly if group is busy (do NOT burn retry count)
+            with self._lock:
+                is_busy = gid in self._active_runs
+            if is_busy:
+                next_iso = (now + timedelta(minutes=5)).isoformat(timespec="seconds")
+                upd = db.update_group_schedule(sid, {
+                    "enabled": True,
+                    "next_run_at": next_iso,
+                    "last_status": "deferred_busy",
+                    "last_error": "到点时群聊正忙，已自动顺延 5 分钟等待复核",
+                }) or live_sched
+                return {"ok": False, "skipped": True, "reason": "deferred_busy", "error": upd["last_error"], "schedule": upd, "model_invoked": False}
+
+            # Step B: Live quota probe (may take seconds; state may change concurrently!)
+            atype = str(wmeta.get("agent_type") or check_member.get("agent_type") or "").strip().lower()
+            model_ov = str(wmeta.get("model_override") or check_member.get("model_override") or "")
+            try:
+                buf_mins = max(0, min(60, int(policy.get("quota_wakeup_buffer_minutes") if policy.get("quota_wakeup_buffer_minutes") is not None else 3)))
+            except Exception:
+                buf_mins = 3
+            try:
+                fb_mins = max(5, min(720, int(policy.get("quota_fallback_wait_minutes") or 60)))
+            except Exception:
+                fb_mins = 60
+
+            q_info = self._get_live_quota_for_agent(atype, refresh=True)
+
+            # Step C: Post-probe FULL re-validation (catches policy off, schedule deleted/disabled, workspace/member changed during probe!)
+            post = self._validate_wakeup_environment(
+                schedule_id=sid, group_id=gid, mission_id=mid, wmeta=wmeta, now=now, check_schedule=True, check_due=True
+            )
+            if not post["ok"]:
+                return _stop_sched(post)
+
+            live_sched = post["schedule"]
+            live_mission = post["mission"]
+            policy = post["policy"]
+
+            rec = evaluate_quota_recovery(
+                agent_type=atype,
+                model_override=model_ov,
+                quota_info=q_info,
+                now=now,
+                buffer_minutes=buf_mins,
+                fallback_wait_minutes=fb_mins,
+            )
+            skey = str(live_sched.get("step_key") or wmeta.get("step_key") or "default")
+            cp = dict(live_mission.get("checkpoint") or {})
+            step_retries = dict(cp.get("wakeup_step_retries") or {})
+            cur_retries = max(
+                int(live_sched.get("retry_count") or 0),
+                int(live_mission.get("wakeup_retries_used") or 0),
+                int(step_retries.get(skey) or 0),
+            )
+            max_retries = max(1, int(live_sched.get("max_retries") or live_mission.get("wakeup_max_retries") or policy.get("quota_max_retries") or 6))
+
+            if not rec.get("recovered"):
+                retry_used = cur_retries + 1
+                step_retries[skey] = retry_used
+                cp["wakeup_step_retries"] = step_retries
+                if retry_used >= max_retries:
+                    exhausted_msg = f"额度复核已达到最大重试次数（{retry_used}/{max_retries}），仍未恢复（{rec['reason']}），已停止自动唤醒，请稍后手动继续。"
+                    db.update_group_mission(mid, {
+                        "wakeup_retries_used": retry_used,
+                        "checkpoint": cp,
+                        "pause_reason": exhausted_msg,
+                    })
+                    db.update_group_schedule(sid, {
+                        "enabled": False,
+                        "next_run_at": "",
+                        "retry_count": retry_used,
+                        "last_run_at": now.isoformat(timespec="seconds"),
+                        "last_status": "retries_exhausted",
+                        "last_error": exhausted_msg,
+                    })
+                    db.add_group_message(
+                        group_id=gid,
+                        sender_type="system",
+                        sender_name="系统",
+                        content=f"⏸️ {exhausted_msg}",
+                        meta={"quota_wakeup_exhausted": True, "mission_id": mid, "schedule_id": sid},
+                    )
+                    return {"ok": False, "skipped": True, "reason": "retries_exhausted", "error": exhausted_msg, "schedule": db.get_group_schedule(sid) or live_sched, "model_invoked": False}
+                next_dt = rec.get("next_wakeup_at") or (now + timedelta(minutes=fb_mins))
+                if next_dt <= now:
+                    next_dt = now + timedelta(minutes=fb_mins)
+                next_iso = next_dt.isoformat(timespec="seconds")
+                wmeta["last_check_reason"] = rec["reason"]
+                wmeta["remaining_retries"] = max(0, max_retries - retry_used)
+                upd = db.update_group_schedule(sid, {
+                    "enabled": True,
+                    "next_run_at": next_iso,
+                    "retry_count": retry_used,
+                    "last_run_at": now.isoformat(timespec="seconds"),
+                    "last_status": "waiting_quota",
+                    "last_error": rec["reason"],
+                    "wakeup_meta": wmeta,
+                }) or live_sched
+                db.update_group_mission(mid, {
+                    "wakeup_retries_used": retry_used,
+                    "checkpoint": cp,
+                    "pause_reason": f"{rec['reason']}（下次复查：{next_dt.strftime('%Y-%m-%d %H:%M')}，剩余重试 {max_retries - retry_used} 次）",
+                })
+                return {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "quota_not_recovered",
+                    "error": rec["reason"],
+                    "schedule": upd,
+                    "model_invoked": False,
+                }
+
+            # Atomic DB claim (prevents deleted/disabled schedule or concurrent poller double launch, and increments cumulative retry!)
+            claimed = db.claim_quota_wakeup_schedule(
+                schedule_id=sid,
+                group_id=gid,
+                mission_id=mid,
+                now_iso_str=now.isoformat(timespec="seconds"),
+                expected_next_run_at=expected_next,
+                increment_retry=True,
+            )
+            if not claimed:
+                return {"ok": False, "skipped": True, "reason": "claim_rejected", "error": "预约已被删除、停用或已由其他调度执行。", "schedule": sched, "model_invoked": False}
+
+            res = self.resume_mission(gid, mid, trigger="quota_wakeup", expected_wakeup_meta=wmeta)
+            if not res.get("ok"):
+                if res.get("busy"):
+                    # Group turned busy between check and launch -> defer without losing schedule
+                    db.update_group_schedule(sid, {
+                        "enabled": True,
+                        "next_run_at": (now + timedelta(minutes=5)).isoformat(timespec="seconds"),
+                        "retry_count": cur_retries,
+                        "last_status": "deferred_busy",
+                        "last_error": str(res.get("error") or "群聊正忙，已顺延 5 分钟"),
+                    })
+                    db.update_group_mission(mid, {"wakeup_retries_used": cur_retries})
+                else:
+                    db.update_group_schedule(sid, {"last_status": "error", "last_error": str(res.get("error") or "恢复任务失败")})
+            return {"ok": bool(res.get("ok")), "run_id": res.get("run_id"), "mission_id": mid, "error": res.get("error"), "schedule": db.get_group_schedule(sid) or claimed}
+        finally:
+            sched_lock.release()
+
     def _execute_schedule(
         self,
         sched: Dict[str, Any],
@@ -2045,9 +2820,11 @@ class GroupChatService:
         *,
         advance_next: bool = True,
     ) -> Dict[str, Any]:
-        now = now_dt or datetime.now().astimezone()
+        now = now_dt or self._now()
         if now.tzinfo is None:
             now = now.astimezone()
+        if str(sched.get("schedule_kind") or "manual") == "quota_wakeup" and str(sched.get("mission_id") or "").strip():
+            return self._execute_quota_wakeup_schedule(sched, now)
         db = self.app.active_db
         sid = sched["schedule_id"]
         gid = sched["group_id"]
@@ -2069,7 +2846,7 @@ class GroupChatService:
             is_busy = gid in self._active_runs
         if is_busy:
             if is_once:
-                # Never drop a one-shot quota wakeup when the group is momentarily busy
+                # Never drop a one-shot wakeup when the group is momentarily busy
                 patch["enabled"] = True
                 patch["next_run_at"] = (now + timedelta(minutes=5)).isoformat(timespec="seconds")
                 patch["last_status"] = "deferred_busy"
@@ -2419,6 +3196,52 @@ class GroupChatService:
             )
         return compacted_names
 
+    def _remember_codex_writer(self, proc, sid: str, stdout: bytes) -> None:
+        if proc.poll() is not None:
+            return
+        actual_sid, _ = extract_session_and_text_from_jsonl("codex", stdout.decode("utf8", "replace"))
+        with self._lock:
+            for key, previous in list(self._finishing_codex.items()):
+                if previous.poll() is not None:
+                    self._finishing_codex.pop(key, None)
+            for key in {sid, actual_sid}:
+                if key:
+                    self._finishing_codex[key] = proc
+
+    def _wait_codex_writer(self, sid, run, timeout):
+        with self._lock:
+            previous = self._finishing_codex.get(sid)
+        if previous is None:
+            return True
+        end = time.monotonic() + min(20, timeout)
+        while previous.poll() is None:
+            if time.monotonic() >= end or run.cancel_event.wait(.05):
+                return False
+        with self._lock:
+            if self._finishing_codex.get(sid) is previous:
+                self._finishing_codex.pop(sid, None)
+        return True
+
+    @staticmethod
+    def _writer_rejected(sid, rc, stdout, stderr):
+        # Only a failed session initialization for this exact thread can be retried.
+        # Unknown events, tool/turn activity and ordinary timeouts are never replayed.
+        if not sid or not rc:
+            return False
+        marker = "thread-store conflict: thread " + sid + " already has an active writer"
+        for line in stdout.splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except (ValueError, UnicodeError):
+                return False
+            if not isinstance(event, dict) or event.get("type") != "error":
+                return False
+        diagnostic = stderr.decode("utf8", "replace")
+        return any(marker in line and ("Failed to create session" in line or
+                   "failed to initialize thread persistence" in line) for line in diagnostic.splitlines())
+
     def _get_session_lock(
         self,
         agent_type: str,
@@ -2596,9 +3419,11 @@ class GroupChatService:
             "watchdog_check_minutes": 20,
             "full_access_confirmed": False,
             "member_digests": {},
+            "auto_effort_enabled": False,
             "quota_auto_wakeup": True,
             "quota_wakeup_buffer_minutes": 3,
             "quota_fallback_wait_minutes": 60,
+            "quota_max_retries": 6,
         }
         fp = self._policy_file(group_id)
         if fp.is_file():
@@ -2616,10 +3441,25 @@ class GroupChatService:
             default_policy["agent_timeout_minutes"] = max(20, min(720, int(default_policy.get("agent_timeout_minutes") or 240)))
         except Exception:
             default_policy["agent_timeout_minutes"] = 240
+        try:
+            raw_buf = default_policy.get("quota_wakeup_buffer_minutes")
+            default_policy["quota_wakeup_buffer_minutes"] = max(0, min(60, int(3 if raw_buf is None else raw_buf)))
+        except Exception:
+            default_policy["quota_wakeup_buffer_minutes"] = 3
+        try:
+            default_policy["quota_fallback_wait_minutes"] = max(5, min(720, int(default_policy.get("quota_fallback_wait_minutes") or 60)))
+        except Exception:
+            default_policy["quota_fallback_wait_minutes"] = 60
+        try:
+            default_policy["quota_max_retries"] = max(1, min(30, int(default_policy.get("quota_max_retries") or 6)))
+        except Exception:
+            default_policy["quota_max_retries"] = 6
+        default_policy["auto_effort_enabled"] = bool(default_policy.get("auto_effort_enabled", False))
         return default_policy
 
     def update_group_policy(self, group_id: str, patch: Dict[str, Any]) -> Dict[str, Any]:
         cur = self.get_group_policy(group_id)
+        prev_wakeup = bool(cur.get("quota_auto_wakeup", True))
         if "extra_workspaces" in patch and isinstance(patch["extra_workspaces"], list):
             cur["extra_workspaces"] = [str(x).strip() for x in patch["extra_workspaces"] if str(x).strip()]
         if "allow_network" in patch:
@@ -2640,11 +3480,13 @@ class GroupChatService:
             cur["full_access_confirmed"] = bool(patch["full_access_confirmed"])
         if "member_digests" in patch and isinstance(patch["member_digests"], dict):
             cur["member_digests"] = patch["member_digests"]
+        if "auto_effort_enabled" in patch:
+            cur["auto_effort_enabled"] = bool(patch["auto_effort_enabled"])
         if "quota_auto_wakeup" in patch:
             cur["quota_auto_wakeup"] = bool(patch["quota_auto_wakeup"])
         if "quota_wakeup_buffer_minutes" in patch:
             try:
-                cur["quota_wakeup_buffer_minutes"] = max(1, min(60, int(patch["quota_wakeup_buffer_minutes"])))
+                cur["quota_wakeup_buffer_minutes"] = max(0, min(60, int(patch["quota_wakeup_buffer_minutes"])))
             except Exception:
                 pass
         if "quota_fallback_wait_minutes" in patch:
@@ -2652,8 +3494,18 @@ class GroupChatService:
                 cur["quota_fallback_wait_minutes"] = max(5, min(720, int(patch["quota_fallback_wait_minutes"])))
             except Exception:
                 pass
+        if "quota_max_retries" in patch:
+            try:
+                cur["quota_max_retries"] = max(1, min(30, int(patch["quota_max_retries"])))
+            except Exception:
+                pass
         fp = self._policy_file(group_id)
         fp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+        if prev_wakeup and not cur.get("quota_auto_wakeup", True):
+            try:
+                self.app.active_db.invalidate_quota_wakeups(group_id=group_id, reason="disabled_by_policy")
+            except Exception:
+                pass
         return {"ok": True, "policy": cur}
 
     def _estimate_member_context(
@@ -2680,97 +3532,116 @@ class GroupChatService:
             "digest_chars": len(digest),
         }
 
-    def get_account_quotas(self) -> Dict[str, Any]:
-        if not self._agent_cache:
-            self.probe_agents(refresh=False)
-        items: List[Dict[str, Any]] = []
-        now_ms = int(time.time() * 1000)
-        for atype, meta in SUPPORTED_GROUP_AGENTS.items():
-            info = (self._agent_cache or {}).get(atype) or {}
-            installed = bool(info.get("installed"))
-            sessions = discover_local_agent_sessions(atype, limit=25) if installed else []
-            quota_rows: List[Dict[str, str]] = []
-            quota_available = False
-            quota_source = ""
-            quota_stale = False
-            plan_type = ""
-            quota_status = (
-                "未检测到本机 CLI"
-                if not installed
-                else "该 CLI 暂未提供本机额度查询命令"
-            )
-            if installed and atype == "codex":
-                live_q, rpc_err = _probe_codex_quota_rpc(info, timeout=10.0)
-                chosen = live_q
-                if not chosen:
-                    snap_q = _read_recent_codex_quota_from_logs()
-                    if snap_q:
-                        chosen = snap_q
-                        age_ms = max(0, now_ms - int(snap_q.get("captured_ms") or 0))
-                        quota_stale = age_ms > 120000
-                        snap_time = _format_quota_reset((snap_q.get("captured_ms") or 0) / 1000.0)
-                        quota_source = (
-                            f"会话快照 · {snap_time}" if quota_stale and snap_time else "会话快照"
-                        )
-                        quota_status = (
-                            f"{quota_source}（实时查询未成功：{rpc_err}）"
-                            if rpc_err
-                            else f"已从会话日志读取 {quota_source}"
-                        )
-                else:
-                    quota_source = "实时账户"
-                    quota_stale = False
-                if chosen:
-                    quota_rows = list(chosen.get("rows") or [])
-                    plan_type = str(chosen.get("plan_type") or "")
+    def _probe_single_agent_quota(self, atype: str, meta: Dict[str, Any], info: Dict[str, Any], now_ms: int) -> Dict[str, Any]:
+        installed = bool(info.get("installed"))
+        session_count = _count_local_agent_sessions(atype, cap=25) if installed else 0
+        quota_rows: List[Dict[str, str]] = []
+        quota_available = False
+        quota_source = ""
+        quota_stale = False
+        plan_type = ""
+        quota_status = (
+            "未检测到本机 CLI"
+            if not installed
+            else "该 CLI 暂未提供本机额度查询命令"
+        )
+        if installed and atype == "codex":
+            live_q, rpc_err = _probe_codex_quota_rpc(info, timeout=10.0)
+            chosen = live_q
+            if not chosen:
+                snap_q = _read_recent_codex_quota_from_logs()
+                if snap_q:
+                    chosen = snap_q
+                    age_ms = max(0, now_ms - int(snap_q.get("captured_ms") or 0))
+                    quota_stale = age_ms > 120000
+                    snap_time = _format_quota_reset((snap_q.get("captured_ms") or 0) / 1000.0)
+                    quota_source = (
+                        f"会话快照 · {snap_time}" if quota_stale and snap_time else "会话快照"
+                    )
+                    quota_status = (
+                        f"{quota_source}（实时查询未成功：{rpc_err}）"
+                        if rpc_err
+                        else f"已从会话日志读取 {quota_source}"
+                    )
+            else:
+                quota_source = "实时账户"
+                quota_stale = False
+            if chosen:
+                quota_rows = list(chosen.get("rows") or [])
+                plan_type = str(chosen.get("plan_type") or "")
+                if quota_rows:
+                    quota_available = True
+                    if quota_source == "实时账户":
+                        plan_hint = f" · {plan_type.capitalize()}" if plan_type else ""
+                        quota_status = f"已读取 Codex 官方实时订阅额度{plan_hint}"
+            elif rpc_err:
+                quota_status = rpc_err
+        elif installed and atype == "antigravity":
+            exe = _resolve_agy_exe(info)
+            if exe and Path(exe).exists():
+                rc, out, _ = _run_model_probe_cmd([exe, "usage"], timeout=12.0)
+                if rc == 0 and out:
+                    quota_rows = _parse_agy_usage_rows(out, self._now())
                     if quota_rows:
                         quota_available = True
-                        if quota_source == "实时账户":
-                            plan_hint = f" · {plan_type.capitalize()}" if plan_type else ""
-                            quota_status = f"已读取 Codex 官方实时订阅额度{plan_hint}"
-                elif rpc_err:
-                    quota_status = rpc_err
-            elif installed and atype == "antigravity":
-                exe = _resolve_agy_exe(info)
-                if exe and Path(exe).exists():
-                    rc, out, _ = _run_model_probe_cmd([exe, "usage"], timeout=12.0)
-                    if rc == 0 and out:
-                        for line in out.splitlines():
-                            parts = [p.strip() for p in line.split("\t") if p.strip()]
-                            if len(parts) >= 3:
-                                group_name, metric, value = parts[0], parts[1], parts[2]
-                                reset_at = parts[3] if len(parts) >= 4 else ""
-                                short_group = (
-                                    "Gemini" if "gemini" in group_name.lower()
-                                    else ("Claude/GPT" if "claude" in group_name.lower() else group_name)
-                                )
-                                short_metric = (
-                                    "5h" if "five" in metric.lower()
-                                    else ("周" if "week" in metric.lower() else metric)
-                                )
-                                quota_rows.append({
-                                    "label": f"{short_group} {short_metric}",
-                                    "remaining": value,
-                                    "reset_at": reset_at,
-                                })
-                        if quota_rows:
-                            quota_available = True
-                            quota_source = "实时账户"
-                            quota_status = "已读取官方实时订阅额度"
-            items.append({
-                "agent_type": atype,
-                "display_name": meta["display_name"],
-                "installed": installed,
-                "version": str(info.get("version") or ""),
-                "local_session_count": len(sessions),
-                "quota_available": quota_available,
-                "quota_status": quota_status,
-                "quota_source": quota_source,
-                "quota_stale": quota_stale,
-                "plan_type": plan_type,
-                "quota_rows": quota_rows,
-            })
-        return {"quotas": items, "updated_at": now_iso()}
+                        quota_source = "实时账户"
+                        quota_status = "已读取官方实时订阅额度"
+        return {
+            "agent_type": atype,
+            "display_name": meta["display_name"],
+            "installed": installed,
+            "version": str(info.get("version") or ""),
+            "local_session_count": session_count,
+            "quota_available": quota_available,
+            "quota_status": quota_status,
+            "quota_source": quota_source,
+            "quota_stale": quota_stale,
+            "plan_type": plan_type,
+            "quota_rows": quota_rows,
+        }
+
+    def get_account_quotas(self, refresh: bool = False) -> Dict[str, Any]:
+        now_m = time.monotonic()
+        if not refresh and self._quota_cache is not None and (now_m - self._quota_cache[0]) < 60.0:
+            return self._quota_cache[1]
+        with self._quota_lock:
+            now_m = time.monotonic()
+            if not refresh and self._quota_cache is not None and (now_m - self._quota_cache[0]) < 60.0:
+                return self._quota_cache[1]
+            if not self._agent_cache:
+                self.probe_agents(refresh=False)
+            now_ms = int(time.time() * 1000)
+            agent_items = list(SUPPORTED_GROUP_AGENTS.items())
+            cache_snap = dict(self._agent_cache or {})
+            results_by_type: Dict[str, Dict[str, Any]] = {}
+            with ThreadPoolExecutor(max_workers=max(1, min(4, len(agent_items)))) as pool:
+                futs = {
+                    pool.submit(self._probe_single_agent_quota, atype, meta, cache_snap.get(atype) or {}, now_ms): atype
+                    for atype, meta in agent_items
+                }
+                for fut in as_completed(futs):
+                    atype = futs[fut]
+                    try:
+                        results_by_type[atype] = fut.result()
+                    except Exception:
+                        meta = SUPPORTED_GROUP_AGENTS[atype]
+                        results_by_type[atype] = {
+                            "agent_type": atype,
+                            "display_name": meta["display_name"],
+                            "installed": False,
+                            "version": "",
+                            "local_session_count": 0,
+                            "quota_available": False,
+                            "quota_status": "查询额度异常",
+                            "quota_source": "",
+                            "quota_stale": False,
+                            "plan_type": "",
+                            "quota_rows": [],
+                        }
+            items = [results_by_type[atype] for atype, _ in agent_items if atype in results_by_type]
+            payload = {"quotas": items, "updated_at": now_iso()}
+            self._quota_cache = (time.monotonic(), payload)
+            return payload
 
     def compact_member_context(
         self,
@@ -3091,7 +3962,7 @@ class GroupChatService:
         if active_run:
             group["status"] = "running"
         elif group.get("status") == "running":
-            # Stale status from previous daemon restart
+            # Stale status from previous daemon restart (NEVER touch `queued` missions on read-path GET!)
             db.update_group(group_id, {"status": "idle"})
             group["status"] = "idle"
         return {
@@ -3101,6 +3972,7 @@ class GroupChatService:
             "tasks": tasks,
             "schedules": db.list_group_schedules(group_id),
             "goals": db.list_group_goals(group_id),
+            "missions": db.list_group_missions_for_detail(group_id, recent_limit=25),
             "active_run": active_run,
             "queued_messages": self.list_queued_messages(group_id),
         }
@@ -3110,39 +3982,79 @@ class GroupChatService:
             return [dict(x) for x in self._queued_messages.get(group_id, [])]
 
     def delete_queued_message(self, group_id: str, queue_id: str) -> Dict[str, Any]:
+        removed_item: Optional[Dict[str, Any]] = None
         with self._lock:
             items = self._queued_messages.get(group_id, [])
-            before = len(items)
-            items = [x for x in items if x.get("queue_id") != queue_id]
-            if items:
-                self._queued_messages[group_id] = items
+            kept: List[Dict[str, Any]] = []
+            for x in items:
+                if removed_item is None and x.get("queue_id") == queue_id:
+                    removed_item = x
+                else:
+                    kept.append(x)
+            if kept:
+                self._queued_messages[group_id] = kept
             else:
                 self._queued_messages.pop(group_id, None)
-        if len(items) == before:
+        if removed_item is None:
             return {"ok": False, "error": "队列消息不存在或已发送。"}
+        q_mid = str(removed_item.get("mission_id") or "").strip()
+        if q_mid:
+            try:
+                self.app.active_db.cancel_group_mission(q_mid, "用户已撤回排队消息")
+            except Exception:
+                pass
         return {"ok": True, "queued_messages": self.list_queued_messages(group_id)}
 
     def clear_queued_messages(self, group_id: str) -> Dict[str, Any]:
         with self._lock:
-            removed = len(self._queued_messages.pop(group_id, []))
-        return {"ok": True, "removed": removed, "queued_messages": []}
+            popped = self._queued_messages.pop(group_id, [])
+        try:
+            self.app.active_db.cancel_queued_missions_for_group(group_id, "用户已清空待发送队列")
+        except Exception:
+            pass
+        return {"ok": True, "removed": len(popped), "queued_messages": []}
 
     def promote_queued_message(self, group_id: str, queue_id: str) -> Dict[str, Any]:
-        target_item: Optional[Dict[str, Any]] = None
+        """Promote a queued mission to priority front (while busy) or run immediately (when idle),
+        strictly preserving its original mission_id, budget, target, attachments and effort."""
+        db = self.app.active_db
         with self._lock:
             items = self._queued_messages.get(group_id, [])
-            rest: List[Dict[str, Any]] = []
-            for x in items:
-                if target_item is None and x.get("queue_id") == queue_id:
-                    target_item = x
-                else:
-                    rest.append(x)
-            if rest:
-                self._queued_messages[group_id] = rest
-            else:
+            target_idx = next((i for i, x in enumerate(items) if x.get("queue_id") == queue_id), -1)
+            if target_idx < 0:
+                return {"ok": False, "error": "队列消息不存在或已发送。"}
+            target_item = items[target_idx]
+            q_mid = str(target_item.get("mission_id") or "").strip()
+            # Verify persisted mission is still validly queued (not cancelled/expired)
+            if q_mid:
+                m_row = db.get_group_mission(q_mid)
+                if not m_row or m_row.get("group_id") != group_id or m_row.get("status") != "queued":
+                    items.pop(target_idx)
+                    if not items:
+                        self._queued_messages.pop(group_id, None)
+                    return {"ok": False, "error": "该排队任务已取消或已失效。"}
+            if group_id in self._active_runs:
+                # Move to front of queue preserving mission_id, budget, effort, attachments & target!
+                if target_idx > 0:
+                    items.pop(target_idx)
+                    items.insert(0, target_item)
+                target_item["promoted"] = True
+                active_run = self._active_runs.get(group_id)
+                if active_run:
+                    active_run.add_log(f"已将排队任务（{q_mid[-6:] if q_mid else queue_id}）置顶为下一优先执行项（保留原预算与档位）")
+                return {
+                    "ok": True,
+                    "promoted": True,
+                    "priority_queued": True,
+                    "delivery_mode": "priority_queue",
+                    "mission_id": q_mid,
+                    "queued_messages": [dict(x) for x in items],
+                }
+            # Group is idle -> pop and activate immediately!
+            items.pop(target_idx)
+            if not items:
                 self._queued_messages.pop(group_id, None)
-        if target_item is None:
-            return {"ok": False, "error": "队列消息不存在或已发送。"}
+
         return self.send_user_message(
             group_id,
             str(target_item.get("content") or ""),
@@ -3152,35 +4064,111 @@ class GroupChatService:
             council_rounds=int(target_item.get("council_rounds") or 2),
             max_steps=int(target_item.get("max_steps") or 5),
             budget_minutes=int(target_item.get("budget_minutes") or 40),
-            delivery_mode="interject",
+            delivery_mode="queue",
+            effort_mode=str(target_item.get("effort_mode") or "follow_group"),
+            manual_effort=str(target_item.get("manual_effort") or ""),
+            budget=target_item.get("budget"),
+            mission_id=q_mid or None,
         )
 
     def _dispatch_next_queued_if_any(self, group_id: str) -> None:
-        next_item: Optional[Dict[str, Any]] = None
-        with self._lock:
-            if group_id in self._active_runs:
+        db = self.app.active_db
+        while True:
+            next_item: Optional[Dict[str, Any]] = None
+            q_mid = ""
+            with self._lock:
+                if group_id in self._active_runs:
+                    return
+                items = self._queued_messages.get(group_id) or []
+                if items:
+                    next_item = items.pop(0)
+                    if not items:
+                        self._queued_messages.pop(group_id, None)
+                    q_mid = str(next_item.get("mission_id") or "").strip()
+                    if q_mid:
+                        self._dispatching_mission_ids.add(q_mid)
+            if not next_item:
                 return
-            items = self._queued_messages.get(group_id) or []
-            if items:
-                next_item = items.pop(0)
-                if not items:
-                    self._queued_messages.pop(group_id, None)
-        if not next_item:
-            return
-        try:
-            self.send_user_message(
-                group_id,
-                str(next_item.get("content") or ""),
-                target_member_id=next_item.get("target_member_id") or None,
-                attachments=next_item.get("attachments") or None,
-                mode=str(next_item.get("mode") or "dev"),
-                council_rounds=int(next_item.get("council_rounds") or 2),
-                max_steps=int(next_item.get("max_steps") or 5),
-                budget_minutes=int(next_item.get("budget_minutes") or 40),
-                delivery_mode="queue",
+            try:
+                if q_mid:
+                    m_row = db.get_group_mission(q_mid)
+                    if not m_row or m_row.get("group_id") != group_id or m_row.get("status") != "queued":
+                        # Stale / cancelled head must NEVER block subsequent valid queued items!
+                        continue
+                res = self.send_user_message(
+                    group_id,
+                    str(next_item.get("content") or ""),
+                    target_member_id=next_item.get("target_member_id") or None,
+                    attachments=next_item.get("attachments") or None,
+                    mode=str(next_item.get("mode") or "dev"),
+                    council_rounds=int(next_item.get("council_rounds") or 2),
+                    max_steps=int(next_item.get("max_steps") or 5),
+                    budget_minutes=int(next_item.get("budget_minutes") or 40),
+                    delivery_mode="queue",
+                    effort_mode=str(next_item.get("effort_mode") or "follow_group"),
+                    manual_effort=str(next_item.get("manual_effort") or ""),
+                    budget=next_item.get("budget"),
+                    mission_id=q_mid or None,
+                )
+                if res.get("skipped"):
+                    continue
+                return
+            except Exception:
+                return
+            finally:
+                if q_mid:
+                    with self._lock:
+                        self._dispatching_mission_ids.discard(q_mid)
+
+    def _pause_mission_for_budget(
+        self,
+        group: Dict[str, Any],
+        run: _ActiveRun,
+        pause_kind: str,
+        pause_reason: str,
+        *,
+        checkpoint: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Pause mission due to user task-budget cap or untrackable quota; NEVER schedule auto-wakeup."""
+        gid = str(group.get("group_id") or "")
+        mid = str(run.mission_id or "").strip()
+        db = self.app.active_db
+        pk = "paused_untrackable" if pause_kind == "paused_untrackable" else "paused_budget"
+        run.budget_paused = True
+        run.pause_kind = pk
+        run.pause_reason = pause_reason
+        if mid:
+            merged_cp = self._attach_unconsumed_followups_to_checkpoint(mid, run, checkpoint)
+            patch: Dict[str, Any] = {
+                "status": pk,
+                "pause_kind": "untrackable_quota" if pk == "paused_untrackable" else "budget_exhausted",
+                "pause_reason": pause_reason,
+                "checkpoint": merged_cp,
+            }
+            db.update_group_mission(mid, patch)
+            db.invalidate_quota_wakeups(group_id=gid, mission_id=mid, reason=pk)
+        # Emit at most one budget pause system card per run
+        if not getattr(run, "_budget_notice_emitted", False):
+            setattr(run, "_budget_notice_emitted", True)
+            title = "⏸️ 用户设定的任务预算已暂停" if pk == "paused_budget" else "⏸️ 任务预算暂停（订阅额度无法可靠续算）"
+            action_hint = (
+                "该暂停属于**用户设定的任务预算上限**（非个人订阅额度耗尽），不会自动突破或通过额度唤醒绕过。\n"
+                "可在群聊顶部/右侧「任务资金」面板查看用量，手动追加次数/百分点后继续，或取消任务。"
             )
-        except Exception:
-            pass
+            db.add_group_message(
+                group_id=gid,
+                sender_type="system",
+                sender_name="系统",
+                run_id=run.run_id,
+                content=f"{title}：{pause_reason}\n{action_hint}",
+                meta={
+                    "budget_paused": True,
+                    "pause_kind": pk,
+                    "pause_reason": pause_reason,
+                    "mission_id": mid,
+                },
+            )
+            run.add_log(f"任务预算暂停：{pause_reason}")
 
     def _maybe_schedule_quota_wakeup(
         self,
@@ -3192,78 +4180,182 @@ class GroupChatService:
         mode: str = "dev",
         user_text: str = "",
         goal_title: str = "",
+        step_key: str = "",
+        checkpoint: Optional[Dict[str, Any]] = None,
     ) -> Optional[Dict[str, Any]]:
-        if not _is_quota_exhausted_error(error_text):
+        err_kind = classify_agent_error(error_text, is_budget_error=bool(run.budget_paused))
+        if err_kind != "quota_exhausted":
             return None
         gid = str(group.get("group_id") or "")
         if not gid:
             return None
-        policy = self.get_group_policy(gid)
-        if not policy.get("quota_auto_wakeup", True):
-            return None
         db = self.app.active_db
-        now = datetime.now().astimezone()
-        info = (self._agent_cache or {}).get(str(member.get("agent_type") or "").lower()) or {}
-        if not info:
-            try:
-                self.probe_agents(refresh=False)
-                info = (self._agent_cache or {}).get(str(member.get("agent_type") or "").lower()) or {}
-            except Exception:
-                info = {}
-        wake_dt, reason = _resolve_quota_wakeup_time(
-            str(member.get("agent_type") or ""),
+        mid = str(run.mission_id or "").strip()
+        mission = db.get_group_mission(mid) if mid else None
+        if mission and mission.get("status") in ("paused_budget", "paused_untrackable", "cancelled", "completed"):
+            return None
+        policy = self.get_group_policy(gid)
+        now = self._now()
+        atype = str(member.get("agent_type") or "").strip().lower()
+        model_ov = str(member.get("model_override") or "")
+        mname = str(member.get("display_name") or atype or "Agent")
+
+        # Preserve cumulative per-step wakeup retries AND unconsumed followups alongside step checkpoint!
+        skey = (step_key or f"{mode}:{member.get('member_id') or 'default'}").strip()
+        existing_cp = dict((mission or {}).get("checkpoint") or {})
+        existing_step_retries = dict(existing_cp.get("wakeup_step_retries") or {})
+        merged_cp = self._attach_unconsumed_followups_to_checkpoint(mid, run, checkpoint)
+        merged_cp["wakeup_step_retries"] = existing_step_retries
+
+        retries_used = max(
+            int((mission or {}).get("wakeup_retries_used") or 0),
+            int(existing_step_retries.get(skey) or 0),
+        )
+        max_retries = max(1, int((mission or {}).get("wakeup_max_retries") or policy.get("quota_max_retries") or 6))
+
+        # Persist checkpoint regardless of whether auto-wakeup is enabled or retries remain
+        if mid:
+            m_patch: Dict[str, Any] = {
+                "status": "paused_quota",
+                "pause_kind": "quota_exhausted",
+                "pause_reason": f"「{mname}」个人订阅额度耗尽：{error_text[:200]}",
+                "checkpoint": merged_cp,
+                "wakeup_retries_used": retries_used,
+                "wakeup_max_retries": max_retries,
+            }
+            db.update_group_mission(mid, m_patch)
+
+        run.quota_paused = True
+        run.pause_kind = "paused_quota"
+        run.pause_reason = f"「{mname}」个人订阅额度耗尽"
+
+        if not policy.get("quota_auto_wakeup", True):
+            db.add_group_message(
+                group_id=gid,
+                sender_type="system",
+                sender_name="系统",
+                run_id=run.run_id,
+                content=f"⏳ 检测到「{mname}」个人订阅额度耗尽，已保存任务进度（当前未开启自动唤醒，可在恢复后手动继续）。",
+                meta={"quota_paused": True, "mission_id": mid, "auto_wakeup_disabled": True},
+            )
+            return None
+
+        # CRITICAL: Do NOT reset retry_count or re-enable schedule once cumulative retries hit max_retries!
+        if retries_used >= max_retries:
+            exhausted_msg = f"「{mname}」自动唤醒已达最大重试次数（{retries_used}/{max_retries}），仍持续触发个人订阅额度耗尽，已停止自动预约，请稍后手动继续。"
+            if mid:
+                db.update_group_mission(mid, {
+                    "pause_kind": "quota_retries_exhausted",
+                    "pause_reason": exhausted_msg,
+                    "wakeup_retries_used": retries_used,
+                    "wakeup_max_retries": max_retries,
+                    "checkpoint": merged_cp,
+                })
+                db.invalidate_quota_wakeups(group_id=gid, mission_id=mid, reason="retries_exhausted")
+            db.add_group_message(
+                group_id=gid,
+                sender_type="system",
+                sender_name="系统",
+                run_id=run.run_id,
+                content=f"⏸️ {exhausted_msg}",
+                meta={"quota_wakeup_exhausted": True, "mission_id": mid, "retries_used": retries_used, "max_retries": max_retries},
+            )
+            run.add_log(exhausted_msg)
+            return None
+
+        q_info: Optional[Dict[str, Any]] = None
+        if self._quota_provider is not None:
+            q_info = self._get_live_quota_for_agent(atype, refresh=True)
+        info = self._resolve_agent_info_fast(atype) if q_info is None else {}
+        details = _resolve_quota_wakeup_details(
+            atype,
             info,
             error_text,
             policy,
             now,
+            model_override=model_ov,
+            quota_info=q_info,
         )
+        wake_dt = details["wakeup_at"]
+        reason = details["reason"]
         wake_iso = wake_dt.isoformat(timespec="seconds")
-        # Deduplicate: avoid stacking multiple identical wakeup schedules within ±10 min
-        for s in db.list_group_schedules(gid):
-            if s.get("enabled") and s.get("schedule_type") == "once" and str(s.get("title") or "").startswith("额度恢复唤醒"):
-                raw_n = str(s.get("next_run_at") or "").strip()
-                if raw_n:
-                    try:
-                        ex_dt = datetime.fromisoformat(raw_n)
-                        if ex_dt.tzinfo is None:
-                            ex_dt = ex_dt.replace(tzinfo=now.tzinfo)
-                        if abs((ex_dt.astimezone(now.tzinfo) - wake_dt).total_seconds()) <= 600:
-                            return s
-                    except Exception:
-                        pass
-        mname = str(member.get("display_name") or member.get("agent_type") or "Agent")
+        remaining_retries = max(0, max_retries - retries_used)
+
+        full_prompt = str((mission or {}).get("user_prompt") or user_text or "").strip()
         if goal_title:
-            cont_prompt = f"此前因「{mname}」额度不足暂停于目标「{goal_title}」。请先确认进度与未完成项，然后继续推进剩余长期目标。"
-        elif user_text.strip():
-            snippet = user_text.strip()[:300]
-            cont_prompt = f"此前因「{mname}」额度不足暂停，请接续上一轮任务继续完成：\n{snippet}"
+            summary_prompt = f"接续长期目标「{goal_title}」（任务 ID：{mid or 'N/A'}）"
+        elif full_prompt:
+            summary_prompt = f"接续任务 {mid or ''}：{full_prompt[:120]}" + ("…" if len(full_prompt) > 120 else "")
         else:
-            cont_prompt = f"此前因「{mname}」额度不足暂停，请查看最近进度并继续推进当前任务。"
-        sched = db.create_group_schedule(
+            summary_prompt = f"接续任务 {mid or ''}"
+
+        wmeta = {
+            "mission_id": mid,
+            "step_key": skey,
+            "mode": mode,
+            "agent_type": atype,
+            "model_override": model_ov,
+            "exhausted_member_id": str(member.get("member_id") or ""),
+            "exhausted_member_name": mname,
+            "pool": details.get("pool") or resolve_agent_quota_pool(atype, model_ov),
+            "blocking_windows": list(details.get("blocking_windows") or []),
+            "known_reset": bool(details.get("known_reset")),
+            "reason": reason,
+            "remaining_retries": remaining_retries,
+            "access_mode": str(group.get("access_mode") or "workspace_write"),
+            "workspace_dir": str(group.get("workspace_dir") or "").strip(),
+            "extra_workspaces": list(policy.get("extra_workspaces") or []),
+            "source_message_id": str((mission or {}).get("source_message_id") or ""),
+        }
+        sched = db.upsert_quota_wakeup_schedule(
             group_id=gid,
-            title=f"额度恢复唤醒（{mname}）",
-            prompt=cont_prompt,
-            schedule_type="once",
-            daily_time=wake_dt.strftime("%H:%M"),
-            interval_minutes=60,
-            target_member_id="" if mode in ("dev", "goal") else str(member.get("member_id") or ""),
-            enabled=True,
-            advance_goals=(mode == "goal"),
+            mission_id=mid or new_id("gmis"),
+            step_key=skey,
+            title=f"额度恢复唤醒（{mname} · {(mid or '')[-6:]}）" if mid else f"额度恢复唤醒（{mname}）",
+            prompt=summary_prompt,
             next_run_at=wake_iso,
+            daily_time=wake_dt.strftime("%H:%M"),
+            target_member_id=str((mission or {}).get("target_member_id") or ("" if mode in ("dev", "goal", "council") else str(member.get("member_id") or ""))),
+            advance_goals=(mode == "goal"),
+            retry_count=retries_used,
+            max_retries=max_retries,
+            wakeup_meta=wmeta,
         )
+        if mid:
+            db.update_group_mission(mid, {
+                "wakeup_schedule_id": sched.get("schedule_id", ""),
+                "wakeup_retries_used": retries_used,
+                "wakeup_max_retries": max_retries,
+                "pause_reason": f"个人订阅额度耗尽，已预约 {wake_dt.strftime('%Y-%m-%d %H:%M')} 自动复核唤醒（{reason}，剩余自动重试 {remaining_retries}/{max_retries} 次）",
+            })
         wake_fmt = wake_dt.strftime("%Y-%m-%d %H:%M")
-        run.quota_paused = True
-        run.add_log(f"检测到额度不足，已预约 {wake_fmt} 定点唤醒继续")
+        run.add_log(f"检测到个人订阅额度耗尽，已预约 {wake_fmt} 定点复核唤醒（剩余 {remaining_retries}/{max_retries} 次）")
         db.add_group_message(
             group_id=gid,
             sender_type="system",
             sender_name="系统",
             run_id=run.run_id,
-            content=f"⏳ 检测到「{mname}」额度不足，已自动预约 **{wake_fmt}** 定点唤醒继续工作（依据：{reason}）。\n可在右侧「定时」面板查看、调整时间或取消。",
-            meta={"quota_wakeup": True, "schedule_id": sched.get("schedule_id", ""), "wake_at": wake_iso},
+            content=(
+                f"⏳ 检测到「{mname}」**个人订阅额度耗尽**（非任务预算上限），已保存任务进度并预约 **{wake_fmt}** 自动复核唤醒。\n"
+                f"原因：{reason} · 剩余重试：{remaining_retries}/{max_retries} 次。\n"
+                f"提示：如到点时 EDCA 应用已关闭，将在下次启动时自动补查并按需恢复；可在右侧「定时」或顶部任务栏随时取消。"
+            ),
+            meta={
+                "quota_wakeup": True,
+                "mission_id": mid,
+                "schedule_id": sched.get("schedule_id", ""),
+                "wake_at": wake_iso,
+                "reason": reason,
+                "retries_used": retries_used,
+                "max_retries": max_retries,
+                "remaining_retries": remaining_retries,
+            },
         )
         try:
-            _notify_windows_toast(f"EDCA · {group.get('name', '群聊')} 已预约额度恢复唤醒", f"将于 {wake_fmt} 自动唤醒「{mname}」继续工作")
+            _notify_windows_toast(
+                f"EDCA · {group.get('name', '群聊')} 已暂停等待额度恢复",
+                f"预计 {wake_fmt} 自动复核唤醒「{mname}」（已完成步骤已保留）",
+            )
         except Exception:
             pass
         return sched
@@ -3367,7 +4459,224 @@ class GroupChatService:
             self.app.active_db.update_group(group_id, {"status": "idle"})
             return {"ok": True, "cancelled": False}
         run.cancel()
-        return {"ok": True, "cancelled": True, "run_id": run.run_id}
+        if run.mission_id:
+            try:
+                self.app.active_db.cancel_group_mission(run.mission_id, "用户手动停止当前协作")
+            except Exception:
+                pass
+        return {"ok": True, "cancelled": True, "run_id": run.run_id, "mission_id": run.mission_id}
+
+    def list_group_missions(self, group_id: str) -> Dict[str, Any]:
+        db = self.app.active_db
+        if not db.get_group(group_id):
+            return {"ok": False, "error": "群聊不存在。", "missions": []}
+        return {"ok": True, "missions": db.list_group_missions(group_id, limit=30)}
+
+    def cancel_mission(self, group_id: str, mission_id: str) -> Dict[str, Any]:
+        db = self.app.active_db
+        m = db.get_group_mission(mission_id)
+        if not m or m.get("group_id") != group_id:
+            return {"ok": False, "error": "任务不存在。"}
+        with self._lock:
+            run = self._active_runs.get(group_id)
+            if run and run.mission_id == mission_id:
+                run.cancel()
+            # Synchronously purge matching queued item(s) from in-memory queue!
+            q_items = self._queued_messages.get(group_id)
+            if q_items:
+                kept = [x for x in q_items if str(x.get("mission_id") or "") != mission_id]
+                if kept:
+                    self._queued_messages[group_id] = kept
+                else:
+                    self._queued_messages.pop(group_id, None)
+        updated = db.cancel_group_mission(mission_id, "用户手动取消任务")
+        db.add_group_message(
+            group_id=group_id,
+            sender_type="system",
+            sender_name="系统",
+            content=f"已取消任务（ID：{mission_id[-8:]}），关联的排队项与自动唤醒预约已同步作废。",
+            meta={"mission_cancelled": True, "mission_id": mission_id},
+        )
+        return {"ok": True, "mission": updated}
+
+    def topup_mission_budget(self, group_id: str, mission_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        db = self.app.active_db
+        m = db.get_group_mission(mission_id)
+        if not m or m.get("group_id") != group_id:
+            return {"ok": False, "error": "任务不存在。"}
+        if m.get("status") in ("cancelled", "completed"):
+            return {"ok": False, "error": f"任务已处于 {m.get('status')} 状态，无法追加预算。"}
+        add_calls = 0
+        if "add_calls" in body and body.get("add_calls") is not None and str(body.get("add_calls")).strip() != "":
+            raw_ac = body.get("add_calls")
+            if isinstance(raw_ac, bool):
+                return {"ok": False, "error": "追加调用次数必须为正整数。"}
+            try:
+                f_ac = float(raw_ac)
+                if not math.isfinite(f_ac) or not f_ac.is_integer() or int(f_ac) < 0:
+                    return {"ok": False, "error": f"追加调用次数无效：{raw_ac}，必须为非负整数。"}
+                add_calls = int(f_ac)
+            except Exception:
+                return {"ok": False, "error": f"追加调用次数无效：{raw_ac}。"}
+        add_window_pct: Optional[Dict[str, float]] = None
+        if "add_window_pct" in body and body.get("add_window_pct") is not None:
+            if not isinstance(body.get("add_window_pct"), dict):
+                return {"ok": False, "error": "追加窗口百分点参数必须为对象。"}
+            clean_wp: Dict[str, float] = {}
+            for k, v in body["add_window_pct"].items():
+                if isinstance(v, bool):
+                    return {"ok": False, "error": f"窗口 {k} 追加百分点无效。"}
+                try:
+                    fv = float(v)
+                    if not math.isfinite(fv) or fv <= 0.0 or fv > 100.0:
+                        return {"ok": False, "error": f"窗口 {k} 追加百分点必须大于 0 且不超过 100。"}
+                    clean_wp[str(k)] = fv
+                except Exception:
+                    return {"ok": False, "error": f"窗口 {k} 追加百分点无效：{v}。"}
+            add_window_pct = clean_wp or None
+        rebase_windows = bool(body.get("rebase_windows", False))
+        if add_calls <= 0 and not add_window_pct and not rebase_windows:
+            return {"ok": False, "error": "请指定要追加的调用次数、窗口百分点或确认重新建立窗口基线。"}
+        updated = db.topup_group_mission(
+            mission_id,
+            add_calls=add_calls,
+            add_window_pct=add_window_pct,
+            rebase_windows=rebase_windows,
+            note=str(body.get("note") or ""),
+        )
+        if not updated:
+            return {"ok": False, "error": "追加任务预算失败。"}
+        parts: List[str] = []
+        if add_calls > 0:
+            parts.append(f"+{add_calls} 次调用（新上限 {updated.get('max_calls')} 次）")
+        if add_window_pct:
+            parts.append("窗口百分点预算已追加")
+        if rebase_windows:
+            parts.append("已保留历史用量并确认按当前窗口重定基线")
+        db.add_group_message(
+            group_id=group_id,
+            sender_type="system",
+            sender_name="系统",
+            content=f"已手动为任务（{mission_id[-8:]}）追加预算：{'，'.join(parts)}。",
+            meta={"mission_topup": True, "mission_id": mission_id},
+        )
+        auto_resume = bool(body.get("auto_resume", True))
+        resume_res = None
+        if auto_resume and updated.get("status") == "paused_ready":
+            resume_res = self.resume_mission(group_id, mission_id, trigger="manual_topup")
+        return {
+            "ok": True,
+            "mission": db.get_group_mission(mission_id) or updated,
+            "resumed": bool(resume_res and resume_res.get("ok")),
+            "run_id": (resume_res or {}).get("run_id"),
+            "resume_error": (resume_res or {}).get("error") if resume_res and not resume_res.get("ok") else "",
+        }
+
+    def resume_mission(
+        self,
+        group_id: str,
+        mission_id: str,
+        *,
+        trigger: str = "manual",
+        expected_wakeup_meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Resume a paused mission from its persisted checkpoint without losing identity, prompt or budget."""
+        db = self.app.active_db
+        group = db.get_group(group_id)
+        if not group:
+            return {"ok": False, "error": "群聊不存在。"}
+        mission = db.get_group_mission(mission_id)
+        if not mission or mission.get("group_id") != group_id:
+            return {"ok": False, "error": "任务不存在。"}
+        if trigger == "quota_wakeup" and isinstance(expected_wakeup_meta, dict):
+            ver = self._validate_wakeup_environment(
+                schedule_id="",
+                group_id=group_id,
+                mission_id=mission_id,
+                wmeta=expected_wakeup_meta,
+                now=self._now(),
+                check_schedule=False,
+                check_due=False,
+            )
+            if not ver["ok"]:
+                return {"ok": False, "error": str(ver.get("error") or "唤醒前二次环境核验未通过。"), "reason": ver.get("code")}
+        mstatus = str(mission.get("status") or "")
+        if mstatus == "paused_budget":
+            return {"ok": False, "error": "任务已达到用户设定的预算上限，请先手动追加预算后再继续。"}
+        if mstatus == "paused_untrackable":
+            return {"ok": False, "error": "当前窗口预算基线不可续算，请确认重定基线或追加后再继续。"}
+        if mstatus in ("cancelled", "completed"):
+            return {"ok": False, "error": f"任务已处于 {mstatus} 状态，不能继续。"}
+        max_calls = mission.get("max_calls")
+        if max_calls is not None and int(mission.get("calls_used") or 0) >= int(max_calls):
+            msg = f"任务调用次数上限已耗尽（{mission['calls_used']}/{max_calls} 次），请先手动追加次数。"
+            db.update_group_mission(mission_id, {"status": "paused_budget", "pause_kind": "budget_calls", "pause_reason": msg})
+            return {"ok": False, "error": msg}
+
+        members = [m for m in db.list_group_members(group_id) if m.get("enabled")]
+        if not members:
+            return {"ok": False, "error": "群聊已无可用成员。"}
+
+        with self._lock:
+            if group_id in self._active_runs:
+                return {"ok": False, "busy": True, "error": "群聊当前正在运行其他任务，请稍后再继续。"}
+            run_id = new_id("grun")
+            run = _ActiveRun(run_id, group_id, mission_id=mission_id, trigger=trigger)
+            saved_cp = dict(mission.get("checkpoint") or {})
+            # Seed unconsumed interjects back into the resumed run (unless checkpoint itself IS a standalone followup step)
+            if saved_cp.get("kind") != "followup":
+                for pfu in (saved_cp.get("pending_followups") or []):
+                    s_fu = str(pfu or "").strip()
+                    if s_fu:
+                        run.enqueue_followup(s_fu)
+            run.add_log(f"恢复任务 {mission_id[-8:]}（触发来源：{trigger}）")
+            self._active_runs[group_id] = run
+
+        db.update_group_mission(mission_id, {
+            "status": "running",
+            "pause_kind": "",
+            "pause_reason": "",
+            "calls_reserved": 0,
+        })
+        db.update_group(group_id, {"status": "running"})
+
+        if trigger == "quota_wakeup":
+            db.add_group_message(
+                group_id=group_id,
+                sender_type="system",
+                sender_name="系统",
+                run_id=run_id,
+                content=f"🔄 额度已复核恢复，正在自动接续任务（ID：{mission_id[-8:]}，已完成步骤不会重复执行）。",
+                meta={"quota_wakeup_resumed": True, "mission_id": mission_id},
+            )
+
+        prompt_text = str(mission.get("user_prompt") or "")
+        clean_atts = list(mission.get("attachments") or [])
+        if clean_atts:
+            att_lines = ["", "[本条消息附带本地文件/图片，可直接读取路径]"]
+            for a in clean_atts:
+                kind = "图片" if a.get("is_image") else "文件"
+                sz_kb = round(max(1, int(a.get("size") or 0)) / 1024, 1)
+                att_lines.append(f"- [{kind}] {a['name']} ({a['mime_type']}, {sz_kb} KB) -> {a['path']}")
+            prompt_text = prompt_text + "\n" + "\n".join(att_lines)
+
+        worker = threading.Thread(
+            target=self._run_orchestration_loop,
+            args=(
+                group_id,
+                run,
+                prompt_text,
+                str(mission.get("target_member_id") or "") or None,
+                str(mission.get("mode") or "dev"),
+                int(mission.get("council_rounds") or 2),
+                int(mission.get("max_steps") or 5),
+                int(mission.get("budget_minutes") or 40),
+            ),
+            kwargs={"resume_checkpoint": dict(mission.get("checkpoint") or {})},
+            daemon=True,
+        )
+        worker.start()
+        return {"ok": True, "run_id": run_id, "mission_id": mission_id}
 
     def _can_write_group_memory(
         self,
@@ -3550,6 +4859,10 @@ class GroupChatService:
         max_steps: int = 5,
         budget_minutes: int = 40,
         delivery_mode: str = "queue",
+        effort_mode: str = "follow_group",
+        manual_effort: str = "",
+        budget: Optional[Dict[str, Any]] = None,
+        mission_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         db = self.app.active_db
         group = db.get_group(group_id)
@@ -3585,33 +4898,97 @@ class GroupChatService:
         if clean_delivery not in ("queue", "interject"):
             clean_delivery = "queue"
 
+        clean_mode = (mode or "dev").strip().lower()
+        if clean_mode not in ("dev", "council", "goal"):
+            clean_mode = "dev"
+        clean_effort_mode = normalize_effort_mode(effort_mode)
+        clean_manual_effort = normalize_effort_value(manual_effort)
+        if clean_effort_mode == "manual" and not clean_manual_effort:
+            return {"ok": False, "error": f"无效的手动思考强度档位：{manual_effort!r}。"}
+        budget_spec, budget_err = validate_and_normalize_budget_spec(budget)
+        if budget_err:
+            return {"ok": False, "error": budget_err}
+        policy = self.get_group_policy(group_id)
+
+        # Resolve @mention if user typed "@成员名 ..." without explicit target_member_id
+        resolved_target_id = (target_member_id or "").strip() or None
+        if not resolved_target_id and text.startswith("@"):
+            for m in members:
+                prefix = f"@{m['display_name']}"
+                if text.lower().startswith(prefix.lower()):
+                    resolved_target_id = m["member_id"]
+                    break
+
+        # Assess difficulty strictly from raw user request & mode (never templates/history/memory)
+        difficulty = assess_task_difficulty(text, work_mode=clean_mode, has_workers=len(members) > 1)
+
         with self._lock:
             active_run = self._active_runs.get(group_id)
             if active_run is not None:
-                if clean_delivery == "queue":
+                explicit_independent_opts = bool(
+                    budget_spec.get("enabled")
+                    or clean_effort_mode != "follow_group"
+                    or clean_manual_effort
+                    or (mission_id and mission_id != active_run.mission_id)
+                )
+                if clean_delivery == "queue" or explicit_independent_opts:
+                    # Explicit independent budget/effort on interject becomes a priority queued mission at front!
+                    is_priority = clean_delivery == "interject" and explicit_independent_opts
+                    q_mid = (mission_id or "").strip()
+                    if not q_mid:
+                        q_mission = db.create_group_mission(
+                            group_id=group_id,
+                            user_prompt=text,
+                            mode=clean_mode,
+                            target_member_id=resolved_target_id or "",
+                            attachments=clean_atts,
+                            council_rounds=int(council_rounds or 2),
+                            max_steps=int(max_steps or 5),
+                            budget_minutes=int(budget_minutes or 40),
+                            effort_mode=clean_effort_mode,
+                            manual_effort=clean_manual_effort,
+                            difficulty=difficulty,
+                            budget_spec=budget_spec,
+                            budget_state=init_budget_state(budget_spec),
+                            wakeup_max_retries=int(policy.get("quota_max_retries") or 6),
+                            status="queued",
+                        )
+                        q_mid = str(q_mission.get("mission_id") or "")
                     q_item: Dict[str, Any] = {
                         "queue_id": new_id("gq"),
+                        "mission_id": q_mid,
                         "content": text,
-                        "target_member_id": (target_member_id or "").strip(),
+                        "target_member_id": resolved_target_id or "",
                         "attachments": clean_atts,
-                        "mode": (mode or "dev").strip().lower(),
+                        "mode": clean_mode,
                         "council_rounds": int(council_rounds or 2),
                         "max_steps": int(max_steps or 5),
                         "budget_minutes": int(budget_minutes or 40),
+                        "effort_mode": clean_effort_mode,
+                        "manual_effort": clean_manual_effort,
+                        "budget": budget_spec if budget_spec.get("enabled") else None,
+                        "promoted": is_priority,
                         "created_at": now_iso(),
                     }
                     q_list = self._queued_messages.setdefault(group_id, [])
-                    q_list.append(q_item)
-                    active_run.add_log(f"已加入待发送队列（第 {len(q_list)} 条），将在当前任务结束后自动发送")
+                    if is_priority:
+                        q_list.insert(0, q_item)
+                        active_run.add_log("收到附带独立预算/思考档位的插话，已置顶为优先排队任务（保留独立预算与档位）")
+                    else:
+                        q_list.append(q_item)
+                        active_run.add_log(f"已加入待发送队列（第 {len(q_list)} 条），将在当前任务结束后自动发送")
                     return {
                         "ok": True,
                         "queued": True,
-                        "delivery_mode": "queue",
+                        "priority_queued": is_priority,
+                        "mission_id": q_mid,
+                        "delivery_mode": "priority_queue" if is_priority else "queue",
                         "queue_item": q_item,
                         "queue_length": len(q_list),
                         "queued_messages": [dict(x) for x in q_list],
                     }
 
+                # Plain interject inherits the currently running mission's ID, remaining budget & settled calls!
                 followup_text = text
                 if clean_atts:
                     att_lines = ["", "[本条插话消息附带本地文件/图片，可直接读取路径]"]
@@ -3621,9 +4998,10 @@ class GroupChatService:
                         att_lines.append(f"- [{kind}] {a['name']} ({a['mime_type']}, {sz_kb} KB) -> {a['path']}")
                     followup_text = text + "\n" + "\n".join(att_lines)
                 meta_f: Dict[str, Any] = {
-                    "target_member_id": target_member_id or "",
+                    "target_member_id": resolved_target_id or "",
                     "is_followup": True,
                     "delivery_mode": "interject",
+                    "mission_id": active_run.mission_id,
                 }
                 if clean_atts:
                     meta_f["attachments"] = clean_atts
@@ -3637,32 +5015,76 @@ class GroupChatService:
                     meta=meta_f,
                 )
                 cnt = active_run.enqueue_followup(followup_text)
-                active_run.add_log(f"收到用户插话（第 {cnt} 条），将在下一步立即注入")
+                if active_run.mission_id:
+                    self._append_mission_pending_followup(active_run.mission_id, followup_text)
+                active_run.add_log(f"收到用户插话（第 {cnt} 条，沿用当前任务预算），将在下一步立即注入")
                 return {
                     "ok": True,
                     "run_id": active_run.run_id,
+                    "mission_id": active_run.mission_id,
                     "message": user_msg,
                     "queued_followup": True,
                     "delivery_mode": "interject",
                 }
+
+            # Create or atomically activate persistent mission record for this user task
+            explicit_mid = (mission_id or "").strip()
+            if explicit_mid:
+                # CRITICAL: When explicit mission_id is supplied, ONLY atomically activate valid same-group `queued` mission!
+                # NEVER fall back to creating a new mission if the queued mission was cancelled/deleted/expired.
+                mission = db.activate_queued_mission(group_id, explicit_mid)
+                if not mission:
+                    return {
+                        "ok": False,
+                        "skipped": True,
+                        "reason": "mission_not_queued",
+                        "error": "该排队任务已取消或失效，已跳过执行。",
+                    }
+                # Strictly preserve the queued mission's persisted prompt, target, attachments, mode & budget!
+                text = str(mission.get("user_prompt") or text)
+                resolved_target_id = str(mission.get("target_member_id") or "") or None
+                clean_atts = list(mission.get("attachments") or clean_atts)
+                clean_mode = str(mission.get("mode") or clean_mode)
+                council_rounds = int(mission.get("council_rounds") or council_rounds or 2)
+                max_steps = int(mission.get("max_steps") or max_steps or 5)
+                budget_minutes = int(mission.get("budget_minutes") or budget_minutes or 40)
+                clean_effort_mode = str(mission.get("effort_mode") or clean_effort_mode)
+                clean_manual_effort = str(mission.get("manual_effort") or clean_manual_effort)
+                difficulty = dict(mission.get("difficulty") or difficulty)
+                budget_spec = dict(mission.get("budget_spec") or budget_spec)
+            else:
+                mission = db.create_group_mission(
+                    group_id=group_id,
+                    user_prompt=text,
+                    mode=clean_mode,
+                    target_member_id=resolved_target_id or "",
+                    attachments=clean_atts,
+                    council_rounds=int(council_rounds or 2),
+                    max_steps=int(max_steps or 5),
+                    budget_minutes=int(budget_minutes or 40),
+                    effort_mode=clean_effort_mode,
+                    manual_effort=clean_manual_effort,
+                    difficulty=difficulty,
+                    budget_spec=budget_spec,
+                    budget_state=init_budget_state(budget_spec),
+                    wakeup_max_retries=int(policy.get("quota_max_retries") or 6),
+                    status="running",
+                )
+            active_mid = str(mission.get("mission_id") or "")
             run_id = new_id("grun")
-            run = _ActiveRun(run_id, group_id)
+            run = _ActiveRun(run_id, group_id, mission_id=active_mid)
             run.add_log("启动新一轮群聊协作")
             self._active_runs[group_id] = run
 
-        # Resolve @mention if user typed "@成员名 ..." without explicit target_member_id
-        resolved_target_id = (target_member_id or "").strip() or None
-        if not resolved_target_id and text.startswith("@"):
-            for m in members:
-                prefix = f"@{m['display_name']}"
-                if text.lower().startswith(prefix.lower()):
-                    resolved_target_id = m["member_id"]
-                    break
-
-        clean_mode = (mode or "dev").strip().lower()
-        if clean_mode not in ("dev", "council", "goal"):
-            clean_mode = "dev"
-        meta: Dict[str, Any] = {"target_member_id": resolved_target_id or "", "mode": clean_mode}
+        meta: Dict[str, Any] = {
+            "target_member_id": resolved_target_id or "",
+            "mode": clean_mode,
+            "mission_id": active_mid,
+            "effort_mode": clean_effort_mode,
+            "manual_effort": clean_manual_effort,
+            "difficulty": difficulty,
+            "budget_enabled": bool(budget_spec.get("enabled")),
+        }
         if clean_atts:
             meta["attachments"] = clean_atts
 
@@ -3674,6 +5096,8 @@ class GroupChatService:
             run_id=run_id,
             meta=meta,
         )
+        if active_mid and user_msg.get("message_id"):
+            db.update_group_mission(active_mid, {"source_message_id": str(user_msg["message_id"])})
         db.update_group(group_id, {"status": "running"})
 
         prompt_text = text
@@ -3691,7 +5115,14 @@ class GroupChatService:
             daemon=True,
         )
         worker.start()
-        return {"ok": True, "run_id": run_id, "message": user_msg, "mode": clean_mode}
+        return {
+            "ok": True,
+            "run_id": run_id,
+            "mission_id": active_mid,
+            "mission": db.get_group_mission(active_mid) or mission,
+            "message": user_msg,
+            "mode": clean_mode,
+        }
 
     # ------------------------------------------------------------------
     # Orchestration execution engine
@@ -3707,8 +5138,11 @@ class GroupChatService:
         council_rounds: int = 2,
         max_steps: int = 5,
         budget_minutes: int = 40,
+        resume_checkpoint: Optional[Dict[str, Any]] = None,
     ) -> None:
         db = self.app.active_db
+        mid = str(run.mission_id or "").strip()
+        completed_cleanly = False
         try:
             group = db.get_group(group_id)
             if not group:
@@ -3723,174 +5157,514 @@ class GroupChatService:
             # Long-term EDCA memories are fetched dynamically per member right before send
             # (never once at run start), enforcing privacy/auth/space/auto_inject live.
             if mode == "council" and not target_member_id:
-                self._run_council_discussion(group, members, run, user_text, "", council_rounds=council_rounds)
+                completed_cleanly = bool(
+                    self._run_council_discussion(
+                        group,
+                        members,
+                        run,
+                        user_text,
+                        "",
+                        council_rounds=council_rounds,
+                        resume_checkpoint=resume_checkpoint,
+                    )
+                )
                 return
 
             # Mode B: Long-Running Goal Advancement Loop
             if mode == "goal" and not target_member_id:
-                self._run_goal_loop(
-                    group,
-                    members,
-                    run,
-                    user_text,
-                    "",
-                    max_steps=max(1, min(12, max_steps)),
-                    budget_minutes=max(5, min(240, budget_minutes)),
+                completed_cleanly = bool(
+                    self._run_goal_loop(
+                        group,
+                        members,
+                        run,
+                        user_text,
+                        "",
+                        max_steps=max(1, min(12, max_steps)),
+                        budget_minutes=max(5, min(240, budget_minutes)),
+                        resume_checkpoint=resume_checkpoint,
+                    )
                 )
                 return
 
+            # Resuming pending plain-interject followups under the SAME mission_id & budget (never re-runs completed steps!)
+            if isinstance(resume_checkpoint, dict) and resume_checkpoint.get("kind") == "followup":
+                pending_fus = [str(x).strip() for x in (resume_checkpoint.get("pending_followups") or []) if str(x).strip()]
+                if pending_fus:
+                    fu_merged = "\n\n".join(pending_fus)
+                    fu_target_id = str(resume_checkpoint.get("target_member_id") or target_member_id or "").strip()
+                    fu_member = next((m for m in members if m["member_id"] == fu_target_id), None)
+                    if fu_member is None:
+                        fu_member = next((m for m in members if m.get("role") == "lead"), members[0])
+                    run.set_status("direct_member", [fu_member["display_name"]], 1)
+                    fu_cp = {"kind": "followup", "pending_followups": pending_fus, "target_member_id": fu_member["member_id"], "mode": mode}
+                    res = self._invoke_member_with_memory(
+                        group,
+                        fu_member,
+                        lambda mc: self._build_direct_member_prompt(group, fu_member, members, mc, fu_merged),
+                        fu_merged,
+                        run,
+                    )
+                    if res.get("budget_paused"):
+                        self._pause_mission_for_budget(
+                            group, run,
+                            str(res.get("pause_kind") or "paused_budget"),
+                            str(res.get("error") or "任务预算已耗尽"),
+                            checkpoint=fu_cp,
+                        )
+                        return
+                    self._record_agent_reply(group_id, run.run_id, fu_member, res)
+                    if not res.get("ok"):
+                        err_txt = str(res.get("error") or "插话处理失败")
+                        sched_w = self._maybe_schedule_quota_wakeup(
+                            group, fu_member, err_txt, run,
+                            mode=mode, user_text=fu_merged, step_key=f"followup:{fu_member['member_id']}", checkpoint=fu_cp,
+                        )
+                        if sched_w is None and not run.quota_paused:
+                            run.failed = True
+                            run.failure_reason = err_txt
+                        return
+                    completed_cleanly = True
+                else:
+                    completed_cleanly = True
+                return
+
             # Mode A: Direct @member invocation (bypass full lead loop)
+            source_msg_id = str((db.get_group_mission(mid) or {}).get("source_message_id") or "") if mid else ""
             if target_member_id:
                 target = next((m for m in members if m["member_id"] == target_member_id), None)
                 if target:
                     run.set_status("direct_member", [target["display_name"]], 1)
+                    direct_cp = {"kind": "direct", "target_member_id": target_member_id}
                     res = self._invoke_member_with_memory(
                         group,
                         target,
-                        lambda mc: self._build_direct_member_prompt(group, target, members, mc, user_text),
+                        lambda mc: self._build_direct_member_prompt(
+                            group, target, members, mc, user_text, source_message_id=source_msg_id
+                        ),
                         user_text,
                         run,
                     )
+                    if res.get("budget_paused"):
+                        self._pause_mission_for_budget(
+                            group,
+                            run,
+                            str(res.get("pause_kind") or "paused_budget"),
+                            str(res.get("error") or "任务预算已耗尽"),
+                            checkpoint=direct_cp,
+                        )
+                        return
                     self._record_agent_reply(group_id, run.run_id, target, res)
                     if not res.get("ok"):
-                        self._maybe_schedule_quota_wakeup(
-                            group, target, str(res.get("error") or ""), run, mode=mode, user_text=user_text
+                        err_txt = str(res.get("error") or "调用失败")
+                        sched_w = self._maybe_schedule_quota_wakeup(
+                            group,
+                            target,
+                            err_txt,
+                            run,
+                            mode=mode,
+                            user_text=user_text,
+                            step_key=f"direct:{target_member_id}",
+                            checkpoint=direct_cp,
                         )
-                    return
+                        if sched_w is None and not run.quota_paused:
+                            run.failed = True
+                            run.failure_reason = err_txt
+                        return
+                    # Direct call succeeded with final reply -> completed cleanly (even if this final call crossed window budget)!
+                    completed_cleanly = True
+                return
 
             # Mode B: Lead Agent planning -> Sub-Agent delegation -> Lead synthesis
             lead = next((m for m in members if m.get("role") == "lead"), members[0])
             workers = [m for m in members if m["member_id"] != lead["member_id"]]
             max_rounds = max(1, min(6, int(group.get("max_rounds") or 3)))
 
-            for round_idx in range(1, max_rounds + 1):
+            cp = resume_checkpoint if isinstance(resume_checkpoint, dict) and resume_checkpoint.get("kind") == "dev" else {}
+            start_round = max(1, min(max_rounds, int(cp.get("round_index") or 1)))
+            resume_stage = str(cp.get("stage") or "lead")
+            resume_subtasks = list(cp.get("subtasks") or []) if resume_stage == "workers" else []
+            resume_parallel = bool(cp.get("parallel", True))
+            completed_subtasks_history: List[Dict[str, Any]] = list(cp.get("completed_subtasks") or [])
+            if resume_subtasks:
+                for st in resume_subtasks:
+                    if st.get("status") == "done":
+                        completed_subtasks_history.append(dict(st))
+
+            for round_idx in range(start_round, max_rounds + 1):
                 if run.cancel_event.is_set():
                     db.add_group_message(group_id, "system", "系统", "已手动停止本轮群聊协作。", run_id=run.run_id)
                     return
 
-                run.set_status("lead_planning" if round_idx == 1 else "lead_reviewing", [lead["display_name"]], round_idx)
-                orig_lead_sid = str(lead.get("session_id") or "").strip()
-                lead_res = self._invoke_member_with_memory(
-                    group,
-                    lead,
-                    lambda mc, _r=round_idx: self._build_lead_prompt(group, lead, workers, mc, _r, max_rounds),
-                    user_text,
-                    run,
-                )
+                subtask_records: List[Dict[str, Any]] = []
+                created_tasks: List[Tuple[int, Dict[str, Any], Dict[str, Any]]] = []
+                parallel = True
 
-                if run.cancel_event.is_set():
-                    db.add_group_message(group_id, "system", "系统", "已手动停止本轮群聊协作。", run_id=run.run_id)
-                    return
-
-                if not lead_res.get("ok"):
-                    self._record_agent_reply(group_id, run.run_id, lead, lead_res)
-                    self._maybe_schedule_quota_wakeup(
-                        group, lead, str(lead_res.get("error") or ""), run, mode=mode, user_text=user_text
+                if round_idx == start_round and resume_stage == "workers" and resume_subtasks:
+                    # Resuming interrupted worker stage: preserve all already-completed subtasks!
+                    parallel = resume_parallel
+                    subtask_records = [dict(st) for st in resume_subtasks]
+                    for idx, st in enumerate(subtask_records):
+                        if st.get("status") == "done":
+                            continue
+                        assignee = next((m for m in members if m["member_id"] == st.get("assignee_member_id")), None)
+                        if not assignee:
+                            st["status"] = "failed"
+                            st["error_text"] = "原负责成员已移除或停用"
+                            continue
+                        existing_tid = str(st.get("task_id") or "")
+                        task_row = {
+                            "task_id": existing_tid,
+                            "title": str(st.get("title") or "子任务"),
+                            "instruction": str(st.get("instruction") or ""),
+                            "assignee_member_id": assignee["member_id"],
+                            "assignee_name": assignee["display_name"],
+                        }
+                        if not existing_tid:
+                            task_row = db.create_group_task(
+                                group_id=group_id,
+                                run_id=run.run_id,
+                                round_index=round_idx,
+                                title=task_row["title"],
+                                instruction=task_row["instruction"],
+                                assignee_member_id=assignee["member_id"],
+                                assignee_name=assignee["display_name"],
+                                created_by_member_id=lead["member_id"],
+                            )
+                            st["task_id"] = task_row["task_id"]
+                        created_tasks.append((idx, assignee, task_row))
+                    resume_stage = "lead"
+                    resume_subtasks = []
+                else:
+                    lead_cp = {
+                        "kind": "dev",
+                        "round_index": round_idx,
+                        "stage": "lead",
+                        "completed_subtasks": list(completed_subtasks_history[-12:]),
+                    }
+                    if mid:
+                        db.update_group_mission(mid, {"checkpoint": self._attach_unconsumed_followups_to_checkpoint(mid, run, lead_cp)})
+                    run.set_status("lead_planning" if round_idx == 1 else "lead_reviewing", [lead["display_name"]], round_idx)
+                    orig_lead_sid = str(lead.get("session_id") or "").strip()
+                    lead_res = self._invoke_member_with_memory(
+                        group,
+                        lead,
+                        lambda mc, _r=round_idx, _cs=list(completed_subtasks_history): self._build_lead_prompt(
+                            group,
+                            lead,
+                            workers,
+                            mc,
+                            _r,
+                            max_rounds,
+                            user_text=user_text,
+                            source_message_id=source_msg_id,
+                            completed_subtasks=_cs,
+                        ),
+                        user_text,
+                        run,
                     )
-                    return
 
-                clean_text, dispatched_raw, parallel = parse_lead_dispatch(lead_res.get("text") or "")
+                    if run.cancel_event.is_set():
+                        db.add_group_message(group_id, "system", "系统", "已手动停止本轮群聊协作。", run_id=run.run_id)
+                        return
 
-                # Resolve assignees to actual worker members
-                resolved_tasks: List[Tuple[Dict[str, Any], Dict[str, str]]] = []
-                for dt in dispatched_raw:
-                    assignee = self._resolve_member(workers, dt["assignee"])
-                    if assignee:
-                        resolved_tasks.append((assignee, dt))
+                    if lead_res.get("budget_paused"):
+                        self._pause_mission_for_budget(
+                            group,
+                            run,
+                            str(lead_res.get("pause_kind") or "paused_budget"),
+                            str(lead_res.get("error") or "任务预算已耗尽"),
+                            checkpoint=lead_cp,
+                        )
+                        return
 
-                # Record Lead's message
-                lead_msg = db.add_group_message(
-                    group_id=group_id,
-                    sender_type="agent",
-                    sender_name=lead["display_name"],
-                    content=clean_text,
-                    run_id=run.run_id,
-                    member_id=lead["member_id"],
-                    agent_type=lead["agent_type"],
-                    role_badge="主 Agent",
-                    meta={
+                    if not lead_res.get("ok"):
+                        err_txt = str(lead_res.get("error") or "主 Agent 调用失败")
+                        self._record_agent_reply(group_id, run.run_id, lead, lead_res)
+                        sched_w = self._maybe_schedule_quota_wakeup(
+                            group,
+                            lead,
+                            err_txt,
+                            run,
+                            mode=mode,
+                            user_text=user_text,
+                            step_key=f"dev:r{round_idx}:lead",
+                            checkpoint=lead_cp,
+                        )
+                        if sched_w is None and not run.quota_paused:
+                            run.failed = True
+                            run.failure_reason = err_txt
+                        return
+
+                    clean_text, dispatched_raw, parallel = parse_lead_dispatch(lead_res.get("text") or "")
+
+                    # Resolve assignees to actual worker members
+                    resolved_tasks: List[Tuple[Dict[str, Any], Dict[str, str]]] = []
+                    for dt in dispatched_raw:
+                        assignee = self._resolve_member(workers, dt["assignee"])
+                        if assignee:
+                            resolved_tasks.append((assignee, dt))
+
+                    # Record Lead's message (with effort metadata)
+                    lead_meta: Dict[str, Any] = {
                         "round_index": round_idx,
                         "session_id": lead_res.get("session_id") or lead.get("session_id") or "",
                         "dispatched_count": len(resolved_tasks),
-                    },
-                )
-
-                # If no sub-tasks dispatched (or no workers available, or final round), finish!
-                if not resolved_tasks or round_idx >= max_rounds:
-                    if lead_msg.get("message_id"):
-                        try:
-                            sr = self.save_message_to_memory(
-                                group_id,
-                                lead_msg["message_id"],
-                                is_auto=True,
-                                expected_space_id=str(group.get("space_id") or ""),
-                                bound_real_session_id=orig_lead_sid,
-                            )
-                            if not sr.get("ok"):
-                                run.add_log(f"主成员结论未自动写入长期记忆（status={sr.get('status')}）")
-                        except Exception as exc:
-                            run.add_log(f"主成员结论自动写入异常（{type(exc).__name__}）")
-                    return
-
-                # Create task rows in DB
-                created_tasks: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-                for assignee, dt in resolved_tasks:
-                    task_row = db.create_group_task(
+                        "mission_id": mid,
+                    }
+                    if lead_res.get("effort_info"):
+                        lead_meta["effort"] = lead_res["effort_info"]
+                    lead_msg = db.add_group_message(
                         group_id=group_id,
+                        sender_type="agent",
+                        sender_name=lead["display_name"],
+                        content=clean_text,
                         run_id=run.run_id,
-                        round_index=round_idx,
-                        title=dt["title"],
-                        instruction=dt["instruction"],
-                        assignee_member_id=assignee["member_id"],
-                        assignee_name=assignee["display_name"],
-                        created_by_member_id=lead["member_id"],
+                        member_id=lead["member_id"],
+                        agent_type=lead["agent_type"],
+                        role_badge="主 Agent",
+                        meta=lead_meta,
                     )
-                    created_tasks.append((assignee, task_row))
+
+                    # If no sub-tasks dispatched (or no workers available, or final round), finish early!
+                    if not resolved_tasks or round_idx >= max_rounds:
+                        if lead_msg.get("message_id"):
+                            try:
+                                sr = self.save_message_to_memory(
+                                    group_id,
+                                    lead_msg["message_id"],
+                                    is_auto=True,
+                                    expected_space_id=str(group.get("space_id") or ""),
+                                    bound_real_session_id=orig_lead_sid,
+                                )
+                                if not sr.get("ok"):
+                                    run.add_log(f"主成员结论未自动写入长期记忆（status={sr.get('status')}）")
+                            except Exception as exc:
+                                run.add_log(f"主成员结论自动写入异常（{type(exc).__name__}）")
+                        completed_cleanly = True
+                        return
+
+                    # Create task rows in DB and build persistent worker checkpoint
+                    for idx, (assignee, dt) in enumerate(resolved_tasks):
+                        task_row = db.create_group_task(
+                            group_id=group_id,
+                            run_id=run.run_id,
+                            round_index=round_idx,
+                            title=dt["title"],
+                            instruction=dt["instruction"],
+                            assignee_member_id=assignee["member_id"],
+                            assignee_name=assignee["display_name"],
+                            created_by_member_id=lead["member_id"],
+                        )
+                        subtask_records.append({
+                            "index": idx,
+                            "task_id": task_row["task_id"],
+                            "assignee_member_id": assignee["member_id"],
+                            "assignee_name": assignee["display_name"],
+                            "title": dt["title"],
+                            "instruction": dt["instruction"],
+                            "status": "pending",
+                            "result_text": "",
+                            "error_text": "",
+                        })
+                        created_tasks.append((idx, assignee, task_row))
+
+                    workers_cp = {
+                        "kind": "dev",
+                        "round_index": round_idx,
+                        "stage": "workers",
+                        "parallel": parallel,
+                        "subtasks": subtask_records,
+                    }
+                    if mid:
+                        db.update_group_mission(mid, {"checkpoint": workers_cp})
+
+                    # If Lead's own call exhausted post-call window budget, pause before dispatching workers!
+                    if lead_res.get("post_budget_paused"):
+                        self._pause_mission_for_budget(
+                            group,
+                            run,
+                            str(lead_res.get("pause_kind") or "paused_budget"),
+                            str(lead_res.get("pause_reason") or "任务预算已耗尽"),
+                            checkpoint=workers_cp,
+                        )
+                        return
+
+                if not created_tasks:
+                    continue
 
                 run.set_status(
                     "workers_running",
-                    [a["display_name"] for a, _ in created_tasks],
+                    [a["display_name"] for _, a, _ in created_tasks],
                     round_idx,
                 )
 
-                def _exec_one_worker(assignee_item: Dict[str, Any], task_item: Dict[str, Any]) -> None:
+                worker_lock = threading.Lock()
+                worker_outcomes: Dict[str, Any] = {
+                    "budget_pause": None,  # (pause_kind, pause_reason)
+                    "quota_hit": None,     # (member, err_text)
+                }
+
+                def _exec_one_worker(st_idx: int, assignee_item: Dict[str, Any], task_item: Dict[str, Any]) -> None:
                     if run.cancel_event.is_set():
                         db.update_group_task(task_item["task_id"], "cancelled")
+                        with worker_lock:
+                            subtask_records[st_idx]["status"] = "cancelled"
                         return
                     db.update_group_task(task_item["task_id"], "running")
-                    w_res = self._invoke_member_with_memory(
-                        group,
-                        assignee_item,
-                        lambda mc, _a=assignee_item, _t=task_item: self._build_worker_prompt(group, lead, _a, _t, mc),
-                        f"{task_item['title']} {task_item['instruction']}",
-                        run,
+                    sub_diff = assess_task_difficulty(
+                        user_text,
+                        subtask_title=str(task_item.get("title") or ""),
+                        subtask_instruction=str(task_item.get("instruction") or ""),
+                        work_mode="dev",
+                        role="worker",
                     )
+                    prev_diff = getattr(self._tls, "difficulty_override", None)
+                    self._tls.difficulty_override = sub_diff
+                    try:
+                        w_res = self._invoke_member_with_memory(
+                            group,
+                            assignee_item,
+                            lambda mc, _a=assignee_item, _t=task_item: self._build_worker_prompt(
+                                group, lead, _a, _t, mc, parent_user_text=user_text, source_message_id=source_msg_id
+                            ),
+                            f"{task_item['title']} {task_item['instruction']}",
+                            run,
+                        )
+                    finally:
+                        self._tls.difficulty_override = prev_diff
+
                     if run.cancel_event.is_set():
                         db.update_group_task(task_item["task_id"], "cancelled")
+                        with worker_lock:
+                            subtask_records[st_idx]["status"] = "cancelled"
                         return
+
+                    if w_res.get("budget_paused"):
+                        err_txt = str(w_res.get("error") or "任务预算已耗尽")
+                        pk = str(w_res.get("pause_kind") or "paused_budget")
+                        db.update_group_task(task_item["task_id"], "pending", error_text=err_txt)
+                        with worker_lock:
+                            subtask_records[st_idx]["status"] = pk
+                            subtask_records[st_idx]["error_text"] = err_txt
+                            if worker_outcomes["budget_pause"] is None:
+                                worker_outcomes["budget_pause"] = (pk, err_txt)
+                        return
+
                     if w_res.get("ok"):
                         db.update_group_task(task_item["task_id"], "done", result_text=w_res.get("text") or "")
+                        with worker_lock:
+                            subtask_records[st_idx]["status"] = "done"
+                            subtask_records[st_idx]["result_text"] = str(w_res.get("text") or "")[:1200]
+                            subtask_records[st_idx]["error_text"] = ""
+                            if w_res.get("post_budget_paused") and worker_outcomes["budget_pause"] is None:
+                                worker_outcomes["budget_pause"] = (
+                                    str(w_res.get("pause_kind") or "paused_budget"),
+                                    str(w_res.get("pause_reason") or "任务预算已耗尽"),
+                                )
                     else:
-                        db.update_group_task(task_item["task_id"], "failed", error_text=w_res.get("error") or "执行失败")
+                        err_txt = str(w_res.get("error") or "执行失败")
+                        is_q = classify_agent_error(err_txt) == "quota_exhausted"
+                        db.update_group_task(
+                            task_item["task_id"],
+                            "pending" if is_q else "failed",
+                            error_text=err_txt,
+                        )
+                        with worker_lock:
+                            subtask_records[st_idx]["status"] = "paused_quota" if is_q else "failed"
+                            subtask_records[st_idx]["error_text"] = err_txt
+                            if is_q and worker_outcomes["quota_hit"] is None:
+                                worker_outcomes["quota_hit"] = (assignee_item, err_txt)
+                            if w_res.get("post_budget_paused") and worker_outcomes["budget_pause"] is None:
+                                worker_outcomes["budget_pause"] = (
+                                    str(w_res.get("pause_kind") or "paused_budget"),
+                                    str(w_res.get("pause_reason") or "任务预算已耗尽"),
+                                )
                     self._record_agent_reply(
                         group_id,
                         run.run_id,
                         assignee_item,
                         w_res,
-                        extra_meta={"task_id": task_item["task_id"], "task_title": task_item["title"], "round_index": round_idx},
+                        extra_meta={
+                            "task_id": task_item["task_id"],
+                            "task_title": task_item["title"],
+                            "round_index": round_idx,
+                            "mission_id": mid,
+                        },
                     )
 
                 if parallel and len(created_tasks) > 1:
                     with ThreadPoolExecutor(max_workers=min(4, len(created_tasks))) as pool:
-                        futs = [pool.submit(_exec_one_worker, a, t) for a, t in created_tasks]
+                        futs = [pool.submit(_exec_one_worker, idx, a, t) for idx, a, t in created_tasks]
                         for fut in as_completed(futs):
                             try:
                                 fut.result()
                             except Exception:
                                 pass
                 else:
-                    for a, t in created_tasks:
-                        _exec_one_worker(a, t)
+                    for idx, a, t in created_tasks:
+                        _exec_one_worker(idx, a, t)
+                        if worker_outcomes["budget_pause"] is not None or worker_outcomes["quota_hit"] is not None:
+                            break
+
+                for st in subtask_records:
+                    if st.get("status") == "done" and not any(x.get("task_id") == st.get("task_id") for x in completed_subtasks_history):
+                        completed_subtasks_history.append({
+                            "task_id": st.get("task_id", ""),
+                            "title": st.get("title", ""),
+                            "assignee_name": st.get("assignee_name", ""),
+                            "result_text": str(st.get("result_text") or "")[:600],
+                        })
+
+                workers_cp_after = {
+                    "kind": "dev",
+                    "round_index": round_idx,
+                    "stage": "workers",
+                    "parallel": parallel,
+                    "subtasks": subtask_records,
+                    "completed_subtasks": list(completed_subtasks_history[-12:]),
+                }
+                if worker_outcomes["budget_pause"] is not None:
+                    pk, pr = worker_outcomes["budget_pause"]
+                    # If all subtasks actually completed and only post-call budget tripped before Lead review,
+                    # persist checkpoint at next Lead review so top-up resumes directly at Lead review!
+                    all_subs_done = all(st.get("status") == "done" for st in subtask_records)
+                    next_cp = (
+                        {
+                            "kind": "dev",
+                            "round_index": round_idx + 1,
+                            "stage": "lead",
+                            "completed_subtasks": list(completed_subtasks_history[-12:]),
+                        }
+                        if all_subs_done and round_idx < max_rounds
+                        else workers_cp_after
+                    )
+                    self._pause_mission_for_budget(group, run, pk, pr, checkpoint=next_cp)
+                    return
+
+                if worker_outcomes["quota_hit"] is not None:
+                    q_member, q_err = worker_outcomes["quota_hit"]
+                    self._maybe_schedule_quota_wakeup(
+                        group,
+                        q_member,
+                        q_err,
+                        run,
+                        mode="dev",
+                        user_text=user_text,
+                        step_key=f"dev:r{round_idx}:workers",
+                        checkpoint=workers_cp_after,
+                    )
+                    return
+
+                if mid:
+                    db.update_group_mission(mid, {
+                        "checkpoint": self._attach_unconsumed_followups_to_checkpoint(mid, run, {
+                            "kind": "dev",
+                            "round_index": round_idx + 1,
+                            "stage": "lead",
+                            "completed_subtasks": list(completed_subtasks_history[-12:]),
+                        }),
+                    })
+            completed_cleanly = True
         except Exception as exc:
             db.add_group_message(
                 group_id,
@@ -3899,30 +5673,91 @@ class GroupChatService:
                 f"群聊编排遇到异常：{type(exc).__name__}: {exc}",
                 run_id=run.run_id,
             )
+            if mid:
+                try:
+                    db.update_group_mission(mid, {"status": "failed", "pause_reason": f"{type(exc).__name__}: {exc}"})
+                except Exception:
+                    pass
         finally:
-            leftover_followups = run.pop_followups() if not run.cancel_event.is_set() else []
+            leftover_followups = run.peek_followups() if not run.cancel_event.is_set() else []
+            followup_resume_mid = ""
             with self._lock:
                 if self._active_runs.get(group_id) is run:
                     self._active_runs.pop(group_id, None)
-                if leftover_followups:
-                    merged_text = "\n\n".join(leftover_followups)
-                    q_list = self._queued_messages.setdefault(group_id, [])
-                    q_list.insert(0, {
-                        "queue_id": new_id("gq"),
-                        "content": merged_text,
-                        "target_member_id": target_member_id or "",
-                        "attachments": [],
-                        "mode": mode,
-                        "council_rounds": council_rounds,
-                        "max_steps": max_steps,
-                        "budget_minutes": budget_minutes,
-                        "created_at": now_iso(),
-                    })
                 has_queued = bool(self._queued_messages.get(group_id))
             try:
                 db.update_group(group_id, {"status": "idle"})
             except Exception:
                 pass
+            if mid:
+                try:
+                    m_cur = db.get_group_mission(mid)
+                    if run.cancel_event.is_set():
+                        if m_cur and m_cur.get("status") not in ("cancelled", "completed"):
+                            db.cancel_group_mission(mid, "协作已停止")
+                    elif (run.quota_paused or run.budget_paused) and leftover_followups:
+                        # Ensure any late interject arriving right before pause is persisted alongside the pause checkpoint!
+                        merged_cp = self._attach_unconsumed_followups_to_checkpoint(mid, run, None)
+                        db.update_group_mission(mid, {"checkpoint": merged_cp})
+                    elif leftover_followups and not run.quota_paused and not run.budget_paused and not run.failed:
+                        # Plain interject arrived right before run finished -> MUST inherit THIS mission_id & budget!
+                        # NEVER spawn a new unlimited mission!
+                        fu_cp = {
+                            "kind": "followup",
+                            "pending_followups": list(leftover_followups),
+                            "target_member_id": target_member_id or "",
+                            "mode": mode,
+                        }
+                        if m_cur:
+                            mc = m_cur.get("max_calls")
+                            used_c = int(m_cur.get("calls_used") or 0)
+                            win_states = list((m_cur.get("budget_state") or {}).get("windows", {}).values())
+                            win_exhausted = any(
+                                w.get("status") == "exhausted"
+                                or (float(w.get("max_pct_points") or 0) > 0 and float(w.get("used_pct_points") or 0) >= float(w.get("max_pct_points") or 0) - 1e-6)
+                                for w in win_states
+                            )
+                            win_untrack = any(w.get("status") == "untrackable" for w in win_states)
+                            if (mc is not None and used_c >= int(mc)) or win_exhausted or win_untrack:
+                                pk = "paused_untrackable" if (win_untrack and not win_exhausted) else "paused_budget"
+                                pr = (
+                                    f"任务预算已耗尽（调用 {used_c}/{mc} 次），插话内容已保留，请手动追加预算后继续。"
+                                    if (mc is not None and used_c >= int(mc))
+                                    else "任务窗口预算已达上限或无法续算，插话内容已保留，请手动追加/确认基线后继续。"
+                                )
+                                grp_live = db.get_group(group_id) or {"group_id": group_id}
+                                self._pause_mission_for_budget(grp_live, run, pk, pr, checkpoint=fu_cp)
+                            else:
+                                db.update_group_mission(mid, {
+                                    "status": "paused_ready",
+                                    "checkpoint": fu_cp,
+                                    "pause_kind": "",
+                                    "pause_reason": "",
+                                })
+                                followup_resume_mid = mid
+                    elif completed_cleanly and not run.quota_paused and not run.budget_paused and not run.failed:
+                        if m_cur and m_cur.get("status") not in ("cancelled", "completed"):
+                            # Mark completed while PRESERVING actual calls_used & budget_state (no replay on top-up!)
+                            db.update_group_mission(mid, {
+                                "status": "completed",
+                                "pause_kind": "",
+                                "pause_reason": "",
+                                "calls_reserved": 0,
+                            })
+                            db.invalidate_quota_wakeups(group_id=group_id, mission_id=mid, reason="mission_completed")
+                    elif not run.quota_paused and not run.budget_paused:
+                        # Non-quota, non-budget terminal failure (e.g., auth_error / probe_error / transient error)
+                        if m_cur and m_cur.get("status") not in ("cancelled", "completed", "paused_budget", "paused_untrackable", "paused_quota", "paused_blocked"):
+                            err_msg = run.failure_reason or "协作执行失败"
+                            db.update_group_mission(mid, {
+                                "status": "failed",
+                                "pause_kind": classify_agent_error(err_msg),
+                                "pause_reason": err_msg[:300],
+                                "calls_reserved": 0,
+                            })
+                            db.invalidate_quota_wakeups(group_id=group_id, mission_id=mid, reason="mission_failed")
+                except Exception:
+                    pass
             if not run.cancel_event.is_set():
                 try:
                     grp = db.get_group(group_id) or {}
@@ -3930,18 +5765,35 @@ class GroupChatService:
                     elapsed = max(1, int(time.time() - run.started_at))
                     dur = f"{elapsed // 60}分{elapsed % 60}秒" if elapsed >= 60 else f"{elapsed}秒"
                     mode_lbl = {"council": "参谋讨论", "goal": "持久推进"}.get(mode, "任务协作")
-                    msgs = db.list_group_messages(group_id, limit=12)
-                    latest = next(
-                        (m for m in reversed(msgs) if m.get("run_id") == run.run_id and m.get("sender_type") != "user"),
-                        None,
-                    )
-                    snippet = str((latest or {}).get("content") or "任务已结束，请打开 EDCA 查看详细报告。").strip()
-                    snippet = re.sub(r"\s+", " ", snippet)[:140]
-                    if not has_queued:
+                    if run.budget_paused:
+                        _notify_windows_toast(
+                            f"EDCA · {gname} 任务预算已暂停（{dur}）",
+                            (run.pause_reason or "已达到用户设定的任务预算上限")[:140],
+                        )
+                    elif run.quota_paused or followup_resume_mid:
+                        pass
+                    elif run.failed or not completed_cleanly:
+                        _notify_windows_toast(
+                            f"EDCA · {gname} {mode_lbl}失败（{dur}）",
+                            (run.failure_reason or "任务执行失败，请查看详情。")[:140],
+                        )
+                    elif not has_queued:
+                        msgs = db.list_group_messages(group_id, limit=12)
+                        latest = next(
+                            (m for m in reversed(msgs) if m.get("run_id") == run.run_id and m.get("sender_type") != "user"),
+                            None,
+                        )
+                        snippet = str((latest or {}).get("content") or "任务已结束，请打开 EDCA 查看详细报告。").strip()
+                        snippet = re.sub(r"\s+", " ", snippet)[:140]
                         _notify_windows_toast(f"EDCA · {gname} {mode_lbl}完成（{dur}）", snippet)
                 except Exception:
                     pass
-                if has_queued and not run.quota_paused:
+                if followup_resume_mid:
+                    threading.Thread(
+                        target=lambda: self.resume_mission(group_id, followup_resume_mid, trigger="followup"),
+                        daemon=True,
+                    ).start()
+                elif has_queued and not run.quota_paused and not run.budget_paused:
                     threading.Thread(target=self._dispatch_next_queued_if_any, args=(group_id,), daemon=True).start()
 
     def _resolve_member(self, members: List[Dict[str, Any]], token: str) -> Optional[Dict[str, Any]]:
@@ -4169,11 +6021,20 @@ class GroupChatService:
             self._tls.memory_bundle = prev_bundle
             self._tls.delivery_already_recorded = prev_dlv
 
-    def _format_recent_messages(self, group_id: str, limit: int = 18) -> str:
+    def _format_recent_messages(
+        self,
+        group_id: str,
+        limit: int = 18,
+        *,
+        skip_message_id: str = "",
+    ) -> str:
         msgs = self.app.active_db.list_group_messages(group_id, limit=200)[-limit:]
         lines = []
         for m in msgs:
             badge = f"[{m['role_badge']}]" if m.get("role_badge") else ""
+            if skip_message_id and m.get("message_id") == skip_message_id:
+                lines.append(f"【{m['sender_name']}{badge}】\n（见上方【本任务完整原始需求】）")
+                continue
             body = (m.get("content") or "").strip()
             if len(body) > 1200:
                 body = body[:1200] + "\n…（已截断）"
@@ -4193,8 +6054,12 @@ class GroupChatService:
         memory_context: str,
         round_idx: int,
         max_rounds: int,
+        *,
+        user_text: str = "",
+        source_message_id: str = "",
+        completed_subtasks: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
-        history = self._format_recent_messages(group["group_id"])
+        history = self._format_recent_messages(group["group_id"], skip_message_id=source_message_id)
         worker_lines = "\n".join(
             f"- member_id=`{w['member_id']}` | 名称={w['display_name']} | 软件={w['agent_type']} | 职责={w.get('specialty') or '通用协作成员'}"
             for w in workers
@@ -4210,16 +6075,30 @@ class GroupChatService:
             if can_dispatch
             else "当前为本轮最终汇总阶段，请直接整合结果并向用户清晰交付，不要再派发新子任务。"
         )
+        task_block = (
+            f"\n【本任务完整原始需求（以本段为准，不要把下方群聊背景中的其他任务当成本次工作指令）】\n{user_text.strip()}\n"
+            if (user_text or "").strip()
+            else ""
+        )
+        subtasks_block = ""
+        if completed_subtasks:
+            sub_lines = [
+                f"- [{st.get('assignee_name') or '子Agent'}] {st.get('title') or '子任务'}：{str(st.get('result_text') or '')[:500]}"
+                for st in completed_subtasks
+            ]
+            subtasks_block = "\n【本任务已完成子任务产出（无需重复派发已完成步骤）】\n" + "\n".join(sub_lines) + "\n"
         return (
             f"你正在参加 EDCA 多 Agent 协作群聊「{group['name']}」。\n"
             f"你的身份：**主 Agent（统筹与验收）** | 名称：{lead['display_name']} | 职责：{lead.get('specialty') or '任务拆解、分工协调、代码审查与最终汇总'}\n"
             f"{self._access_hint(group)}\n"
             f"当前协作轮次：第 {round_idx}/{max_rounds} 轮。\n"
             f"\n【群内可用的子 Agent】\n{worker_lines}\n"
-            f"{mem_block}\n"
-            f"【近期群聊记录】\n{history}\n\n"
+            f"{mem_block}"
+            f"{task_block}"
+            f"{subtasks_block}\n"
+            f"【近期群聊背景参考（仅作上下文参考，勿将其他任务消息误认为本任务新指令）】\n{history}\n\n"
             f"【主 Agent 协作要求】\n"
-            f"1. 结合你本会话已有的上下文和上述群聊记录推进任务。\n"
+            f"1. 严格围绕上方【本任务完整原始需求】及本任务进展推进，不受群内其他无关对话干扰。\n"
             f"2. 如果需要读写代码，注意避免同时把同一个文件派发给多个子 Agent 并行修改。\n"
             f"3. {dispatch_rule}"
         )
@@ -4231,15 +6110,23 @@ class GroupChatService:
         worker: Dict[str, Any],
         task: Dict[str, Any],
         memory_context: str,
+        *,
+        parent_user_text: str = "",
+        source_message_id: str = "",
     ) -> str:
-        history = self._format_recent_messages(group["group_id"], limit=10)
+        history = self._format_recent_messages(group["group_id"], limit=10, skip_message_id=source_message_id)
         mem_block = self._memory_block_for_prompt(memory_context)
+        att_section = ""
+        if parent_user_text and "[本条消息附带本地文件/图片" in parent_user_text:
+            att_idx = parent_user_text.index("[本条消息附带本地文件/图片")
+            att_section = f"\n【本任务原始附件说明】\n{parent_user_text[att_idx:].strip()}\n"
         return (
             f"你正在参加 EDCA 多 Agent 协作群聊「{group['name']}」。\n"
             f"你的身份：**子 Agent** | 名称：{worker['display_name']} | 职责：{worker.get('specialty') or '专项执行'}\n"
             f"{self._access_hint(group)}\n"
-            f"{mem_block}\n"
-            f"【近期群聊摘要】\n{history}\n\n"
+            f"{mem_block}"
+            f"{att_section}\n"
+            f"【近期群聊背景参考】\n{history}\n\n"
             f"【主 Agent（{lead['display_name']}）派发给你的子任务】\n"
             f"任务标题：{task['title']}\n"
             f"具体指令：\n{task['instruction']}\n\n"
@@ -4253,8 +6140,10 @@ class GroupChatService:
         all_members: List[Dict[str, Any]],
         memory_context: str,
         user_text: str,
+        *,
+        source_message_id: str = "",
     ) -> str:
-        history = self._format_recent_messages(group["group_id"], limit=14)
+        history = self._format_recent_messages(group["group_id"], limit=14, skip_message_id=source_message_id)
         role_label = "主 Agent" if member.get("role") == "lead" else "子 Agent"
         mem_block = self._memory_block_for_prompt(memory_context)
         return (
@@ -4262,8 +6151,8 @@ class GroupChatService:
             f"你的身份：{role_label} | 名称：{member['display_name']} | 职责：{member.get('specialty') or '协作成员'}\n"
             f"{self._access_hint(group)}\n"
             f"{mem_block}\n"
-            f"【近期群聊记录】\n{history}\n\n"
-            f"用户刚刚在群里直接 @ 了你，请结合你当前会话上下文直接回应：\n{user_text}"
+            f"【近期群聊背景参考（仅作上下文参考，请聚焦下方本任务完整要求）】\n{history}\n\n"
+            f"【本任务完整原始需求】\n用户刚刚在群里直接 @ 了你，请结合你当前会话上下文直接回应：\n{user_text}"
         )
 
     def _record_agent_reply(
@@ -4276,12 +6165,16 @@ class GroupChatService:
     ) -> None:
         role_badge = "主 Agent" if member.get("role") == "lead" else "子 Agent"
         content = (res.get("text") or "").strip() if res.get("ok") else f"⚠️ 调用失败：{res.get('error') or '未知错误'}"
-        meta = {
+        meta: Dict[str, Any] = {
             "ok": bool(res.get("ok")),
             "session_id": res.get("session_id") or member.get("session_id") or "",
             "elapsed_ms": res.get("elapsed_ms", 0),
             **(extra_meta or {}),
         }
+        if res.get("effort_info"):
+            meta["effort"] = res["effort_info"]
+        if res.get("mission_id") and "mission_id" not in meta:
+            meta["mission_id"] = res["mission_id"]
         self.app.active_db.add_group_message(
             group_id=group_id,
             sender_type="agent",
@@ -4360,6 +6253,49 @@ class GroupChatService:
             return {"ok": False, "reason": "session_excluded_or_deleted", "delivery_recorded": False, "memory_retrieved": False}
         return {"ok": True, "reason": "ok", "delivery_recorded": False, "memory_retrieved": False}
 
+    def _resolve_call_effort(
+        self,
+        member: Dict[str, Any],
+        policy: Dict[str, Any],
+        mission: Optional[Dict[str, Any]],
+        difficulty_override: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        atype = str(member.get("agent_type") or "").strip().lower()
+        model_ov = str(member.get("model_override") or "")
+        effort_mode = str((mission or {}).get("effort_mode") or "follow_group")
+        manual_effort = str((mission or {}).get("manual_effort") or "")
+        difficulty = difficulty_override if isinstance(difficulty_override, dict) else ((mission or {}).get("difficulty") or {})
+        _, member_manual = parse_member_model_and_effort(atype, model_ov)
+        needs_effort = (
+            (effort_mode == "manual" and bool(normalize_effort_value(manual_effort)))
+            or effort_mode == "auto"
+            or bool(member_manual)
+            or bool(policy.get("auto_effort_enabled", False))
+        )
+        if not needs_effort:
+            return resolve_reasoning_effort(
+                agent_type=atype,
+                member_model_override=model_ov,
+                group_policy=policy,
+                message_effort_mode=effort_mode,
+                message_manual_effort=manual_effort,
+                difficulty=difficulty,
+                supports_effort=True,
+                supported_efforts=None,
+            )
+        cap = self._get_effort_capability(atype, model_ov)
+        return resolve_reasoning_effort(
+            agent_type=atype,
+            member_model_override=model_ov,
+            group_policy=policy,
+            message_effort_mode=effort_mode,
+            message_manual_effort=manual_effort,
+            difficulty=difficulty,
+            supports_effort=bool(cap.get("supported")),
+            supported_efforts=cap.get("efforts") if cap.get("supported") else [],
+            capability_note=str(cap.get("note") or ""),
+        )
+
     def _invoke_member(
         self,
         group: Dict[str, Any],
@@ -4370,9 +6306,69 @@ class GroupChatService:
     ) -> Dict[str, Any]:
         _memory_bundle = getattr(self._tls, "memory_bundle", None)
         _delivery_already_recorded = bool(getattr(self._tls, "delivery_already_recorded", False))
+        _difficulty_override = getattr(self._tls, "difficulty_override", None)
         # Consume once so nested/unrelated calls on this thread do not inherit the bundle.
         self._tls.memory_bundle = None
         self._tls.delivery_already_recorded = False
+        deadline = time.monotonic() + (timeout_sec if timeout_sec is not None else 60)
+        started = time.monotonic()
+        for delay in (0, 0.45, 1.35):
+            remaining = deadline - time.monotonic()
+            if delay:
+                if remaining <= delay:
+                    break
+                run.add_log("Codex 会话仍被占用，等待释放后重试。")
+                if run.cancel_event.wait(delay):
+                    return {**res, "cancelled": True, "error": "已取消"}
+            res = self._invoke_member_once(
+                group, member, prompt, run,
+                timeout_sec=(max(0.01, deadline-time.monotonic()) if timeout_sec is not None else None),
+                memory_bundle=_memory_bundle,
+                delivery_already_recorded=_delivery_already_recorded,
+                difficulty_override=_difficulty_override,
+            )
+            if not res.pop("_writer_busy", False):
+                break
+            _delivery_already_recorded = bool(res.get("delivery_recorded") or _delivery_already_recorded)
+        res["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+        # Auto-fallback: if Codex rejected 'minimal', retry once with 'low' (after releasing locks & settling first attempt)
+        if (
+            res.get("_retry_codex_low_effort")
+            and not getattr(run, "_retried_low_effort", False)
+            and not res.get("budget_paused")
+            and not res.get("post_budget_paused")
+        ):
+            setattr(run, "_retried_low_effort", True)
+            base_m, _ = _parse_codex_model_and_effort(str(member.get("model_override") or ""))
+            patched_member = {**member, "model_override": f"{base_m}@low" if base_m else "@low"}
+            return self._invoke_member_once(
+                group,
+                patched_member,
+                prompt,
+                run,
+                timeout_sec=timeout_sec,
+                memory_bundle=_memory_bundle,
+                delivery_already_recorded=bool(res.get("delivery_recorded") or _delivery_already_recorded),
+                difficulty_override=_difficulty_override,
+                force_effort_override="low",
+            )
+        res.pop("_retry_codex_low_effort", None)
+        return res
+
+    def _invoke_member_once(
+        self,
+        group: Dict[str, Any],
+        member: Dict[str, Any],
+        prompt: str,
+        run: _ActiveRun,
+        *,
+        timeout_sec: Optional[int] = None,
+        memory_bundle: Optional[Dict[str, Any]] = None,
+        delivery_already_recorded: bool = False,
+        difficulty_override: Optional[Dict[str, Any]] = None,
+        force_effort_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        db = self.app.active_db
         t0 = time.monotonic()
         atype = member["agent_type"]
         sid = (member.get("session_id") or "").strip()
@@ -4381,14 +6377,26 @@ class GroupChatService:
         if timeout_sec is None:
             timeout_sec = max(1200, min(43200, int(policy.get("agent_timeout_minutes") or 240) * 60))
         watchdog_sec = max(60, min(7200, int(policy.get("watchdog_check_minutes") or 20) * 60))
-        mem_retrieved = bool(_memory_bundle and _memory_bundle.get("retrieved"))
+        mem_retrieved = bool(memory_bundle and memory_bundle.get("retrieved"))
 
-        # Inject any mid-run user follow-up notes and compact digest / policy notes
+        mid = str(run.mission_id or "").strip()
+        mission = db.get_group_mission(mid) if mid else None
+        effort_info = self._resolve_call_effort(member, policy, mission, difficulty_override)
+        if force_effort_override is not None:
+            effort_info = {
+                **effort_info,
+                "effective_effort": force_effort_override,
+                "fallback_applied": True,
+                "fallback_reason": "Codex 拒绝 minimal 档位，已自动降级为 low 重试",
+            }
+        run.current_effort = effort_info
+
+        # Non-destructively peek pending followups; ONLY acknowledge/remove after the call succeeds!
         extra_notes: List[str] = []
-        followups = run.pop_followups()
-        if followups:
-            run.add_log(f"已向「{member['display_name']}」注入 {len(followups)} 条用户追加要求")
-            extra_notes.append("[用户在协作过程中追加的新问题/要求，请优先一并回应与落实]\n" + "\n\n".join(followups))
+        injected_followups = run.peek_followups()
+        if injected_followups:
+            run.add_log(f"已向「{member['display_name']}」注入 {len(injected_followups)} 条用户追加要求")
+            extra_notes.append("[用户在协作过程中追加的新问题/要求，请优先一并回应与落实]\n" + "\n\n".join(injected_followups))
         digest = str((policy.get("member_digests") or {}).get(member.get("member_id") or "") or "").strip()
         if digest and not sid:
             extra_notes.append("[压缩后的历史交接摘要]\n" + digest)
@@ -4401,7 +6409,12 @@ class GroupChatService:
         if extra_notes:
             prompt = prompt + "\n\n" + "\n\n".join(extra_notes)
 
-        run.add_log(f"调用 {member['display_name']}")
+        eff_log_suffix = ""
+        if effort_info.get("effective_effort"):
+            eff_log_suffix = f"（思考强度：{effort_info['effective_effort']} · {effort_info.get('source')}）"
+        elif effort_info.get("fallback_applied") and effort_info.get("fallback_reason"):
+            eff_log_suffix = f"（{effort_info['fallback_reason']}）"
+        run.add_log(f"调用 {member['display_name']}{eff_log_suffix}")
 
         def _cancelled_res(reason: str) -> Dict[str, Any]:
             return {
@@ -4413,237 +6426,445 @@ class GroupChatService:
                 "memory_cancelled": mem_retrieved,
                 "dispatched_to_executor": False,
                 "delivery_recorded": False,
+                "effort_info": effort_info,
+                "mission_id": mid,
                 "elapsed_ms": 0,
             }
 
-        if self._custom_executor is not None:
-            ver = self._verify_memory_before_send(
-                group,
-                member,
-                prompt,
-                _memory_bundle,
-                record_delivery=bool(mem_retrieved and not _delivery_already_recorded),
-            )
-            if not ver.get("ok"):
-                return _cancelled_res(str(ver.get("reason") or "memory_recheck_failed"))
-            dlv_done = bool(ver.get("delivery_recorded") or _delivery_already_recorded)
-            res = self._custom_executor(group=group, member=member, prompt=prompt, run=run)
-            new_sid = (res.get("session_id") or "").strip()
-            if new_sid and new_sid != sid:
-                self.app.active_db.update_group_member(member["member_id"], {"session_id": new_sid})
-                member["session_id"] = new_sid
-            res.setdefault("elapsed_ms", int((time.monotonic() - t0) * 1000))
-            res.setdefault("memory_retrieved", mem_retrieved)
-            res.setdefault("memory_cancelled", False)
-            res.setdefault("dispatched_to_executor", True)
-            res.setdefault("delivery_recorded", dlv_done)
-            return res
-
-        # Fast non-recording pre-check before building argv / waiting on sess_lock
-        pre_ver = self._verify_memory_before_send(group, member, prompt, _memory_bundle, record_delivery=False)
-        if not pre_ver.get("ok"):
-            return _cancelled_res(str(pre_ver.get("reason") or "memory_recheck_failed"))
-
-        if not Path(cwd).is_dir():
-            return {"ok": False, "error": f"工作目录不存在：{cwd}", "elapsed_ms": 0}
-
-        agent_info = self._resolve_agent_info_fast(atype)
-        access_mode = str(group.get("access_mode") or "workspace_write")
-        member_label = re.sub(r"[\r\n\t]+", " ", str(member.get("display_name") or atype)).strip()[:40] or atype
-
-        dsh_patch_path: Optional[str] = None
-        dsh_extra_env: Optional[Dict[str, str]] = None
-        if atype == "dsh":
-            _, dsh_extra_env = _resolve_dsh_command(agent_info)
-            dsh_patch_path = _create_dsh_headless_patch(str(member.get("model_override") or ""))
-
-        argv, stdin_bytes, err = build_group_agent_argv(
-            agent_type=atype,
-            agent_info=agent_info,
-            prompt=prompt,
-            cwd=cwd,
-            access_mode=access_mode,
-            session_id=sid or None,
-            model_override=str(member.get("model_override") or ""),
-            dsh_patch_path=dsh_patch_path,
-            extra_workspaces=policy.get("extra_workspaces") or [],
+        # Determine if this call is subject to a window-percentage budget on its pool
+        budget_spec = (mission or {}).get("budget_spec") or {}
+        applicable_wb = (
+            matching_window_budgets_for_call(budget_spec, atype, str(member.get("model_override") or ""))
+            if mission and budget_spec.get("enabled")
+            else []
         )
-        if err or not argv:
-            if dsh_patch_path:
-                try:
-                    os.remove(dsh_patch_path)
-                except Exception:
-                    pass
-            return {"ok": False, "error": err or "无法构建启动命令", "elapsed_ms": 0}
+        pool_lock: Optional[threading.Lock] = None
+        if applicable_wb:
+            pool_id = resolve_agent_quota_pool(atype, str(member.get("model_override") or ""))
+            pool_lock = self._get_budget_pool_lock(atype, pool_id)
+            pool_lock.acquire()
 
-        # Serialize calls targeting the same local session_id (and write-mode/same-member ephemeral calls)
-        dlv_done = _delivery_already_recorded
-        sess_lock = self._get_session_lock(
-            atype,
-            sid,
-            member_id=str(member.get("member_id") or ""),
-            access_mode=access_mode,
-        )
-        lock_wait_t0 = time.monotonic()
-        prep_ms = int((lock_wait_t0 - t0) * 1000)
+        call_reserved = False
+        call_launched = False
+        settle_done = False
+        post_pause: Optional[Tuple[str, str]] = None
         try:
-            acquired = self._acquire_session_lock(sess_lock, run)
-            lock_wait_ms = int((time.monotonic() - lock_wait_t0) * 1000)
-            if not acquired:
-                run.add_log(
-                    f"阶段耗时({member_label}): 准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms（已取消）"
-                )
-                return {
-                    "ok": False,
-                    "cancelled": True,
-                    "error": "已取消",
-                    "memory_retrieved": mem_retrieved,
-                    "memory_cancelled": mem_retrieved,
-                    "dispatched_to_executor": False,
-                    "delivery_recorded": False,
-                    "elapsed_ms": 0,
-                }
-            try:
-                if run.cancel_event.is_set():
-                    run.add_log(
-                        f"阶段耗时({member_label}): 准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms（已取消）"
+            if mid and mission is not None:
+                # Re-check window budget inside per-pool lock (serializes overlapping deductions!)
+                if applicable_wb:
+                    live_m = db.get_group_mission(mid) or mission
+                    if live_m.get("status") in ("paused_budget", "paused_untrackable"):
+                        return {
+                            "ok": False,
+                            "budget_paused": True,
+                            "pause_kind": str(live_m.get("status")),
+                            "error": str(live_m.get("pause_reason") or "任务预算已耗尽"),
+                            "effort_info": effort_info,
+                            "mission_id": mid,
+                            "launched": False,
+                            "elapsed_ms": 0,
+                        }
+                    if live_m.get("status") in ("cancelled", "completed"):
+                        return _cancelled_res(str(live_m.get("status")))
+                    q_pre = self._get_live_quota_for_agent(atype, refresh=True)
+                    wb_pre = evaluate_window_budget_with_quota(
+                        budget_spec=live_m.get("budget_spec") or budget_spec,
+                        budget_state=live_m.get("budget_state") or {},
+                        agent_type=atype,
+                        model_override=str(member.get("model_override") or ""),
+                        quota_info=q_pre,
+                        now=self._now(),
+                        phase="pre",
                     )
-                    return {"ok": False, "cancelled": True, "error": "已取消", "memory_retrieved": mem_retrieved, "memory_cancelled": mem_retrieved, "dispatched_to_executor": False, "delivery_recorded": False, "elapsed_ms": 0}
-                ver_lock = self._verify_memory_before_send(
+                    db.update_group_mission(mid, {"budget_state": wb_pre["budget_state"]})
+                    if not wb_pre["ok"]:
+                        pk = str(wb_pre["pause_kind"] or "paused_budget")
+                        pr = str(wb_pre["pause_reason"] or "任务预算已耗尽")
+                        db.update_group_mission(mid, {
+                            "status": pk,
+                            "pause_kind": "untrackable_quota" if pk == "paused_untrackable" else "budget_window",
+                            "pause_reason": pr,
+                        })
+                        db.invalidate_quota_wakeups(group_id=str(group.get("group_id") or ""), mission_id=mid, reason=pk)
+                        return {
+                            "ok": False,
+                            "budget_paused": True,
+                            "pause_kind": pk,
+                            "error": pr,
+                            "effort_info": effort_info,
+                            "mission_id": mid,
+                            "launched": False,
+                            "elapsed_ms": 0,
+                        }
+
+                # Atomically reserve call slot BEFORE real launch (strictly prevents concurrent hard-cap overspend!)
+                rsv = db.reserve_mission_call(mid)
+                if not rsv.get("ok"):
+                    if rsv.get("reason") == "task_budget_exhausted":
+                        return {
+                            "ok": False,
+                            "budget_paused": True,
+                            "pause_kind": "paused_budget",
+                            "error": str(rsv.get("message") or "任务调用次数上限已耗尽"),
+                            "effort_info": effort_info,
+                            "mission_id": mid,
+                            "launched": False,
+                            "elapsed_ms": 0,
+                        }
+                    return _cancelled_res(str(rsv.get("reason") or "mission_not_running"))
+                call_reserved = True
+
+            # Determine CLI effort override arg (`__default__` suppresses member @effort on fallback)
+            if effort_info.get("effective_effort"):
+                cli_effort_arg: Optional[str] = str(effort_info["effective_effort"])
+            elif effort_info.get("fallback_applied") or effort_info.get("source") == "default":
+                cli_effort_arg = "__default__"
+            else:
+                cli_effort_arg = None
+
+            if self._custom_executor is not None:
+                ver = self._verify_memory_before_send(
                     group,
                     member,
                     prompt,
-                    _memory_bundle,
-                    record_delivery=bool(mem_retrieved and not _delivery_already_recorded),
+                    memory_bundle,
+                    record_delivery=bool(mem_retrieved and not delivery_already_recorded),
                 )
-                if not ver_lock.get("ok"):
-                    run.add_log(
-                        f"阶段耗时({member_label}): 准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms（记忆复核已拦截）"
+                if not ver.get("ok"):
+                    return _cancelled_res(str(ver.get("reason") or "memory_recheck_failed"))
+                dlv_done = bool(ver.get("delivery_recorded") or delivery_already_recorded)
+                call_member = dict(member)
+                call_member["_resolved_effort"] = effort_info
+                call_member["_cli_effort_arg"] = cli_effort_arg
+                res = self._custom_executor(group=group, member=call_member, prompt=prompt, run=run)
+                if not isinstance(res, dict):
+                    res = {"ok": False, "error": "模拟执行器返回无效结果"}
+                if not res.get("pre_launch_failed"):
+                    call_launched = True
+                new_sid = (res.get("session_id") or "").strip()
+                if new_sid and new_sid != sid:
+                    db.update_group_member(member["member_id"], {"session_id": new_sid})
+                    member["session_id"] = new_sid
+                res.setdefault("elapsed_ms", int((time.monotonic() - t0) * 1000))
+                res.setdefault("memory_retrieved", mem_retrieved)
+                res.setdefault("memory_cancelled", False)
+                res.setdefault("dispatched_to_executor", call_launched)
+                res.setdefault("delivery_recorded", dlv_done)
+                res["effort_info"] = effort_info
+                res["mission_id"] = mid
+                res["launched"] = call_launched
+                if res.get("ok") and injected_followups:
+                    run.ack_followups(len(injected_followups))
+                    self._ack_mission_pending_followups(mid, injected_followups)
+                # Settle inside pool_lock so post-call window budget is accounted atomically
+                if call_reserved and not settle_done:
+                    settle_done = True
+                    post_pause = self._settle_call_with_window_budget(
+                        mid, atype, str(member.get("model_override") or ""), applicable_wb, launched=call_launched
                     )
-                    return _cancelled_res(str(ver_lock.get("reason") or "memory_recheck_failed"))
-                dlv_done = bool(ver_lock.get("delivery_recorded") or _delivery_already_recorded)
-                spawn_t0 = time.monotonic()
+                    if post_pause:
+                        res["post_budget_paused"] = True
+                        res["pause_kind"] = post_pause[0]
+                        res["pause_reason"] = post_pause[1]
+                return res
+
+            # Fast non-recording pre-check before building argv / waiting on sess_lock
+            pre_ver = self._verify_memory_before_send(group, member, prompt, memory_bundle, record_delivery=False)
+            if not pre_ver.get("ok"):
+                return _cancelled_res(str(pre_ver.get("reason") or "memory_recheck_failed"))
+
+            if not Path(cwd).is_dir():
+                return {"ok": False, "error": f"工作目录不存在：{cwd}", "effort_info": effort_info, "mission_id": mid, "launched": False, "elapsed_ms": 0}
+
+            agent_info = self._resolve_agent_info_fast(atype)
+            access_mode = str(group.get("access_mode") or "workspace_write")
+            member_label = re.sub(r"[\r\n\t]+", " ", str(member.get("display_name") or atype)).strip()[:40] or atype
+
+            dsh_patch_path: Optional[str] = None
+            dsh_extra_env: Optional[Dict[str, str]] = None
+            if atype == "dsh":
+                _, dsh_extra_env = _resolve_dsh_command(agent_info)
+                dsh_patch_path = _create_dsh_headless_patch(str(member.get("model_override") or ""))
+
+            argv, stdin_bytes, err = build_group_agent_argv(
+                agent_type=atype,
+                agent_info=agent_info,
+                prompt=prompt,
+                cwd=cwd,
+                access_mode=access_mode,
+                session_id=sid or None,
+                model_override=str(member.get("model_override") or ""),
+                dsh_patch_path=dsh_patch_path,
+                extra_workspaces=policy.get("extra_workspaces") or [],
+                effort_override=cli_effort_arg,
+            )
+            if err or not argv:
+                if dsh_patch_path:
+                    try:
+                        os.remove(dsh_patch_path)
+                    except Exception:
+                        pass
+                return {"ok": False, "error": err or "无法构建启动命令", "effort_info": effort_info, "mission_id": mid, "launched": False, "elapsed_ms": 0}
+
+            # Serialize calls targeting the same local session_id (and write-mode/same-member ephemeral calls)
+            dlv_done = delivery_already_recorded
+            sess_lock = self._get_session_lock(
+                atype,
+                sid,
+                member_id=str(member.get("member_id") or ""),
+                access_mode=access_mode,
+            )
+            lock_wait_t0 = time.monotonic()
+            prep_ms = int((lock_wait_t0 - t0) * 1000)
+            try:
+                acquired = self._acquire_session_lock(sess_lock, run)
+                lock_wait_ms = int((time.monotonic() - lock_wait_t0) * 1000)
+                if not acquired:
+                    run.add_log(
+                        f"阶段耗时({member_label}): 准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms（已取消）"
+                    )
+                    return {
+                        "ok": False,
+                        "cancelled": True,
+                        "error": "已取消",
+                        "memory_retrieved": mem_retrieved,
+                        "memory_cancelled": mem_retrieved,
+                        "dispatched_to_executor": False,
+                        "delivery_recorded": False,
+                        "effort_info": effort_info,
+                        "mission_id": mid,
+                        "launched": False,
+                        "elapsed_ms": 0,
+                    }
                 try:
-                    proc = subprocess.Popen(
-                        argv,
-                        cwd=cwd,
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        env=_headless_env(dsh_extra_env),
-                        **_hidden_win_kwargs(),
+                    if run.cancel_event.is_set():
+                        run.add_log(
+                            f"阶段耗时({member_label}): 准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms（已取消）"
+                        )
+                        return {"ok": False, "cancelled": True, "error": "已取消", "memory_retrieved": mem_retrieved, "memory_cancelled": mem_retrieved, "dispatched_to_executor": False, "delivery_recorded": False, "effort_info": effort_info, "mission_id": mid, "launched": False, "elapsed_ms": 0}
+                    if atype == "codex" and sid:
+                        released = self._wait_codex_writer(sid, run, timeout_sec)
+                        if run.cancel_event.is_set():
+                            return _cancelled_res("cancelled")
+                        if not released:
+                            return {"ok": False, "launched": False, "error": "上一轮 Codex 仍占用会话，未重复执行，请稍后继续。",
+                                    "session_id": sid, "mission_id": mid, "effort_info": effort_info}
+                    ver_lock = self._verify_memory_before_send(
+                        group,
+                        member,
+                        prompt,
+                        memory_bundle,
+                        record_delivery=bool(mem_retrieved and not delivery_already_recorded),
                     )
-                except Exception as exc:
-                    spawn_ms = int((time.monotonic() - spawn_t0) * 1000)
+                    if not ver_lock.get("ok"):
+                        run.add_log(
+                            f"阶段耗时({member_label}): 准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms（记忆复核已拦截）"
+                        )
+                        return _cancelled_res(str(ver_lock.get("reason") or "memory_recheck_failed"))
+                    dlv_done = bool(ver_lock.get("delivery_recorded") or delivery_already_recorded)
+                    spawn_t0 = time.monotonic()
+                    try:
+                        proc = subprocess.Popen(
+                            argv,
+                            cwd=cwd,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            env=_headless_env(dsh_extra_env),
+                            **_hidden_win_kwargs(),
+                        )
+                    except Exception as exc:
+                        spawn_ms = int((time.monotonic() - spawn_t0) * 1000)
+                        run.add_log(
+                            f"阶段耗时({member_label}): 准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms / 进程启动 {spawn_ms}ms（启动失败）"
+                        )
+                        return {"ok": False, "error": f"启动进程失败：{type(exc).__name__}: {exc}", "effort_info": effort_info, "mission_id": mid, "launched": False, "elapsed_ms": 0}
+
+                    # Process genuinely started -> counts against hard cap even if it later fails/times out!
+                    call_launched = True
+                    cli_t0 = time.monotonic()
+                    spawn_ms = int((cli_t0 - spawn_t0) * 1000)
+                    run.register_proc(proc)
+                    elapsed_so_far_ms = int((cli_t0 - t0) * 1000)
                     run.add_log(
-                        f"阶段耗时({member_label}): 准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms / 进程启动 {spawn_ms}ms（启动失败）"
+                        f"阶段进度({member_label}): 等待CLI返回（已耗时 {elapsed_so_far_ms}ms，准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms / 启动 {spawn_ms}ms）"
                     )
-                    return {"ok": False, "error": f"启动进程失败：{type(exc).__name__}: {exc}", "elapsed_ms": 0}
+                    hb_stop = threading.Event()
 
-                cli_t0 = time.monotonic()
-                spawn_ms = int((cli_t0 - spawn_t0) * 1000)
-                run.register_proc(proc)
-                elapsed_so_far_ms = int((cli_t0 - t0) * 1000)
-                run.add_log(
-                    f"阶段进度({member_label}): 等待CLI返回（已耗时 {elapsed_so_far_ms}ms，准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms / 启动 {spawn_ms}ms）"
-                )
-                hb_stop = threading.Event()
+                    def _watchdog() -> None:
+                        while not hb_stop.wait(timeout=watchdog_sec):
+                            if run.cancel_event.is_set() or proc.poll() is not None:
+                                return
+                            elapsed_min = max(1, int((time.monotonic() - t0) / 60))
+                            run.add_log(f"心跳巡检：{member['display_name']} 仍在正常工作中（已运行 {elapsed_min} 分钟）")
 
-                def _watchdog() -> None:
-                    while not hb_stop.wait(timeout=watchdog_sec):
-                        if run.cancel_event.is_set() or proc.poll() is not None:
-                            return
-                        elapsed_min = max(1, int((time.monotonic() - t0) / 60))
-                        run.add_log(f"心跳巡检：{member['display_name']} 仍在正常工作中（已运行 {elapsed_min} 分钟）")
+                    hb_thread = threading.Thread(target=_watchdog, daemon=True)
+                    hb_thread.start()
+                    try:
+                        if atype == "codex":
+                            stdout_b, stderr_b, rc = _codex_turn(proc, stdin_bytes or b"", timeout_sec)
+                            self._remember_codex_writer(proc, sid, stdout_b)
+                            if self._writer_rejected(sid, rc, stdout_b, stderr_b):
+                                # No turn started. Release the reservation before re-checking
+                                # authorization, cancellation and the hard budget on retry.
+                                call_launched = False
+                                return {"ok": False, "launched": False, "_writer_busy": True,
+                                        "error": "Codex 会话被其他进程占用，本次未执行。请等待原会话空闲后继续。",
+                                        "session_id": sid, "effort_info": effort_info,
+                                        "delivery_recorded": dlv_done, "mission_id": mid}
 
-                hb_thread = threading.Thread(target=_watchdog, daemon=True)
-                hb_thread.start()
-                try:
-                    if atype == "codex":
-                        stdout_b, stderr_b, rc = _codex_turn(proc, stdin_bytes or b"", timeout_sec)
-                    else:
-                        stdout_b, stderr_b = proc.communicate(input=stdin_bytes or b"", timeout=timeout_sec)
-                        rc = proc.returncode or 0
-                except subprocess.TimeoutExpired:
+                        else:
+                            stdout_b, stderr_b = proc.communicate(input=stdin_bytes or b"", timeout=timeout_sec)
+                            rc = proc.returncode or 0
+                    except subprocess.TimeoutExpired:
+                        cli_ms = int((time.monotonic() - cli_t0) * 1000)
+                        kill_process_tree(proc.pid)
+                        run.add_log(
+                            f"阶段耗时({member_label}): 准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms / 进程启动 {spawn_ms}ms / CLI返回 {cli_ms}ms（超时）"
+                        )
+                        return {"ok": False, "error": f"任务已长时间无响应（已超过 {timeout_sec // 60} 分钟），已中断等待。", "timed_out": True, "effort_info": effort_info, "mission_id": mid, "launched": True, "elapsed_ms": int((time.monotonic() - t0) * 1000)}
+                    except Exception as exc:
+                        cli_ms = int((time.monotonic() - cli_t0) * 1000)
+                        kill_process_tree(proc.pid)
+                        run.add_log(
+                            f"阶段耗时({member_label}): 准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms / 进程启动 {spawn_ms}ms / CLI返回 {cli_ms}ms（中断）"
+                        )
+                        return {"ok": False, "error": f"执行中断：{type(exc).__name__}: {exc}", "effort_info": effort_info, "mission_id": mid, "launched": True, "elapsed_ms": int((time.monotonic() - t0) * 1000)}
+                    finally:
+                        hb_stop.set()
+                        run.unregister_proc(proc)
                     cli_ms = int((time.monotonic() - cli_t0) * 1000)
-                    kill_process_tree(proc.pid)
+                    status_suffix = "（已取消）" if run.cancel_event.is_set() else ""
                     run.add_log(
-                        f"阶段耗时({member_label}): 准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms / 进程启动 {spawn_ms}ms / CLI返回 {cli_ms}ms（超时）"
+                        f"阶段耗时({member_label}): 准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms / 进程启动 {spawn_ms}ms / CLI返回 {cli_ms}ms{status_suffix}"
                     )
-                    return {"ok": False, "error": f"任务已长时间无响应（已超过 {timeout_sec // 60} 分钟），已中断等待。", "timed_out": True, "elapsed_ms": int((time.monotonic() - t0) * 1000)}
-                except Exception as exc:
-                    cli_ms = int((time.monotonic() - cli_t0) * 1000)
-                    kill_process_tree(proc.pid)
-                    run.add_log(
-                        f"阶段耗时({member_label}): 准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms / 进程启动 {spawn_ms}ms / CLI返回 {cli_ms}ms（中断）"
-                    )
-                    return {"ok": False, "error": f"执行中断：{type(exc).__name__}: {exc}", "elapsed_ms": int((time.monotonic() - t0) * 1000)}
                 finally:
-                    hb_stop.set()
-                    run.unregister_proc(proc)
-                cli_ms = int((time.monotonic() - cli_t0) * 1000)
-                status_suffix = "（已取消）" if run.cancel_event.is_set() else ""
-                run.add_log(
-                    f"阶段耗时({member_label}): 准备 {prep_ms}ms / 等锁 {lock_wait_ms}ms / 进程启动 {spawn_ms}ms / CLI返回 {cli_ms}ms{status_suffix}"
-                )
+                    sess_lock.release()
             finally:
-                sess_lock.release()
+                if dsh_patch_path:
+                    try:
+                        os.remove(dsh_patch_path)
+                    except Exception:
+                        pass
+
+            if run.cancel_event.is_set():
+                return {"ok": False, "error": "已手动停止", "effort_info": effort_info, "mission_id": mid, "launched": True, "elapsed_ms": int((time.monotonic() - t0) * 1000)}
+
+            out_text = (stdout_b or b"").decode("utf-8", errors="ignore")
+            err_text = (stderr_b or b"").decode("utf-8", errors="ignore").strip()
+            parsed_sid, final_text = extract_session_and_text_from_jsonl(atype, out_text)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+
+            json_err = self._extract_json_error(out_text, final_text)
+            if json_err:
+                out_res: Dict[str, Any] = {
+                    "ok": False,
+                    "error": json_err,
+                    "session_id": sid,
+                    "elapsed_ms": elapsed_ms,
+                    "delivery_recorded": dlv_done,
+                    "effort_info": effort_info,
+                    "mission_id": mid,
+                    "launched": True,
+                }
+                if atype == "codex" and "'minimal' is not supported" in json_err:
+                    out_res["_retry_codex_low_effort"] = True
+                if call_reserved and not settle_done:
+                    settle_done = True
+                    post_pause = self._settle_call_with_window_budget(
+                        mid, atype, str(member.get("model_override") or ""), applicable_wb, launched=True
+                    )
+                    if post_pause:
+                        out_res["post_budget_paused"] = True
+                        out_res["pause_kind"] = post_pause[0]
+                        out_res["pause_reason"] = post_pause[1]
+                return out_res
+            if rc != 0 and not final_text:
+                return {"ok": False, "error": err_text[:500] or f"退出码 {rc}", "session_id": sid, "effort_info": effort_info, "mission_id": mid, "launched": True, "elapsed_ms": elapsed_ms}
+            if not final_text:
+                return {"ok": False, "error": err_text[:500] or "Agent 未返回有效回复。", "session_id": sid, "effort_info": effort_info, "mission_id": mid, "launched": True, "elapsed_ms": elapsed_ms}
+
+            if parsed_sid and parsed_sid != sid:
+                db.update_group_member(member["member_id"], {"session_id": parsed_sid})
+                member["session_id"] = parsed_sid
+            if injected_followups:
+                run.ack_followups(len(injected_followups))
+                self._ack_mission_pending_followups(mid, injected_followups)
+            ok_res: Dict[str, Any] = {
+                "ok": True,
+                "text": final_text,
+                "session_id": parsed_sid or sid,
+                "elapsed_ms": elapsed_ms,
+                "memory_retrieved": mem_retrieved,
+                "memory_cancelled": False,
+                "dispatched_to_executor": True,
+                "delivery_recorded": dlv_done,
+                "effort_info": effort_info,
+                "mission_id": mid,
+                "launched": True,
+            }
+            if call_reserved and not settle_done:
+                settle_done = True
+                post_pause = self._settle_call_with_window_budget(
+                    mid, atype, str(member.get("model_override") or ""), applicable_wb, launched=True
+                )
+                if post_pause:
+                    ok_res["post_budget_paused"] = True
+                    ok_res["pause_kind"] = post_pause[0]
+                    ok_res["pause_reason"] = post_pause[1]
+            return ok_res
         finally:
-            if dsh_patch_path:
+            if call_reserved and not settle_done and mid:
                 try:
-                    os.remove(dsh_patch_path)
+                    self._settle_call_with_window_budget(
+                        mid, atype, str(member.get("model_override") or ""), applicable_wb, launched=call_launched
+                    )
+                except Exception:
+                    pass
+            if pool_lock is not None:
+                try:
+                    pool_lock.release()
                 except Exception:
                     pass
 
-        if run.cancel_event.is_set():
-            return {"ok": False, "error": "已手动停止", "elapsed_ms": int((time.monotonic() - t0) * 1000)}
-
-        out_text = (stdout_b or b"").decode("utf-8", errors="ignore")
-        err_text = (stderr_b or b"").decode("utf-8", errors="ignore").strip()
-        parsed_sid, final_text = extract_session_and_text_from_jsonl(atype, out_text)
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-
-        # Detect structured JSON error events (e.g. HTTP 400 invalid_request_error) so they don't look like normal replies
-        json_err = self._extract_json_error(out_text, final_text)
-        if json_err:
-            # Auto-fallback: if Codex rejected 'minimal' (e.g. from config.toml or stale setting), retry once with 'low'
-            if (
-                atype == "codex"
-                and "'minimal' is not supported" in json_err
-                and not getattr(run, "_retried_low_effort", False)
-            ):
-                setattr(run, "_retried_low_effort", True)
-                base_m, _ = _parse_codex_model_and_effort(str(member.get("model_override") or ""))
-                patched_member = {**member, "model_override": f"{base_m}@low" if base_m else "@low"}
-                prev_bundle = getattr(self._tls, "memory_bundle", None)
-                prev_dlv = getattr(self._tls, "delivery_already_recorded", False)
-                self._tls.memory_bundle = _memory_bundle
-                self._tls.delivery_already_recorded = dlv_done
-                try:
-                    return self._invoke_member(group, patched_member, prompt, run, timeout_sec=timeout_sec)
-                finally:
-                    self._tls.memory_bundle = prev_bundle
-                    self._tls.delivery_already_recorded = prev_dlv
-            return {"ok": False, "error": json_err, "session_id": sid, "elapsed_ms": elapsed_ms}
-        if rc != 0 and not final_text:
-            return {"ok": False, "error": err_text[:500] or f"退出码 {rc}", "session_id": sid, "elapsed_ms": elapsed_ms}
-        if not final_text:
-            return {"ok": False, "error": err_text[:500] or "Agent 未返回有效回复。", "session_id": sid, "elapsed_ms": elapsed_ms}
-
-        # Only bind a newly created session_id after a successful turn
-        if parsed_sid and parsed_sid != sid:
-            self.app.active_db.update_group_member(member["member_id"], {"session_id": parsed_sid})
-            member["session_id"] = parsed_sid
-        return {
-            "ok": True,
-            "text": final_text,
-            "session_id": parsed_sid or sid,
-            "elapsed_ms": elapsed_ms,
-            "memory_retrieved": mem_retrieved,
-            "memory_cancelled": False,
-            "dispatched_to_executor": True,
-            "delivery_recorded": dlv_done,
-        }
+    def _settle_call_with_window_budget(
+        self,
+        mission_id: str,
+        agent_type: str,
+        model_override: str,
+        applicable_wb: List[Dict[str, Any]],
+        *,
+        launched: bool,
+    ) -> Optional[Tuple[str, str]]:
+        db = self.app.active_db
+        if not mission_id:
+            return None
+        if launched and applicable_wb:
+            live_m = db.get_group_mission(mission_id)
+            if live_m:
+                q_post = self._get_live_quota_for_agent(agent_type, refresh=True)
+                wb_post = evaluate_window_budget_with_quota(
+                    budget_spec=live_m.get("budget_spec") or {},
+                    budget_state=live_m.get("budget_state") or {},
+                    agent_type=agent_type,
+                    model_override=model_override,
+                    quota_info=q_post,
+                    now=self._now(),
+                    phase="post",
+                )
+                db.settle_mission_call(
+                    mission_id,
+                    launched=True,
+                    budget_state=wb_post["budget_state"],
+                    pause_kind=wb_post["pause_kind"],
+                    pause_reason=wb_post["pause_reason"],
+                    apply_pause=False,
+                )
+                if not wb_post["ok"]:
+                    return (str(wb_post["pause_kind"]), str(wb_post["pause_reason"]))
+                return None
+        db.settle_mission_call(mission_id, launched=launched)
+        return None
 
     @staticmethod
     def _extract_json_error(raw_stdout: str, final_text: str) -> str:
@@ -4689,89 +6910,75 @@ class GroupChatService:
         user_text: str,
         memory_context: str,
         council_rounds: int = 2,
-    ) -> None:
+        resume_checkpoint: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         db = self.app.active_db
         gid = group["group_id"]
+        mid = str(run.mission_id or "").strip()
         lead = next((m for m in members if m.get("role") == "lead"), members[0])
         rounds = 2 if (int(council_rounds or 2) >= 2 and len(members) >= 2) else 1
 
-        # Stage 1: Independent blind opinions in parallel (strictly read-only advisory)
-        run.set_status("council_blind", [m["display_name"] for m in members], 1)
-        run.add_log(f"参谋讨论第 1 阶段：{len(members)} 位模型独立盲评中")
-        blind_results: List[Tuple[Dict[str, Any], str]] = []
-        mem_block = f"\n\n【EDCA 长期记忆参考】\n{memory_context}" if memory_context else ""
+        cp = resume_checkpoint if isinstance(resume_checkpoint, dict) and resume_checkpoint.get("kind") == "council" else {}
+        blind_map: Dict[str, str] = dict(cp.get("blind_outputs") or {})
+        critique_map: Dict[str, str] = dict(cp.get("critique_outputs") or {})
+        m_by_id = {m["member_id"]: m for m in members}
 
-        def _ask_blind(m: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-            def _build_blind_prompt(mc: str) -> str:
-                mb = self._memory_block_for_prompt(mc)
-                return (
-                    f"你正在参加 EDCA 群聊「{group['name']}」的【多模型参谋讨论 · 第1阶段独立盲评】。\n"
-                    f"你的身份：{m['display_name']}（专长：{m.get('specialty') or '综合分析'}）。\n"
-                    "重要约束：本模式为只读参谋讨论，禁止修改任何代码或文件，只输出分析与建议。\n"
-                    "你当前看不到其他模型的观点，请独立思考并清晰给出：\n"
-                    "1. 核心立场与推荐方案\n"
-                    "2. 关键风险、盲区或反例\n"
-                    "3. 可落地的下一步建议\n"
-                    f"{mb}\n\n【讨论议题】\n{user_text}"
-                )
-            return m, self._invoke_member_with_memory(group, m, _build_blind_prompt, user_text, run)
+        def _save_cp(stage: str) -> Dict[str, Any]:
+            c = {
+                "kind": "council",
+                "council_rounds": rounds,
+                "stage": stage,
+                "blind_outputs": dict(blind_map),
+                "critique_outputs": dict(critique_map),
+            }
+            if mid:
+                db.update_group_mission(mid, {"checkpoint": c})
+            return c
 
-        with ThreadPoolExecutor(max_workers=min(4, len(members))) as pool:
-            futs = [pool.submit(_ask_blind, m) for m in members]
-            for fut in as_completed(futs):
-                if run.cancel_event.is_set():
-                    return
-                m, res = fut.result()
-                if res.get("ok") and res.get("text"):
-                    txt = str(res["text"]).strip()
-                    blind_results.append((m, txt))
-                    db.add_group_message(
-                        group_id=gid,
-                        sender_type="agent",
-                        sender_name=m["display_name"],
-                        content=txt,
-                        run_id=run.run_id,
-                        member_id=m["member_id"],
-                        agent_type=m["agent_type"],
-                        role_badge="独立盲评",
-                        meta={"mode": "council", "council_stage": "blind", "council_round": 1},
+        # Stage 1: Independent blind opinions in parallel (skip members already completed in checkpoint!)
+        pending_blind = [m for m in members if m["member_id"] not in blind_map]
+        if pending_blind:
+            run.set_status("council_blind", [m["display_name"] for m in pending_blind], 1)
+            run.add_log(f"参谋讨论第 1 阶段：{len(pending_blind)} 位模型独立盲评中")
+            blind_lock = threading.Lock()
+            blind_budget: Optional[Tuple[str, str]] = None
+            blind_quota: Optional[Tuple[Dict[str, Any], str]] = None
+
+            def _ask_blind(m: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                def _build_blind_prompt(mc: str) -> str:
+                    mb = self._memory_block_for_prompt(mc)
+                    return (
+                        f"你正在参加 EDCA 群聊「{group['name']}」的【多模型参谋讨论 · 第1阶段独立盲评】。\n"
+                        f"你的身份：{m['display_name']}（专长：{m.get('specialty') or '综合分析'}）。\n"
+                        "重要约束：本模式为只读参谋讨论，禁止修改任何代码或文件，只输出分析与建议。\n"
+                        "你当前看不到其他模型的观点，请独立思考并清晰给出：\n"
+                        "1. 核心立场与推荐方案\n"
+                        "2. 关键风险、盲区或反例\n"
+                        "3. 可落地的下一步建议\n"
+                        f"{mb}\n\n【讨论议题】\n{user_text}"
                     )
-                else:
-                    run.add_log(f"盲评阶段 {m['display_name']} 失败：{res.get('error') or '无回复'}")
+                return m, self._invoke_member_with_memory(group, m, _build_blind_prompt, user_text, run)
 
-        if run.cancel_event.is_set() or not blind_results:
-            return
-
-        # Stage 2: Cross-critique in parallel (when rounds >= 2 and >= 2 participants replied)
-        critique_results: List[Tuple[Dict[str, Any], str]] = []
-        if rounds >= 2 and len(blind_results) >= 2:
-            run.set_status("council_critique", [m["display_name"] for m, _ in blind_results], 2)
-            run.add_log("参谋讨论第 2 阶段：各模型交叉挑刺与立场修正")
-            dossier = "\n\n".join(
-                f"=== {m['display_name']} 的独立观点 ===\n{txt[:1800]}"
-                for m, txt in blind_results
-            )
-
-            def _ask_critique(m: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-                prompt = (
-                    f"你正在参加 EDCA 群聊「{group['name']}」的【多模型参谋讨论 · 第2阶段交叉挑刺】。\n"
-                    f"你的身份：{m['display_name']}。保持只读讨论，禁止修改文件。\n"
-                    "请阅读所有成员的独立观点，不要客套附和，重点输出：\n"
-                    "1. 指出其他方案中你认为最危险的漏洞或遗漏\n"
-                    "2. 结合他人观点后，你是否修正自己的建议及理由\n\n"
-                    f"【原议题】\n{user_text}\n\n{dossier}"
-                )
-                return m, self._invoke_member(group, m, prompt, run)
-
-            with ThreadPoolExecutor(max_workers=min(4, len(blind_results))) as pool:
-                futs = [pool.submit(_ask_critique, m) for m, _ in blind_results]
+            with ThreadPoolExecutor(max_workers=min(4, len(pending_blind))) as pool:
+                futs = [pool.submit(_ask_blind, m) for m in pending_blind]
                 for fut in as_completed(futs):
                     if run.cancel_event.is_set():
-                        return
+                        return False
                     m, res = fut.result()
+                    if res.get("budget_paused"):
+                        with blind_lock:
+                            if blind_budget is None:
+                                blind_budget = (str(res.get("pause_kind") or "paused_budget"), str(res.get("error") or "任务预算已耗尽"))
+                        continue
                     if res.get("ok") and res.get("text"):
                         txt = str(res["text"]).strip()
-                        critique_results.append((m, txt))
+                        with blind_lock:
+                            blind_map[m["member_id"]] = txt
+                            if res.get("post_budget_paused") and blind_budget is None:
+                                blind_budget = (str(res.get("pause_kind") or "paused_budget"), str(res.get("pause_reason") or "任务预算已耗尽"))
+                        meta_b: Dict[str, Any] = {"mode": "council", "council_stage": "blind", "council_round": 1, "mission_id": mid}
+                        if res.get("effort_info"):
+                            meta_b["effort"] = res["effort_info"]
                         db.add_group_message(
                             group_id=gid,
                             sender_type="agent",
@@ -4780,14 +6987,114 @@ class GroupChatService:
                             run_id=run.run_id,
                             member_id=m["member_id"],
                             agent_type=m["agent_type"],
-                            role_badge="交叉挑刺",
-                            meta={"mode": "council", "council_stage": "critique", "council_round": 2},
+                            role_badge="独立盲评",
+                            meta=meta_b,
                         )
+                    else:
+                        err = str(res.get("error") or "无回复")
+                        run.add_log(f"盲评阶段 {m['display_name']} 失败：{err}")
+                        with blind_lock:
+                            if classify_agent_error(err) == "quota_exhausted" and blind_quota is None:
+                                blind_quota = (m, err)
+                            if res.get("post_budget_paused") and blind_budget is None:
+                                blind_budget = (str(res.get("pause_kind") or "paused_budget"), str(res.get("pause_reason") or "任务预算已耗尽"))
 
+            cp_blind = _save_cp("blind")
+            if blind_budget is not None:
+                self._pause_mission_for_budget(group, run, blind_budget[0], blind_budget[1], checkpoint=cp_blind)
+                return False
+            if blind_quota is not None:
+                self._maybe_schedule_quota_wakeup(
+                    group, blind_quota[0], blind_quota[1], run,
+                    mode="council", user_text=user_text, step_key="council:blind", checkpoint=cp_blind,
+                )
+                return False
+
+        blind_results = [(m_by_id[k], v) for k, v in blind_map.items() if k in m_by_id]
+        if run.cancel_event.is_set() or not blind_results:
+            return False
+
+        # Stage 2: Cross-critique in parallel (skip members already completed in checkpoint!)
+        if rounds >= 2 and len(blind_results) >= 2:
+            pending_crit = [m for m, _ in blind_results if m["member_id"] not in critique_map]
+            if pending_crit:
+                run.set_status("council_critique", [m["display_name"] for m in pending_crit], 2)
+                run.add_log("参谋讨论第 2 阶段：各模型交叉挑刺与立场修正")
+                dossier = "\n\n".join(
+                    f"=== {m['display_name']} 的独立观点 ===\n{txt[:1800]}"
+                    for m, txt in blind_results
+                )
+                crit_lock = threading.Lock()
+                crit_budget: Optional[Tuple[str, str]] = None
+                crit_quota: Optional[Tuple[Dict[str, Any], str]] = None
+
+                def _ask_critique(m: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                    prompt = (
+                        f"你正在参加 EDCA 群聊「{group['name']}」的【多模型参谋讨论 · 第2阶段交叉挑刺】。\n"
+                        f"你的身份：{m['display_name']}。保持只读讨论，禁止修改文件。\n"
+                        "请阅读所有成员的独立观点，不要客套附和，重点输出：\n"
+                        "1. 指出其他方案中你认为最危险的漏洞或遗漏\n"
+                        "2. 结合他人观点后，你是否修正自己的建议及理由\n\n"
+                        f"【原议题】\n{user_text}\n\n{dossier}"
+                    )
+                    return m, self._invoke_member(group, m, prompt, run)
+
+                with ThreadPoolExecutor(max_workers=min(4, len(pending_crit))) as pool:
+                    futs = [pool.submit(_ask_critique, m) for m in pending_crit]
+                    for fut in as_completed(futs):
+                        if run.cancel_event.is_set():
+                            return False
+                        m, res = fut.result()
+                        if res.get("budget_paused"):
+                            with crit_lock:
+                                if crit_budget is None:
+                                    crit_budget = (str(res.get("pause_kind") or "paused_budget"), str(res.get("error") or "任务预算已耗尽"))
+                            continue
+                        if res.get("ok") and res.get("text"):
+                            txt = str(res["text"]).strip()
+                            with crit_lock:
+                                critique_map[m["member_id"]] = txt
+                                if res.get("post_budget_paused") and crit_budget is None:
+                                    crit_budget = (str(res.get("pause_kind") or "paused_budget"), str(res.get("pause_reason") or "任务预算已耗尽"))
+                            meta_c: Dict[str, Any] = {"mode": "council", "council_stage": "critique", "council_round": 2, "mission_id": mid}
+                            if res.get("effort_info"):
+                                meta_c["effort"] = res["effort_info"]
+                            db.add_group_message(
+                                group_id=gid,
+                                sender_type="agent",
+                                sender_name=m["display_name"],
+                                content=txt,
+                                run_id=run.run_id,
+                                member_id=m["member_id"],
+                                agent_type=m["agent_type"],
+                                role_badge="交叉挑刺",
+                                meta=meta_c,
+                            )
+                        else:
+                            err = str(res.get("error") or "无回复")
+                            with crit_lock:
+                                if classify_agent_error(err) == "quota_exhausted" and crit_quota is None:
+                                    crit_quota = (m, err)
+                                if res.get("post_budget_paused") and crit_budget is None:
+                                    crit_budget = (str(res.get("pause_kind") or "paused_budget"), str(res.get("pause_reason") or "任务预算已耗尽"))
+
+                cp_crit = _save_cp("critique")
+                if crit_budget is not None:
+                    self._pause_mission_for_budget(group, run, crit_budget[0], crit_budget[1], checkpoint=cp_crit)
+                    return False
+                if crit_quota is not None:
+                    self._maybe_schedule_quota_wakeup(
+                        group, crit_quota[0], crit_quota[1], run,
+                        mode="council", user_text=user_text, step_key="council:critique", checkpoint=cp_crit,
+                    )
+                    return False
+
+        critique_results = [(m_by_id[k], v) for k, v in critique_map.items() if k in m_by_id]
         if run.cancel_event.is_set():
-            return
+            return False
 
         # Stage 3: Lead synthesis / Verdict card
+        cp_verdict = _save_cp("verdict")
         run.set_status("lead_synthesizing", [lead["display_name"]], rounds + 1)
         run.add_log(f"主参谋 {lead['display_name']} 正在综合各方观点生成裁决书")
         all_blind = "\n\n".join(f"【独立盲评 · {m['display_name']}】\n{txt[:1800]}" for m, txt in blind_results)
@@ -4804,8 +7111,25 @@ class GroupChatService:
             + (f"\n\n{all_crit}" if all_crit else "")
         )
         verdict_res = self._invoke_member(group, lead, verdict_prompt, run)
+        if verdict_res.get("budget_paused"):
+            self._pause_mission_for_budget(
+                group, run,
+                str(verdict_res.get("pause_kind") or "paused_budget"),
+                str(verdict_res.get("error") or "任务预算已耗尽"),
+                checkpoint=cp_verdict,
+            )
+            return False
         if verdict_res.get("ok") and verdict_res.get("text"):
             vtxt = str(verdict_res["text"]).strip()
+            meta_v: Dict[str, Any] = {
+                "mode": "council",
+                "council_stage": "verdict",
+                "is_verdict": True,
+                "participants": [m["display_name"] for m, _ in blind_results],
+                "mission_id": mid,
+            }
+            if verdict_res.get("effort_info"):
+                meta_v["effort"] = verdict_res["effort_info"]
             db.add_group_message(
                 group_id=gid,
                 sender_type="agent",
@@ -4815,13 +7139,18 @@ class GroupChatService:
                 member_id=lead["member_id"],
                 agent_type=lead["agent_type"],
                 role_badge="主参谋裁决书",
-                meta={
-                    "mode": "council",
-                    "council_stage": "verdict",
-                    "is_verdict": True,
-                    "participants": [m["display_name"] for m, _ in blind_results],
-                },
+                meta=meta_v,
             )
+            return True
+        verdict_err = str(verdict_res.get("error") or "主参谋生成裁决书失败")
+        sched_v = self._maybe_schedule_quota_wakeup(
+            group, lead, verdict_err, run,
+            mode="council", user_text=user_text, step_key="council:verdict", checkpoint=cp_verdict,
+        )
+        if sched_v is None and not run.quota_paused:
+            run.failed = True
+            run.failure_reason = verdict_err
+        return False
 
     # ------------------------------------------------------------------
     # Mode B: Long-Running Goal Advancement Loop (auto-compact >= 60%)
@@ -4836,12 +7165,13 @@ class GroupChatService:
         memory_context: str,
         max_steps: int = 5,
         budget_minutes: int = 40,
-    ) -> None:
+        resume_checkpoint: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         db = self.app.active_db
         gid = group["group_id"]
+        mid = str(run.mission_id or "").strip()
         lead = next((m for m in members if m.get("role") == "lead"), members[0])
         deadline = time.monotonic() + budget_minutes * 60
-        mem_block = f"\n\n【EDCA 长期记忆参考】\n{memory_context}" if memory_context else ""
 
         # If group has no goals yet and user sent an instruction, create an initial goal automatically.
         goals = db.list_group_goals(gid)
@@ -4849,10 +7179,14 @@ class GroupChatService:
             created = db.create_group_goal(gid, user_text.strip()[:80], acceptance=user_text.strip())
             goals = [created] if created else []
 
+        cp = resume_checkpoint if isinstance(resume_checkpoint, dict) and resume_checkpoint.get("kind") == "goal" else {}
+        start_step = max(1, int(cp.get("steps_completed") or 0) + 1)
+        if start_step > max_steps:
+            start_step = 1
         completed_in_run = 0
-        for step in range(1, max_steps + 1):
+        for step in range(start_step, max_steps + 1):
             if run.cancel_event.is_set():
-                return
+                return False
             if time.monotonic() >= deadline:
                 db.add_group_message(
                     group_id=gid,
@@ -4861,7 +7195,7 @@ class GroupChatService:
                     run_id=run.run_id,
                     content=f"持久推进已达到本次时长预算（{budget_minutes} 分钟），已安全暂停并保留进度。",
                 )
-                return
+                return True
 
             # Auto-compact any member >= 60% context before each step
             self._maybe_auto_compact_members(gid, members, run, threshold_pct=self.AUTO_COMPACT_THRESHOLD_PCT)
@@ -4878,9 +7212,17 @@ class GroupChatService:
                     run_id=run.run_id,
                     content=f"🎉 当前长期目标清单已全部推进完成（本轮完成 {completed_in_run} 项）。",
                 )
-                return
+                return True
 
             db.update_group_goal(current["goal_id"], {"status": "in_progress"})
+            goal_cp = {
+                "kind": "goal",
+                "steps_completed": step - 1,
+                "max_steps": max_steps,
+                "current_goal_id": current["goal_id"],
+            }
+            if mid:
+                db.update_group_mission(mid, {"checkpoint": goal_cp})
             assignee = next(
                 (m for m in members if m["member_id"] == current.get("assignee_member_id")),
                 lead,
@@ -4888,8 +7230,8 @@ class GroupChatService:
             run.set_status("workers_running", [assignee["display_name"]], step)
             run.add_log(f"持久推进第 {step}/{max_steps} 步：推进目标「{current['title']}」")
 
-            followups = run.pop_followups()
-            fu_block = ("\n\n【用户中途追加指令】\n" + "\n".join(f"- {x}" for x in followups)) if followups else ""
+            # Pending followups are injected & acknowledged on success inside _invoke_member_once
+            fu_block = ""
             checklist_lines = "\n".join(
                 f"- [{g['status']}] {g['title']}" + (f"（验收：{g['acceptance']}）" if g.get("acceptance") else "")
                 for g in goals
@@ -4912,10 +7254,32 @@ class GroupChatService:
                     "- 如果遇到需要用户拍板/凭据/高危确认的阻塞：[GOAL_STATUS: BLOCKED: 简短阻塞原因]\n"
                 )
             orig_assignee_sid = str(assignee.get("session_id") or "").strip()
-            res = self._invoke_member_with_memory(group, assignee, _build_step_prompt, f"{current['title']} {user_text}", run)
+            goal_diff = assess_task_difficulty(
+                user_text,
+                subtask_title=str(current.get("title") or ""),
+                subtask_instruction=str(current.get("acceptance") or ""),
+                work_mode="goal",
+                role="worker",
+            )
+            prev_diff = getattr(self._tls, "difficulty_override", None)
+            self._tls.difficulty_override = goal_diff
+            try:
+                res = self._invoke_member_with_memory(group, assignee, _build_step_prompt, f"{current['title']} {user_text}", run)
+            finally:
+                self._tls.difficulty_override = prev_diff
+
+            if res.get("budget_paused"):
+                self._pause_mission_for_budget(
+                    group, run,
+                    str(res.get("pause_kind") or "paused_budget"),
+                    str(res.get("error") or "任务预算已耗尽"),
+                    checkpoint=goal_cp,
+                )
+                return False
+
             if not res.get("ok") or not res.get("text"):
                 err = str(res.get("error") or "执行失败")
-                quota_hit = _is_quota_exhausted_error(err)
+                quota_hit = classify_agent_error(err) == "quota_exhausted"
                 db.update_group_goal(
                     current["goal_id"],
                     {"status": "in_progress" if quota_hit else "blocked", "progress_note": f"{'额度不足等待唤醒' if quota_hit else '执行失败'}：{err}"},
@@ -4925,14 +7289,19 @@ class GroupChatService:
                     sender_type="system",
                     sender_name="系统",
                     run_id=run.run_id,
-                    content=f"目标「{current['title']}」{'因额度不足暂缓' if quota_hit else '执行遇到异常已暂停'}：{err}",
-                    meta={"mode": "goal", "goal_id": current["goal_id"], "goal_blocked": not quota_hit, "block_reason": err},
+                    content=f"目标「{current['title']}」{'因个人订阅额度耗尽暂缓' if quota_hit else '执行遇到异常已暂停'}：{err}",
+                    meta={"mode": "goal", "goal_id": current["goal_id"], "goal_blocked": not quota_hit, "block_reason": err, "mission_id": mid},
                 )
                 if quota_hit:
                     self._maybe_schedule_quota_wakeup(
-                        group, assignee, err, run, mode="goal", user_text=user_text, goal_title=str(current.get("title") or "")
+                        group, assignee, err, run,
+                        mode="goal", user_text=user_text, goal_title=str(current.get("title") or ""),
+                        step_key=f"goal:{current['goal_id']}", checkpoint=goal_cp,
                     )
-                return
+                else:
+                    run.failed = True
+                    run.failure_reason = err
+                return False
 
             reply_text = str(res["text"]).strip()
             m_blocked = re.search(r"\[GOAL_STATUS:\s*BLOCKED(?::\s*([^\]]+))?\]", reply_text, re.IGNORECASE)
@@ -4942,6 +7311,9 @@ class GroupChatService:
             if m_blocked:
                 reason = (m_blocked.group(1) or "需要人工确认后继续").strip()
                 db.update_group_goal(current["goal_id"], {"status": "blocked", "progress_note": f"阻塞：{reason}\n{clean_note}"[:500]})
+                meta_bl: Dict[str, Any] = {"mode": "goal", "goal_id": current["goal_id"], "goal_blocked": True, "block_reason": reason, "mission_id": mid}
+                if res.get("effort_info"):
+                    meta_bl["effort"] = res["effort_info"]
                 db.add_group_message(
                     group_id=gid,
                     sender_type="agent",
@@ -4951,13 +7323,24 @@ class GroupChatService:
                     member_id=assignee["member_id"],
                     agent_type=assignee["agent_type"],
                     role_badge="待你拍板",
-                    meta={"mode": "goal", "goal_id": current["goal_id"], "goal_blocked": True, "block_reason": reason},
+                    meta=meta_bl,
                 )
-                return
+                # Never auto-confirm blocked / dangerous actions; invalidate any stale wakeups for this mission
+                if mid:
+                    db.update_group_mission(mid, {
+                        "status": "paused_blocked",
+                        "pause_kind": "goal_blocked",
+                        "pause_reason": f"目标「{current['title']}」需要人工确认：{reason}",
+                    })
+                    db.invalidate_quota_wakeups(group_id=gid, mission_id=mid, reason="goal_blocked_manual_required")
+                return False
 
             if m_done:
                 completed_in_run += 1
                 db.update_group_goal(current["goal_id"], {"status": "done", "progress_note": clean_note})
+                meta_dn: Dict[str, Any] = {"mode": "goal", "goal_id": current["goal_id"], "goal_done": True, "mission_id": mid}
+                if res.get("effort_info"):
+                    meta_dn["effort"] = res["effort_info"]
                 db.add_group_message(
                     group_id=gid,
                     sender_type="agent",
@@ -4967,7 +7350,7 @@ class GroupChatService:
                     member_id=assignee["member_id"],
                     agent_type=assignee["agent_type"],
                     role_badge="目标已完成",
-                    meta={"mode": "goal", "goal_id": current["goal_id"], "goal_done": True},
+                    meta=meta_dn,
                 )
                 allowed_g_types = _GROUP_AGENT_CONN_TYPES.get(str(assignee.get("agent_type") or "").strip().lower(), ())
                 try:
@@ -4998,6 +7381,9 @@ class GroupChatService:
                     run.add_log(f"目标完成记录写入异常（{type(exc).__name__}）")
             else:
                 db.update_group_goal(current["goal_id"], {"status": "in_progress", "progress_note": clean_note})
+                meta_st: Dict[str, Any] = {"mode": "goal", "goal_id": current["goal_id"], "mission_id": mid}
+                if res.get("effort_info"):
+                    meta_st["effort"] = res["effort_info"]
                 db.add_group_message(
                     group_id=gid,
                     sender_type="agent",
@@ -5007,8 +7393,24 @@ class GroupChatService:
                     member_id=assignee["member_id"],
                     agent_type=assignee["agent_type"],
                     role_badge=f"持久推进 {step}/{max_steps}",
-                    meta={"mode": "goal", "goal_id": current["goal_id"]},
+                    meta=meta_st,
                 )
+
+            next_goal_cp = {"kind": "goal", "steps_completed": step, "max_steps": max_steps, "current_goal_id": current["goal_id"]}
+            if mid:
+                db.update_group_mission(mid, {"checkpoint": next_goal_cp})
+            if res.get("post_budget_paused"):
+                # Check if all goals are actually done OR this was the final step (no remaining steps -> completed!)
+                rem_goals = [g for g in db.list_group_goals(gid) if g.get("status") in ("todo", "in_progress")]
+                if not rem_goals or step >= max_steps:
+                    return True
+                self._pause_mission_for_budget(
+                    group, run,
+                    str(res.get("pause_kind") or "paused_budget"),
+                    str(res.get("pause_reason") or "任务预算已耗尽"),
+                    checkpoint=next_goal_cp,
+                )
+                return False
 
         db.add_group_message(
             group_id=gid,
@@ -5017,3 +7419,4 @@ class GroupChatService:
             run_id=run.run_id,
             content=f"本次持久推进已达到步数上限（{max_steps} 步，完成 {completed_in_run} 项目标），进度已保存。可随时点击继续推进或交给定时任务接力。",
         )
+        return True

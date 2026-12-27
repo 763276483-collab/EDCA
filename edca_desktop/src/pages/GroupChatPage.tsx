@@ -41,9 +41,12 @@ import {
   GroupAttachment,
   GroupGoal,
   GroupMember,
+  GroupMission,
   GroupModelsResponse,
   GroupSchedule,
   GroupTask,
+  GroupTaskBudgetSpec,
+  GroupTaskWindowBudget,
   LocalAgentSession,
 } from "../api/edcaClient";
 import "../styles/pages-groupchat.css";
@@ -349,6 +352,29 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
   const [editAllowNetwork, setEditAllowNetwork] = useState(false);
   const [editConfirmToolInstall, setEditConfirmToolInstall] = useState(true);
   const [editTimeoutMinutes, setEditTimeoutMinutes] = useState(240);
+  const [editAutoEffortEnabled, setEditAutoEffortEnabled] = useState(false);
+
+  // Per-message effort & optional task budget (EDCA 2D R3)
+  const [msgEffortChoice, setMsgEffortChoice] = useState<string>("follow_group");
+  const [showBudgetPanel, setShowBudgetPanel] = useState(false);
+  const [budgetMaxCalls, setBudgetMaxCalls] = useState<string>("");
+  const [budgetCodex5h, setBudgetCodex5h] = useState<string>("");
+  const [budgetCodexWeek, setBudgetCodexWeek] = useState<string>("");
+  const [budgetAgyGemini5h, setBudgetAgyGemini5h] = useState<string>("");
+  const [budgetAgyGeminiWeek, setBudgetAgyGeminiWeek] = useState<string>("");
+  const [budgetAgyClaude5h, setBudgetAgyClaude5h] = useState<string>("");
+  const [budgetAgyClaudeWeek, setBudgetAgyClaudeWeek] = useState<string>("");
+  const [topupCallsInput, setTopupCallsInput] = useState<string>("");
+  const [topupPctInput, setTopupPctInput] = useState<string>("");
+  const [missionActionBusy, setMissionActionBusy] = useState<string>("");
+  const [selectedMissionId, setSelectedMissionId] = useState<string>("");
+  const [dismissedTerminalMissionId, setDismissedTerminalMissionId] = useState<string>("");
+
+  // Wakeup policy numeric inputs in Schedules tab
+  const [wpBufferMins, setWpBufferMins] = useState<number>(3);
+  const [wpFallbackMins, setWpFallbackMins] = useState<number>(60);
+  const [wpMaxRetries, setWpMaxRetries] = useState<number>(6);
+  const [wpSaving, setWpSaving] = useState<boolean>(false);
 
   // DSH-style permission dropdown & explicit full-access authorization modal
   const [showPermMenu, setShowPermMenu] = useState(false);
@@ -410,15 +436,30 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
     groupName: string;
     durationText: string;
     summary: string;
+    kind: "completed" | "paused_budget" | "paused_quota" | "failed" | "cancelled";
   } | null>(null);
-  const prevRunInfoRef = useRef<{ groupId: string; runId: string; startedElapsed: number } | null>(null);
+  const prevRunInfoRef = useRef<{ groupId: string; runId: string; missionId: string; startedElapsed: number } | null>(null);
 
   const flashToast = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => setToast((prev) => (prev === msg ? "" : prev)), 2800);
   }, []);
 
-  // Detect run completion and show bottom-right completion report card
+  // Sync wakeup policy numeric controls whenever group detail policy updates
+  useEffect(() => {
+    const p = detail?.group?.policy;
+    if (!p) return;
+    setWpBufferMins(Number(p.quota_wakeup_buffer_minutes ?? 3));
+    setWpFallbackMins(Number(p.quota_fallback_wait_minutes ?? 60));
+    setWpMaxRetries(Number(p.quota_max_retries ?? 6));
+  }, [
+    detail?.group?.group_id,
+    detail?.group?.policy?.quota_wakeup_buffer_minutes,
+    detail?.group?.policy?.quota_fallback_wait_minutes,
+    detail?.group?.policy?.quota_max_retries,
+  ]);
+
+  // Detect run completion or pause and show distinct bottom-right status card
   useEffect(() => {
     const curRun = detail?.active_run;
     const gid = detail?.group?.group_id || "";
@@ -427,6 +468,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
       prevRunInfoRef.current = {
         groupId: gid,
         runId: curRun.run_id,
+        missionId: curRun.mission_id || "",
         startedElapsed: curRun.elapsed_sec || 0,
       };
       return;
@@ -436,13 +478,38 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
       const latest = [...(detail.messages || [])]
         .reverse()
         .find((m) => m.run_id === prev.runId && m.sender_type !== "user");
+      const matchedMission = (detail.missions || []).find((x) => x.mission_id === prev.missionId) || (detail.missions || [])[0];
+      let kind: "completed" | "paused_budget" | "paused_quota" | "failed" | "cancelled" = "completed";
+      if (matchedMission?.status === "paused_budget" || matchedMission?.status === "paused_untrackable") {
+        kind = "paused_budget";
+      } else if (matchedMission?.status === "paused_quota") {
+        kind = "paused_quota";
+      } else if (matchedMission?.status === "failed") {
+        kind = "failed";
+      } else if (matchedMission?.status === "cancelled") {
+        kind = "cancelled";
+      }
       const sec = Math.max(1, prev.startedElapsed);
       const durationText = sec >= 60 ? `${Math.floor(sec / 60)}分${sec % 60}秒` : `${sec}秒`;
-      const summary = (latest?.content || "本轮群聊协作已结束，请查看最新回复。").replace(/\s+/g, " ").trim().slice(0, 140);
+      const defaultMsg =
+        kind === "paused_budget"
+          ? matchedMission?.pause_reason || "任务已达到用户设定的预算上限并暂停，请手动追加或取消。"
+          : kind === "paused_quota"
+            ? matchedMission?.pause_reason || "个人订阅额度耗尽，已保存进度并等待自动复核唤醒。"
+            : kind === "failed"
+              ? matchedMission?.pause_reason || "任务执行失败，请查看最新错误消息。"
+              : kind === "cancelled"
+                ? matchedMission?.pause_reason || "任务已取消。"
+                : "本轮群聊协作已结束，请查看最新回复。";
+      const summary = (kind === "completed" ? latest?.content || defaultMsg : defaultMsg)
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 140);
       setCompletionReport({
         groupName: detail.group.name,
         durationText,
         summary,
+        kind,
       });
       const timer = window.setTimeout(() => setCompletionReport(null), 10000);
       return () => window.clearTimeout(timer);
@@ -636,14 +703,35 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
     });
   }, []);
 
-  const loadDetail = useCallback(async (gid: string) => {
+  const detailRef = useRef<AgentGroupDetail | null>(null);
+  detailRef.current = detail;
+
+  const loadDetail = useCallback(async (gid: string, opts?: { incremental?: boolean }) => {
     if (!gid) {
       setDetail(null);
       return;
     }
     try {
-      const d = await edcaApi.groupDetail(gid);
-      setDetail(d);
+      const cur = detailRef.current;
+      const canInc = Boolean(opts?.incremental && cur && cur.group?.group_id === gid && cur.messages.length > 0);
+      const afterId = canInc ? cur!.messages[cur!.messages.length - 1]?.message_id : undefined;
+      const d = await edcaApi.groupDetail(gid, afterId);
+      if (d.incremental && afterId) {
+        setDetail((prev) => {
+          if (!prev || prev.group?.group_id !== gid) return d;
+          if (!d.messages || d.messages.length === 0) {
+            return { ...d, messages: prev.messages };
+          }
+          const seen = new Set(prev.messages.map((m) => m.message_id));
+          const appended = d.messages.filter((m) => !seen.has(m.message_id));
+          return {
+            ...d,
+            messages: appended.length > 0 ? [...prev.messages, ...appended] : prev.messages,
+          };
+        });
+      } else {
+        setDetail(d);
+      }
     } catch (e: any) {
       setErrorMsg(e?.message || "加载群聊详情失败");
     }
@@ -651,16 +739,21 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
 
   useEffect(() => {
     let alive = true;
+    // Fetch subscription quotas asynchronously so initial group list renders immediately.
+    edcaApi
+      .groupQuotas(false)
+      .then((qRes) => {
+        if (alive) setQuotas(qRes.quotas || []);
+      })
+      .catch(() => {});
     (async () => {
       try {
-        const [aRes, qRes] = await Promise.all([
+        const [aRes] = await Promise.all([
           edcaApi.groupProbeAgents(false),
-          edcaApi.groupQuotas().catch(() => ({ quotas: [], updated_at: "" })),
           loadGroups(false),
         ]);
         if (alive) {
           setAgents(aRes.agents || []);
-          setQuotas(qRes.quotas || []);
         }
       } catch (e: any) {
         if (alive) setErrorMsg(e?.message || "初始化群聊服务失败");
@@ -674,6 +767,20 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
   }, [loadGroups]);
 
   useEffect(() => {
+    // Reset one-shot per-task composer budget, effort & top-up inputs when switching groups
+    // (preserves each group's persisted policy defaults).
+    setMsgEffortChoice("follow_group");
+    setBudgetMaxCalls("");
+    setBudgetCodex5h("");
+    setBudgetCodexWeek("");
+    setBudgetAgyGemini5h("");
+    setBudgetAgyGeminiWeek("");
+    setBudgetAgyClaude5h("");
+    setBudgetAgyClaudeWeek("");
+    setTopupCallsInput("");
+    setTopupPctInput("");
+    setSelectedMissionId("");
+    setDismissedTerminalMissionId("");
     if (activeGroupId) {
       void loadDetail(activeGroupId);
       setTargetMemberId("");
@@ -682,15 +789,40 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
     }
   }, [activeGroupId, loadDetail]);
 
-  // Poll while a group run is active
+  // Clear top-up inputs whenever user switches the selected paused mission so values never leak across missions
+  useEffect(() => {
+    setTopupCallsInput("");
+    setTopupPctInput("");
+  }, [selectedMissionId]);
+
+  // Incremental poll while a group run is active; throttle when tab/window is hidden
   const isRunning = Boolean(detail?.active_run || detail?.group?.status === "running");
   useEffect(() => {
     if (!activeGroupId || !isRunning) return;
-    const timer = window.setInterval(() => {
-      void loadDetail(activeGroupId);
+    let hiddenTicks = 0;
+    const poll = () => {
+      if (document.hidden) {
+        hiddenTicks += 1;
+        if (hiddenTicks % 4 !== 0) return;
+      } else {
+        hiddenTicks = 0;
+      }
+      void loadDetail(activeGroupId, { incremental: true });
       void loadGroups(true);
-    }, 1200);
-    return () => window.clearInterval(timer);
+    };
+    const timer = window.setInterval(poll, 1200);
+    const onVisible = () => {
+      if (!document.hidden) {
+        hiddenTicks = 0;
+        void loadDetail(activeGroupId, { incremental: true });
+        void loadGroups(true);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [activeGroupId, isRunning, loadDetail, loadGroups]);
 
   useEffect(() => {
@@ -750,10 +882,10 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
     setPickSessionId(m.session_id);
     setPickSessionTitle(m.session_title);
     const rawModel = (m.model_override || "").trim();
-    if (m.agent_type === "codex" && rawModel.includes("@")) {
-      const [base, eff] = rawModel.split("@", 2);
-      setPickModel((base || "").trim());
-      setPickEffort((eff || "").trim().toLowerCase());
+    if ((m.agent_type === "codex" || m.agent_type === "antigravity") && rawModel.includes("@")) {
+      const idxAt = rawModel.lastIndexOf("@");
+      setPickModel(rawModel.slice(0, idxAt).trim());
+      setPickEffort(rawModel.slice(idxAt + 1).trim().toLowerCase());
     } else {
       setPickModel(rawModel);
       setPickEffort("");
@@ -818,6 +950,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
         confirm_tool_install: editConfirmToolInstall,
         agent_timeout_minutes: Math.max(1, Math.min(120, Number(editTimeoutMinutes) || 30)),
         full_access_confirmed: editGroupAccess === "full_access",
+        auto_effort_enabled: editAutoEffortEnabled,
       });
       setShowGroupSettings(false);
       await loadDetail(detail.group.group_id);
@@ -874,7 +1007,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
         ? `${AGENT_LABELS[pickAgentType]?.name || pickAgentType} · ${pickSessionTitle.slice(0, 14)}`
         : AGENT_LABELS[pickAgentType]?.name || pickAgentType);
     const cleanModel = pickModel.trim();
-    const cleanEffort = pickAgentType === "codex" ? pickEffort.trim() : "";
+    const cleanEffort = pickAgentType === "codex" || pickAgentType === "antigravity" ? pickEffort.trim() : "";
     const combinedModel =
       cleanModel && cleanEffort
         ? `${cleanModel}@${cleanEffort}`
@@ -962,6 +1095,192 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
     });
   }, []);
 
+  const buildComposerBudgetSpec = (): { spec?: GroupTaskBudgetSpec; error?: string } => {
+    let maxCalls: number | null = null;
+    if (budgetMaxCalls.trim() !== "") {
+      const s = budgetMaxCalls.trim();
+      if (!/^[+-]?\d+$/.test(s)) {
+        return { error: `总调用次数硬上限「${s}」无效：必须为正整数（1～10000），留空表示不限制。` };
+      }
+      const iv = Number(s);
+      if (!Number.isInteger(iv) || iv < 1 || iv > 10000) {
+        return { error: `总调用次数硬上限「${s}」超出范围：必须为 1～10000 的正整数。` };
+      }
+      maxCalls = iv;
+    }
+    const winDefs: Array<[string, "codex" | "antigravity", string, string, string]> = [
+      [budgetCodex5h, "codex", "codex", "5h", "Codex 主池 · 5h 窗口"],
+      [budgetCodexWeek, "codex", "codex", "weekly", "Codex 主池 · 周窗口"],
+      [budgetAgyGemini5h, "antigravity", "gemini", "5h", "Antigravity Gemini · 5h 窗口"],
+      [budgetAgyGeminiWeek, "antigravity", "gemini", "weekly", "Antigravity Gemini · 周窗口"],
+      [budgetAgyClaude5h, "antigravity", "claude_gpt", "5h", "Antigravity Claude/GPT · 5h 窗口"],
+      [budgetAgyClaudeWeek, "antigravity", "claude_gpt", "weekly", "Antigravity Claude/GPT · 周窗口"],
+    ];
+    const windowBudgets: GroupTaskWindowBudget[] = [];
+    for (const [raw, agentType, pool, windowKey, label] of winDefs) {
+      const s = raw.trim();
+      if (s === "") continue;
+      const n = Number(s);
+      if (!Number.isFinite(n) || n <= 0 || n > 100) {
+        return { error: `「${label}」预算「${s}」无效：必须为大于 0 且不超过 100 的数值，留空表示不限制。` };
+      }
+      windowBudgets.push({
+        agent_type: agentType,
+        pool,
+        window_key: windowKey,
+        label,
+        max_pct_points: Number(n.toFixed(3)),
+      });
+    }
+    if (maxCalls === null && windowBudgets.length === 0) return {};
+    return {
+      spec: {
+        enabled: true,
+        max_calls: maxCalls,
+        window_budgets: windowBudgets,
+      },
+    };
+  };
+
+  const activeBudgetSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (budgetMaxCalls.trim() && Number(budgetMaxCalls) > 0) parts.push(`${Math.floor(Number(budgetMaxCalls))}次`);
+    if (budgetCodex5h.trim() && Number(budgetCodex5h) > 0) parts.push(`Codex 5h ${budgetCodex5h}pt`);
+    if (budgetCodexWeek.trim() && Number(budgetCodexWeek) > 0) parts.push(`Codex周 ${budgetCodexWeek}pt`);
+    if (budgetAgyGemini5h.trim() && Number(budgetAgyGemini5h) > 0) parts.push(`Gemini 5h ${budgetAgyGemini5h}pt`);
+    if (budgetAgyGeminiWeek.trim() && Number(budgetAgyGeminiWeek) > 0) parts.push(`Gemini周 ${budgetAgyGeminiWeek}pt`);
+    if (budgetAgyClaude5h.trim() && Number(budgetAgyClaude5h) > 0) parts.push(`Claude/GPT 5h ${budgetAgyClaude5h}pt`);
+    if (budgetAgyClaudeWeek.trim() && Number(budgetAgyClaudeWeek) > 0) parts.push(`Claude/GPT周 ${budgetAgyClaudeWeek}pt`);
+    return parts.join(" · ");
+  }, [
+    budgetMaxCalls,
+    budgetCodex5h,
+    budgetCodexWeek,
+    budgetAgyGemini5h,
+    budgetAgyGeminiWeek,
+    budgetAgyClaude5h,
+    budgetAgyClaudeWeek,
+  ]);
+
+  const handleSaveWakeupPolicy = async () => {
+    if (!detail || wpSaving) return;
+    setWpSaving(true);
+    try {
+      await edcaApi.groupUpdatePolicy(detail.group.group_id, {
+        quota_wakeup_buffer_minutes: Math.max(0, Math.min(60, Number(wpBufferMins) || 0)),
+        quota_fallback_wait_minutes: Math.max(5, Math.min(720, Number(wpFallbackMins) || 60)),
+        quota_max_retries: Math.max(1, Math.min(30, Number(wpMaxRetries) || 6)),
+      });
+      await loadDetail(detail.group.group_id);
+      flashToast("已保存额度恢复唤醒参数");
+    } catch (err: any) {
+      setErrorMsg(err?.message || "保存唤醒参数失败");
+    } finally {
+      setWpSaving(false);
+    }
+  };
+
+  const handleTopupMission = async (m: GroupMission, opts: { rebaseOnly?: boolean; rebase?: boolean } = {}) => {
+    if (!detail || missionActionBusy) return;
+    setErrorMsg("");
+    let addCalls = 0;
+    const addWin: Record<string, number> = {};
+    if (!opts.rebaseOnly) {
+      if (m.max_calls !== null && topupCallsInput.trim() !== "") {
+        const sc = topupCallsInput.trim();
+        if (!/^\d+$/.test(sc) || Number(sc) <= 0) {
+          setErrorMsg(`追加调用次数「${sc}」无效：必须为正整数。`);
+          return;
+        }
+        addCalls = Number(sc);
+      }
+      const winMap = m.budget_state?.windows || {};
+      if (Object.keys(winMap).length > 0 && topupPctInput.trim() !== "") {
+        const sp = topupPctInput.trim();
+        const pv = Number(sp);
+        if (!Number.isFinite(pv) || pv <= 0 || pv > 100) {
+          setErrorMsg(`追加百分点「${sp}」无效：必须为大于 0 且不超过 100 的数值。`);
+          return;
+        }
+        for (const [bkey, w] of Object.entries(winMap)) {
+          if (w.status === "exhausted" || w.status === "untrackable" || Object.keys(winMap).length === 1) {
+            addWin[bkey] = pv;
+          }
+        }
+      }
+      if (addCalls <= 0 && Object.keys(addWin).length === 0 && !opts.rebase) {
+        setErrorMsg("请先填写要追加的调用次数或百分点。");
+        return;
+      }
+    }
+    setMissionActionBusy(m.mission_id);
+    try {
+      const res = await edcaApi.groupTopupMission(detail.group.group_id, m.mission_id, {
+        ...(addCalls > 0 ? { add_calls: addCalls } : {}),
+        ...(Object.keys(addWin).length > 0 ? { add_window_pct: addWin } : {}),
+        rebase_windows: Boolean(opts.rebaseOnly || opts.rebase),
+        auto_resume: true,
+      });
+      if (!res.ok) {
+        setErrorMsg(res.error || "追加预算失败");
+      } else {
+        setTopupCallsInput("");
+        setTopupPctInput("");
+        flashToast(
+          opts.rebaseOnly
+            ? res.resumed
+              ? "已确认当前窗口基线并继续执行"
+              : "已确认当前窗口基线"
+            : res.resumed
+              ? "已追加任务预算并继续执行"
+              : "已追加任务预算"
+        );
+      }
+      await loadDetail(detail.group.group_id);
+      await loadGroups(true);
+    } catch (err: any) {
+      setErrorMsg(err?.message || "操作失败");
+    } finally {
+      setMissionActionBusy("");
+    }
+  };
+
+  const handleResumeMission = async (m: GroupMission) => {
+    if (!detail || missionActionBusy) return;
+    setMissionActionBusy(m.mission_id);
+    setErrorMsg("");
+    try {
+      const res = await edcaApi.groupResumeMission(detail.group.group_id, m.mission_id);
+      if (!res.ok) {
+        setErrorMsg(res.error || "继续任务失败");
+      } else {
+        flashToast("已恢复执行任务");
+      }
+      await loadDetail(detail.group.group_id);
+      await loadGroups(true);
+    } catch (err: any) {
+      setErrorMsg(err?.message || "继续任务失败");
+    } finally {
+      setMissionActionBusy("");
+    }
+  };
+
+  const handleCancelMission = async (m: GroupMission) => {
+    if (!detail || missionActionBusy) return;
+    setMissionActionBusy(m.mission_id);
+    setErrorMsg("");
+    try {
+      await edcaApi.groupCancelMission(detail.group.group_id, m.mission_id);
+      flashToast("已取消任务并作废关联唤醒预约");
+      await loadDetail(detail.group.group_id);
+      await loadGroups(true);
+    } catch (err: any) {
+      setErrorMsg(err?.message || "取消任务失败");
+    } finally {
+      setMissionActionBusy("");
+    }
+  };
+
   const handleSend = async (deliveryMode: "queue" | "interject" = "queue") => {
     if (!detail || (!draft.trim() && pendingAttachments.length === 0) || sending || uploadingFiles) return;
     const text = draft.trim();
@@ -969,6 +1288,20 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
     const midRun = isRunning;
     setSending(true);
     setErrorMsg("");
+    const effortMode: "follow_group" | "auto" | "manual" =
+      msgEffortChoice === "auto"
+        ? "auto"
+        : msgEffortChoice.startsWith("manual:")
+          ? "manual"
+          : "follow_group";
+    const manualEffort = msgEffortChoice.startsWith("manual:") ? msgEffortChoice.slice("manual:".length) : "";
+    const budgetBuilt = buildComposerBudgetSpec();
+    if (budgetBuilt.error) {
+      setErrorMsg(budgetBuilt.error);
+      setSending(false);
+      return;
+    }
+    const budgetSpec = budgetBuilt.spec;
     try {
       const res = await edcaApi.groupSendMessage(
         detail.group.group_id,
@@ -981,8 +1314,15 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
           max_steps: goalMaxSteps,
           budget_minutes: goalBudgetMins,
           delivery_mode: deliveryMode,
+          effort_mode: effortMode,
+          manual_effort: manualEffort || undefined,
+          budget: budgetSpec,
         }
       );
+      if (!res.ok) {
+        setErrorMsg(res.error || "发送失败");
+        return;
+      }
       pendingAttachments.forEach((a) => {
         if (a.previewUrl) {
           try {
@@ -994,9 +1334,21 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
       });
       setDraft("");
       setPendingAttachments([]);
+      // Reset one-shot budget & per-message effort after dispatch so they never leak to the next independent task!
+      setMsgEffortChoice("follow_group");
+      setBudgetMaxCalls("");
+      setBudgetCodex5h("");
+      setBudgetCodexWeek("");
+      setBudgetAgyGemini5h("");
+      setBudgetAgyGeminiWeek("");
+      setBudgetAgyClaude5h("");
+      setBudgetAgyClaudeWeek("");
+      setShowBudgetPanel(false);
       if (midRun) {
-        if (res.delivery_mode === "interject" || res.queued_followup) {
-          flashToast("已插话注入当前协作，Agent 将在下一步优先回应");
+        if (res.delivery_mode === "priority_queue" || res.priority_queued) {
+          flashToast("检测到独立预算/思考档位，已置顶为优先排队任务，当前任务完成后将按独立预算执行");
+        } else if (res.delivery_mode === "interject" || res.queued_followup) {
+          flashToast("已插话注入当前协作（沿用当前任务预算），Agent 将在下一步优先回应");
         } else {
           flashToast(`已加入待发送队列（共 ${res.queue_length ?? 1} 条），任务结束后自动发送`);
         }
@@ -1192,7 +1544,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               onClick={async () => {
                 const [res, qRes] = await Promise.all([
                   edcaApi.groupProbeAgents(true),
-                  edcaApi.groupQuotas().catch(() => ({ quotas: [], updated_at: "" })),
+                  edcaApi.groupQuotas(true).catch(() => ({ quotas: [], updated_at: "" })),
                 ]);
                 setAgents(res.agents || []);
                 setQuotas(qRes.quotas || []);
@@ -1505,6 +1857,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                     setEditAllowNetwork(Boolean(p?.allow_network));
                     setEditConfirmToolInstall(p?.confirm_tool_install !== false);
                     setEditTimeoutMinutes(Number(p?.agent_timeout_minutes || 240));
+                    setEditAutoEffortEnabled(Boolean(p?.auto_effort_enabled));
                     setShowGroupSettings(true);
                   }}
  >
@@ -1788,6 +2141,259 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               </div>
             )}
 
+            {/* Active / Paused / Terminal Mission Budget & Quota Wakeup Banner */}
+            {(() => {
+              const missions = detail.missions || [];
+              const pendingStatuses = new Set([
+                "paused_budget",
+                "paused_untrackable",
+                "paused_quota",
+                "paused_ready",
+                "paused_blocked",
+              ]);
+              const pendingMissions = missions.filter((x) => pendingStatuses.has(x.status));
+              const runningMission =
+                missions.find((x) => x.mission_id === detail.active_run?.mission_id) ||
+                missions.find((x) => x.status === "running" && x.budget_spec?.enabled);
+              const latestMission = missions[0];
+              const selectableMissions: GroupMission[] = runningMission
+                ? [runningMission, ...pendingMissions.filter((x) => x.mission_id !== runningMission.mission_id)]
+                : pendingMissions;
+              const activeMission =
+                selectableMissions.find((x) => x.mission_id === selectedMissionId) ||
+                selectableMissions[0] ||
+                (latestMission &&
+                ["failed", "cancelled"].includes(latestMission.status) &&
+                latestMission.mission_id !== dismissedTerminalMissionId
+                  ? latestMission
+                  : undefined);
+              if (!activeMission) return null;
+              const isBudgetPause =
+                activeMission.status === "paused_budget" || activeMission.status === "paused_untrackable";
+              const isQuotaPause = activeMission.status === "paused_quota";
+              const isRunningBudget = activeMission.status === "running" && activeMission.budget_spec?.enabled;
+              const isReady = activeMission.status === "paused_ready";
+              const isTerminalErr = activeMission.status === "failed" || activeMission.status === "cancelled" || activeMission.status === "paused_blocked";
+              if (!isBudgetPause && !isQuotaPause && !isRunningBudget && !isReady && !isTerminalErr) return null;
+              const winEntries = Object.values(activeMission.budget_state?.windows || {});
+              const linkedWakeup = (detail.schedules || []).find(
+                (s) => s.schedule_id === activeMission.wakeup_schedule_id && s.enabled
+              );
+              const maxRet = activeMission.wakeup_max_retries || linkedWakeup?.max_retries || 6;
+              const usedRet = Math.max(activeMission.wakeup_retries_used || 0, linkedWakeup?.retry_count || 0);
+              const remRet = Math.max(0, maxRet - usedRet);
+              const busyThis = missionActionBusy === activeMission.mission_id;
+              const shortStatusLabel = (st: string) =>
+                st === "paused_budget"
+                  ? "预算暂停"
+                  : st === "paused_untrackable"
+                    ? "基线暂停"
+                    : st === "paused_quota"
+                      ? "额度暂停"
+                      : st === "paused_ready"
+                        ? "可继续"
+                        : st === "paused_blocked"
+                          ? "待确认"
+                          : "运行中";
+              return (
+                <div className={`gc-mission-bar ${isBudgetPause || isTerminalErr ? "budget" : isQuotaPause ? "quota" : ""}`}>
+                  {selectableMissions.length > 1 && (
+                    <div className="gc-mission-switcher">
+                      <span style={{ fontSize: 11, color: "var(--ink-muted)", fontWeight: 600 }}>
+                        待处理任务 ({selectableMissions.length})：
+                      </span>
+                      {selectableMissions.map((pm) => {
+                        const isSel = pm.mission_id === activeMission.mission_id;
+                        const snippet = (pm.prompt_preview || pm.user_prompt || "").replace(/\s+/g, " ").trim();
+                        return (
+                          <button
+                            key={pm.mission_id}
+                            type="button"
+                            className={`gc-mission-tab ${isSel ? "active" : ""}`}
+                            title={`#${pm.mission_id.slice(-6)} · ${shortStatusLabel(pm.status)} · ${snippet}`}
+                            onClick={() => setSelectedMissionId(pm.mission_id)}
+                          >
+                            <span className="mono">#{pm.mission_id.slice(-6)}</span>
+                            <span>{shortStatusLabel(pm.status)}</span>
+                            {snippet && <span className="gc-mission-tab-snippet">{snippet}</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <div className="gc-mission-bar-head">
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <span
+                        className={`gc-mission-kind-tag ${
+                          isBudgetPause || isTerminalErr ? "budget" : isQuotaPause ? "quota" : "running"
+                        }`}
+                      >
+                        {activeMission.status === "paused_budget"
+                          ? "用户设定的任务预算上限 · 已暂停"
+                          : activeMission.status === "paused_untrackable"
+                            ? "任务预算暂停 · 窗口无法可靠续算"
+                            : isQuotaPause
+                              ? linkedWakeup
+                                ? "个人订阅额度耗尽 · 等待自动唤醒"
+                                : "个人订阅额度耗尽 · 自动唤醒已停止"
+                              : activeMission.status === "failed"
+                                ? "任务执行失败"
+                                : activeMission.status === "cancelled"
+                                  ? "任务已取消"
+                                  : activeMission.status === "paused_blocked"
+                                    ? "目标阻塞 · 需人工确认"
+                                    : isReady
+                                      ? "任务已解锁 · 可继续执行"
+                                      : "任务资金实时监控中"}
+                      </span>
+                      <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                        #{activeMission.mission_id.slice(-6)}
+                      </span>
+                      {activeMission.difficulty?.suggested_effort && (
+                        <span className="gc-effort-badge" title={activeMission.difficulty.reason || ""}>
+                          难度建议: {activeMission.difficulty.suggested_effort}
+                        </span>
+                      )}
+                    </div>
+                    <div className="gc-mission-metrics">
+                      {activeMission.max_calls !== null && (
+                        <span>
+                          调用次数：<strong>{activeMission.calls_used}</strong> / {activeMission.max_calls}
+                          {activeMission.calls_reserved > 0 ? ` (+${activeMission.calls_reserved}在途)` : ""}
+                        </span>
+                      )}
+                      {winEntries.map((w) => (
+                        <span key={w.budget_key}>
+                          {w.label}：<strong>{Number(w.used_pct_points || 0).toFixed(1)}</strong> /{" "}
+                          {Number(w.max_pct_points || 0).toFixed(1)} pt
+                          {w.last_remaining_pct !== null ? ` (窗余 ${Number(w.last_remaining_pct).toFixed(1)}%)` : ""}
+                        </span>
+                      ))}
+                      {isQuotaPause && (
+                        <span>
+                          剩余自动重试：<strong>{remRet}</strong> / {maxRet} 次
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {activeMission.pause_reason && (
+                    <div style={{ fontSize: 11.5, color: "var(--ink-primary)", lineHeight: 1.45 }}>
+                      {activeMission.pause_reason}
+                    </div>
+                  )}
+                  {isQuotaPause && linkedWakeup && (
+                    <div className="gc-budget-note">
+                      预计复核唤醒：{linkedWakeup.next_run_at.replace("T", " ").slice(0, 16)} · 剩余重试：{remRet}/{maxRet} 次 · 提示：应用关闭期间将在下次启动时自动补查。
+                    </div>
+                  )}
+                  {isBudgetPause && (
+                    <div className="gc-mission-actions">
+                      {activeMission.status === "paused_untrackable" && (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          style={{ height: 26, fontSize: 11.5, padding: "0 10px" }}
+                          disabled={busyThis}
+                          onClick={() => void handleTopupMission(activeMission, { rebaseOnly: true })}
+                        >
+                          仅确认当前基线并继续
+                        </button>
+                      )}
+                      {activeMission.max_calls !== null && (
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5 }}>
+                          <span>追加次数</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={500}
+                            step={1}
+                            placeholder="留空不加"
+                            className="search-input"
+                            style={{ width: 74, height: 26, fontSize: 11.5 }}
+                            value={topupCallsInput}
+                            onChange={(e) => setTopupCallsInput(e.target.value)}
+                          />
+                        </label>
+                      )}
+                      {winEntries.length > 0 && (
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5 }}>
+                          <span>追加百分点</span>
+                          <input
+                            type="number"
+                            min={0.5}
+                            max={100}
+                            step={0.5}
+                            placeholder="留空不加"
+                            className="search-input"
+                            style={{ width: 74, height: 26, fontSize: 11.5 }}
+                            value={topupPctInput}
+                            onChange={(e) => setTopupPctInput(e.target.value)}
+                          />
+                        </label>
+                      )}
+                      <button
+                        type="button"
+                        className={`btn ${activeMission.status === "paused_untrackable" ? "btn-ghost" : "btn-primary"}`}
+                        style={{ height: 26, fontSize: 11.5, padding: "0 10px" }}
+                        disabled={busyThis}
+                        onClick={() =>
+                          void handleTopupMission(activeMission, {
+                            rebase: activeMission.status === "paused_untrackable",
+                          })
+                        }
+                      >
+                        追加并继续
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ height: 26, fontSize: 11.5, padding: "0 8px" }}
+                        disabled={busyThis}
+                        onClick={() => void handleCancelMission(activeMission)}
+                      >
+                        取消任务
+                      </button>
+                    </div>
+                  )}
+                  {(isQuotaPause || isReady) && (
+                    <div className="gc-mission-actions">
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        style={{ height: 26, fontSize: 11.5, padding: "0 10px" }}
+                        disabled={busyThis || isRunning}
+                        onClick={() => void handleResumeMission(activeMission)}
+                      >
+                        <Play size={11} />
+                        立即手动继续
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ height: 26, fontSize: 11.5, padding: "0 8px" }}
+                        disabled={busyThis}
+                        onClick={() => void handleCancelMission(activeMission)}
+                      >
+                        取消任务与唤醒
+                      </button>
+                    </div>
+                  )}
+                  {isTerminalErr && (
+                    <div className="gc-mission-actions">
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ height: 24, fontSize: 11, padding: "0 8px" }}
+                        onClick={() => setDismissedTerminalMissionId(activeMission.mission_id)}
+                      >
+                        关闭提示
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             {/* Message Feed */}
             <div
               className="gc-s092"
@@ -1890,6 +2496,18 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                         )}
                         {m.meta?.task_title && (
                           <span className="gc-s096">任务：{m.meta.task_title}</span>
+                        )}
+                        {m.meta?.effort && (m.meta.effort.effective_effort || m.meta.effort.fallback_applied) && (
+                          <span
+                            className={`gc-effort-badge ${m.meta.effort.fallback_applied ? "fallback" : ""}`}
+                            title={m.meta.effort.reason || m.meta.effort.fallback_reason || ""}
+                          >
+                            {m.meta.effort.fallback_applied
+                              ? `思考: 建议${m.meta.effort.requested_effort || m.meta.effort.suggested_effort || "-"} → ${m.meta.effort.effective_effort || "默认"} (已回退)`
+                              : m.meta.effort.suggested_effort && m.meta.effort.suggested_effort !== m.meta.effort.effective_effort
+                                ? `思考: ${m.meta.effort.effective_effort}（建议 ${m.meta.effort.suggested_effort}）`
+                                : `思考: ${m.meta.effort.effective_effort}`}
+                          </span>
                         )}
                         {m.meta?.session_id && (
                           <span className="gc-s097">
@@ -2132,6 +2750,142 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                   })}
                 </div>
               )}
+              {/* Optional Task Budget ("任务资金") Collapsible Panel */}
+              {showBudgetPanel && (
+                <div className="gc-budget-drawer">
+                  <div className="gc-mission-bar-head">
+                    <strong>任务资金（本次任务可选预算，留空表示不限制）</strong>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ height: 22, fontSize: 11, padding: "0 6px" }}
+                        onClick={() => {
+                          setBudgetMaxCalls("");
+                          setBudgetCodex5h("");
+                          setBudgetCodexWeek("");
+                          setBudgetAgyGemini5h("");
+                          setBudgetAgyGeminiWeek("");
+                          setBudgetAgyClaude5h("");
+                          setBudgetAgyClaudeWeek("");
+                        }}
+                      >
+                        清空限制
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        style={{ height: 22, fontSize: 11, padding: "0 6px" }}
+                        onClick={() => setShowBudgetPanel(false)}
+                      >
+                        收起
+                      </button>
+                    </div>
+                  </div>
+                  <div className="gc-budget-grid">
+                    <label className="gc-budget-field">
+                      <span>总调用次数硬上限（全任务统一）</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={1000}
+                        className="search-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        placeholder="不限制（如 30）"
+                        value={budgetMaxCalls}
+                        onChange={(e) => setBudgetMaxCalls(e.target.value)}
+                      />
+                    </label>
+                    <label className="gc-budget-field">
+                      <span>Codex 主池 · 5h 窗口（百分点）</span>
+                      <input
+                        type="number"
+                        min={0.5}
+                        max={100}
+                        step={0.5}
+                        className="search-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        placeholder="如 15（60%→45%暂停）"
+                        value={budgetCodex5h}
+                        onChange={(e) => setBudgetCodex5h(e.target.value)}
+                      />
+                    </label>
+                    <label className="gc-budget-field">
+                      <span>Codex 主池 · 周窗口（百分点）</span>
+                      <input
+                        type="number"
+                        min={0.5}
+                        max={100}
+                        step={0.5}
+                        className="search-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        placeholder="不限制"
+                        value={budgetCodexWeek}
+                        onChange={(e) => setBudgetCodexWeek(e.target.value)}
+                      />
+                    </label>
+                    <label className="gc-budget-field">
+                      <span>Antigravity Gemini · 5h 窗口（百分点）</span>
+                      <input
+                        type="number"
+                        min={0.5}
+                        max={100}
+                        step={0.5}
+                        className="search-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        placeholder="如 10"
+                        value={budgetAgyGemini5h}
+                        onChange={(e) => setBudgetAgyGemini5h(e.target.value)}
+                      />
+                    </label>
+                    <label className="gc-budget-field">
+                      <span>Antigravity Gemini · 周窗口（百分点）</span>
+                      <input
+                        type="number"
+                        min={0.5}
+                        max={100}
+                        step={0.5}
+                        className="search-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        placeholder="不限制"
+                        value={budgetAgyGeminiWeek}
+                        onChange={(e) => setBudgetAgyGeminiWeek(e.target.value)}
+                      />
+                    </label>
+                    <label className="gc-budget-field">
+                      <span>Antigravity Claude/GPT · 5h 窗口（百分点）</span>
+                      <input
+                        type="number"
+                        min={0.5}
+                        max={100}
+                        step={0.5}
+                        className="search-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        placeholder="不限制"
+                        value={budgetAgyClaude5h}
+                        onChange={(e) => setBudgetAgyClaude5h(e.target.value)}
+                      />
+                    </label>
+                    <label className="gc-budget-field">
+                      <span>Antigravity Claude/GPT · 周窗口（百分点）</span>
+                      <input
+                        type="number"
+                        min={0.5}
+                        max={100}
+                        step={0.5}
+                        className="search-input"
+                        style={{ height: 28, fontSize: 12 }}
+                        placeholder="不限制"
+                        value={budgetAgyClaudeWeek}
+                        onChange={(e) => setBudgetAgyClaudeWeek(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="gc-budget-note">
+                    说明：各账户/模型池/窗口分别独立核算，不跨池相加；默认不限制、不自动充值。调用次数在并发启动前原子预留，严格不超发；订阅窗口百分点受账户其他活动及窗口数值精度影响，单次在途调用可能略微超过剩余百分点。用户预算上限耗尽时自动暂停，<strong>绝不通过额度唤醒自动突破</strong>。
+                  </div>
+                </div>
+              )}
               <div
                 className="gc-composer-box"
                 style={{
@@ -2351,6 +3105,50 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                         </div>
                       )}
                     </div>
+
+                    {/* Per-message Thinking Effort selector */}
+                    <select
+                      className="space-select"
+                      title="本次消息思考强度：明确手动优先；选择自动会覆盖群与成员默认；跟随群时尊重成员手动档位"
+                      value={msgEffortChoice}
+                      onChange={(e) => setMsgEffortChoice(e.target.value)}
+                      style={{ height: 28, fontSize: 12, borderRadius: 999, padding: "0 10px" }}
+                    >
+                      <option value="follow_group">
+                        思考：{detail.group.policy?.auto_effort_enabled ? "跟随群(自动)" : "跟随群(默认)"}
+                      </option>
+                      <option value="auto">思考：本次自动评估</option>
+                      <option value="manual:low">思考：手动 轻度(low)</option>
+                      <option value="manual:medium">思考：手动 中度(medium)</option>
+                      <option value="manual:high">思考：手动 深度(high)</option>
+                      <option value="manual:xhigh">思考：手动 极深(xhigh)</option>
+                      <option value="manual:max">思考：手动 极限(max)</option>
+                    </select>
+
+                    {/* Task Budget ("任务资金") Toggle Pill */}
+                    <button
+                      type="button"
+                      onClick={() => setShowBudgetPanel((v) => !v)}
+                      title="为本次任务设置可选的调用次数上限或订阅窗口百分点预算"
+                      style={{
+                        height: 28,
+                        padding: "0 10px",
+                        borderRadius: 999,
+                        fontSize: 12,
+                        fontWeight: activeBudgetSummary ? 600 : 400,
+                        border: `1px solid ${activeBudgetSummary ? "rgba(245, 158, 11, 0.55)" : "var(--border-hairline)"}`,
+                        background: activeBudgetSummary ? "rgba(245, 158, 11, 0.14)" : "var(--bg-elevated)",
+                        color: activeBudgetSummary ? "var(--status-warn)" : "var(--ink-secondary)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 4,
+                        cursor: "pointer",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      <Gauge size={13} />
+                      <span>{activeBudgetSummary ? `资金：${activeBudgetSummary}` : "任务资金"}</span>
+                    </button>
 
                     <button
                       type="button"
@@ -2828,7 +3626,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                       await edcaApi.groupUpdatePolicy(detail.group.group_id, {
                         quota_auto_wakeup: e.target.checked,
                       });
-                      flashToast(e.target.checked ? "已开启额度不足自动定点唤醒" : "已关闭额度不足自动定点唤醒");
+                      flashToast(e.target.checked ? "已开启额度恢复自动唤醒" : "已关闭额度恢复自动唤醒并作废旧预约");
                       await loadDetail(detail.group.group_id);
                     } catch (err: any) {
                       setErrorMsg(err?.message || "更新策略失败");
@@ -2837,12 +3635,62 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                   className="gc-s163"
                 />
                 <div className="gc-s164">
-                  <span className="gc-s165">额度不足自动定点唤醒</span>
+                  <span className="gc-s165">个人订阅额度耗尽自动唤醒</span>
                   <span className="gc-s166">
-                    遇到限流/额度用尽时自动读取重置时间并预约单次唤醒继续工作（Codex / Antigravity 精确到重置时间 +3m）
+                    仅针对真正订阅额度耗尽生效（不绕过用户设定的任务预算上限，不误判鉴权/探测失败）；多个阻塞窗口取最晚重置时间加缓冲。应用关闭期间由下次启动自动补查。
                   </span>
                 </div>
               </label>
+
+              <div className="gc-wakeup-policy-box">
+                <div className="gc-wakeup-policy-grid">
+                  <label className="gc-budget-field">
+                    <span>重置缓冲(分)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={60}
+                      className="search-input"
+                      style={{ height: 26, fontSize: 11.5 }}
+                      value={wpBufferMins}
+                      onChange={(e) => setWpBufferMins(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="gc-budget-field">
+                    <span>未知复查(分)</span>
+                    <input
+                      type="number"
+                      min={5}
+                      max={720}
+                      className="search-input"
+                      style={{ height: 26, fontSize: 11.5 }}
+                      value={wpFallbackMins}
+                      onChange={(e) => setWpFallbackMins(Number(e.target.value))}
+                    />
+                  </label>
+                  <label className="gc-budget-field">
+                    <span>最大重试(次)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={30}
+                      className="search-input"
+                      style={{ height: 26, fontSize: 11.5 }}
+                      value={wpMaxRetries}
+                      onChange={(e) => setWpMaxRetries(Number(e.target.value))}
+                    />
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ height: 24, fontSize: 11.5, alignSelf: "flex-end" }}
+                  disabled={wpSaving}
+                  onClick={() => void handleSaveWakeupPolicy()}
+                >
+                  {wpSaving ? "保存中…" : "保存唤醒参数"}
+                </button>
+              </div>
 
               {(detail.schedules || []).length === 0 ? (
                 <div className="gc-s167">
@@ -2874,14 +3722,17 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                       }}
                     >
                       <div className="gc-s023">
-                        <strong className="gc-s168">
-                          {s.title}
-                        </strong>
+                        <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                          {s.schedule_kind === "quota_wakeup" && <span className="gc-wakeup-tag">自动唤醒</span>}
+                          <strong className="gc-s168">
+                            {s.title}
+                          </strong>
+                        </div>
                         <button
                           className={`gc-s169 ${`btn ${s.enabled ? "btn-primary" : "btn-ghost"}`}`}
                           onClick={() => void handleToggleSchedule(s)}
  >
-                          {s.enabled ? "运行中" : "已暂停"}
+                          {s.enabled ? (s.schedule_kind === "quota_wakeup" ? "等待中" : "运行中") : "已停用"}
                         </button>
                       </div>
 
@@ -2889,6 +3740,14 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                         <span className="mono gc-s171" >{freqLabel}</span>
                         <span>·</span>
                         <span>{targetMember ? `@${targetMember.display_name}` : "全群统筹"}</span>
+                        {s.schedule_kind === "quota_wakeup" && (
+                          <>
+                            <span>·</span>
+                            <span>
+                              剩余重试 {Math.max(0, (s.max_retries || 6) - (s.retry_count || 0))}/{s.max_retries || 6} 次
+                            </span>
+                          </>
+                        )}
                         {s.run_count > 0 && (
                           <>
                             <span>·</span>
@@ -2899,8 +3758,11 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
 
                       {s.enabled && s.next_run_at && (
                         <div className="mono gc-s082" >
-                          下次执行：{s.next_run_at.replace("T", " ").slice(0, 16)}
+                          预计复核：{s.next_run_at.replace("T", " ").slice(0, 16)}
                         </div>
+                      )}
+                      {s.schedule_kind === "quota_wakeup" && s.wakeup_meta?.reason && (
+                        <div className="gc-budget-note">{String(s.wakeup_meta.reason)}</div>
                       )}
 
                       {s.last_status === "error" && s.last_error && (
@@ -2956,8 +3818,18 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
         >
           <div className="gc-s180">
             <div className="gc-s181">
-              <Check size={15} />
-              <span>任务完成报告 · {completionReport.groupName}</span>
+              {completionReport.kind === "completed" ? <Check size={15} /> : <Clock size={15} />}
+              <span>
+                {completionReport.kind === "paused_budget"
+                  ? `任务预算已暂停 · ${completionReport.groupName}`
+                  : completionReport.kind === "paused_quota"
+                    ? `订阅额度暂停（等待唤醒） · ${completionReport.groupName}`
+                    : completionReport.kind === "failed"
+                      ? `任务执行失败 · ${completionReport.groupName}`
+                      : completionReport.kind === "cancelled"
+                        ? `任务已取消 · ${completionReport.groupName}`
+                        : `任务完成报告 · ${completionReport.groupName}`}
+              </span>
             </div>
             <button
               type="button"
@@ -3343,6 +4215,14 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               </div>
             </div>
             <label className="gc-s212">
+              <input
+                type="checkbox"
+                checked={editAutoEffortEnabled}
+                onChange={(e) => setEditAutoEffortEnabled(e.target.checked)}
+              />
+              <span>按任务难度自动调整思考强度（简单→low / 常规→medium / 复杂→high；手动指定优先，不额外调模型）</span>
+            </label>
+            <label className="gc-s212">
               <input type="checkbox" checked={editGroupAutoSave} onChange={(e) => setEditGroupAutoSave(e.target.checked)} />
               <span>每轮最终汇总自动存入 EDCA 记忆</span>
             </label>
@@ -3671,7 +4551,8 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
               <div
                 style={{
                   display: "grid",
-                  gridTemplateColumns: pickAgentType === "codex" ? "1.5fr 1fr" : "1fr",
+                  gridTemplateColumns:
+                    pickAgentType === "codex" || pickAgentType === "antigravity" ? "1.5fr 1fr" : "1fr",
                   gap: 8,
                 }}
               >
@@ -3711,16 +4592,31 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                   <option value="__custom__">手动输入其他模型 ID…</option>
                 </select>
 
-                {pickAgentType === "codex" && (() => {
-                  const allOpts = modelCatalog?.effort_options || [
-                    { id: "", label: "沿用默认推理强度" },
-                    { id: "low", label: "轻度 (low)" },
-                    { id: "medium", label: "中度 (medium)" },
-                    { id: "high", label: "深度 (high)" },
-                    { id: "xhigh", label: "极深 (xhigh)" },
-                    { id: "max", label: "极限 (max)" },
-                    { id: "minimal", label: "极轻 (minimal)" },
-                  ];
+                {(pickAgentType === "codex" || pickAgentType === "antigravity") && (() => {
+                  const defaultFallbackOpts =
+                    pickAgentType === "antigravity"
+                      ? [
+                          { id: "", label: "沿用默认思考强度" },
+                          { id: "none", label: "关闭 (none)" },
+                          { id: "low", label: "轻度 (low)" },
+                          { id: "medium", label: "中度 (medium)" },
+                          { id: "high", label: "深度 (high)" },
+                          { id: "xhigh", label: "极深 (xhigh)" },
+                          { id: "max", label: "极限 (max)" },
+                        ]
+                      : [
+                          { id: "", label: "沿用默认推理强度" },
+                          { id: "low", label: "轻度 (low)" },
+                          { id: "medium", label: "中度 (medium)" },
+                          { id: "high", label: "深度 (high)" },
+                          { id: "xhigh", label: "极深 (xhigh)" },
+                          { id: "max", label: "极限 (max)" },
+                          { id: "minimal", label: "极轻 (minimal)" },
+                        ];
+                  const allOpts =
+                    modelCatalog?.effort_options && modelCatalog.effort_options.length > 0
+                      ? modelCatalog.effort_options
+                      : defaultFallbackOpts;
                   const selectedMeta = (modelCatalog?.models || []).find((m) => m.id === pickModel);
                   const allowed = selectedMeta?.efforts && selectedMeta.efforts.length > 0 ? selectedMeta.efforts : null;
                   const visibleOpts = allowed

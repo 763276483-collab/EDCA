@@ -414,7 +414,11 @@ function buildSessionPath(
   return s ? `${base}?${s}` : base;
 }
 
+type PhoneTransport=(method:string,path:string,body?:unknown,signal?:AbortSignal)=>Promise<unknown>;
+let phoneTransport:PhoneTransport|undefined;
+export function usePhoneTransport(send:PhoneTransport){phoneTransport=send}
 async function req<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  if (phoneTransport) return phoneTransport(method,path,body,signal) as Promise<T>;
   const res = await fetch(`${_baseUrl}${path}`, {
     method,
     headers: { "Content-Type": "application/json", "X-EDCA-Token": _token },
@@ -455,11 +459,11 @@ async function req<T>(method: string, path: string, body?: unknown, signal?: Abo
 }
 
 export const edcaApi = {
-  getMemoryGraph: (params: { space?: string; q?: string } = {}) => {
+  getMemoryGraph: (params: { space?: string; q?: string } = {}, signal?: AbortSignal) => {
     const qs = new URLSearchParams();
     if (params.space) qs.set("space", params.space);
     if (params.q) qs.set("q", params.q);
-    return req<MemoryGraphPayload>("GET", `/api/memories/graph?${qs.toString()}`);
+    return req<MemoryGraphPayload>("GET", `/api/memories/graph?${qs.toString()}`, undefined, signal);
   },
   fuseMemories: (payload: {
     source_ids: string[];
@@ -712,7 +716,11 @@ export const edcaApi = {
       `/api/groups/sessions?agent_type=${encodeURIComponent(agent_type)}&limit=${limit}`
     ),
   groupList: () => req<{ groups: AgentGroupSummary[] }>("GET", "/api/groups"),
-  groupDetail: (group_id: string) => req<AgentGroupDetail>("GET", `/api/groups/${group_id}`),
+  groupDetail: (group_id: string, after_message_id?: string) =>
+    req<AgentGroupDetail>(
+      "GET",
+      `/api/groups/${group_id}${after_message_id ? `?after_message_id=${encodeURIComponent(after_message_id)}` : ""}`
+    ),
   groupCreate: (payload: {
     name: string;
     description?: string;
@@ -774,17 +782,24 @@ export const edcaApi = {
       max_steps?: number;
       budget_minutes?: number;
       delivery_mode?: "queue" | "interject";
+      effort_mode?: "follow_group" | "auto" | "manual";
+      manual_effort?: string;
+      budget?: GroupTaskBudgetSpec;
     }
   ) =>
     req<{
       ok: boolean;
       run_id?: string;
+      mission_id?: string;
+      mission?: GroupMission;
       message?: GroupMessage;
       queued?: boolean;
+      priority_queued?: boolean;
       queued_followup?: boolean;
       delivery_mode?: string;
       queue_length?: number;
       queued_messages?: QueuedGroupMessage[];
+      error?: string;
     }>("POST", `/api/groups/${group_id}/messages`, {
       content,
       ...(target_member_id ? { target_member_id } : {}),
@@ -794,7 +809,40 @@ export const edcaApi = {
       ...(opts?.max_steps ? { max_steps: opts.max_steps } : {}),
       ...(opts?.budget_minutes ? { budget_minutes: opts.budget_minutes } : {}),
       ...(opts?.delivery_mode ? { delivery_mode: opts.delivery_mode } : {}),
+      ...(opts?.effort_mode ? { effort_mode: opts.effort_mode } : {}),
+      ...(opts?.manual_effort ? { manual_effort: opts.manual_effort } : {}),
+      ...(opts?.budget ? { budget: opts.budget } : {}),
     }),
+  groupListMissions: (group_id: string) =>
+    req<{ ok: boolean; missions: GroupMission[] }>("GET", `/api/groups/${group_id}/missions`),
+  groupTopupMission: (
+    group_id: string,
+    mission_id: string,
+    payload: {
+      add_calls?: number;
+      add_window_pct?: Record<string, number>;
+      rebase_windows?: boolean;
+      auto_resume?: boolean;
+      note?: string;
+    }
+  ) =>
+    req<{ ok: boolean; mission?: GroupMission; resumed?: boolean; run_id?: string; resume_error?: string; error?: string }>(
+      "POST",
+      `/api/groups/${group_id}/missions/${mission_id}/topup`,
+      payload
+    ),
+  groupResumeMission: (group_id: string, mission_id: string) =>
+    req<{ ok: boolean; run_id?: string; mission_id?: string; error?: string }>(
+      "POST",
+      `/api/groups/${group_id}/missions/${mission_id}/resume`,
+      {}
+    ),
+  groupCancelMission: (group_id: string, mission_id: string) =>
+    req<{ ok: boolean; mission?: GroupMission; error?: string }>(
+      "POST",
+      `/api/groups/${group_id}/missions/${mission_id}/cancel`,
+      {}
+    ),
   groupDeleteQueuedMessage: (group_id: string, queue_id: string) =>
     req<{ ok: boolean; queued_messages?: QueuedGroupMessage[]; error?: string }>(
       "DELETE",
@@ -815,7 +863,8 @@ export const edcaApi = {
   fsOpen: (path: string, reveal = false) =>
     req<{ ok: boolean; path?: string; error?: string }>("POST", "/api/fs/open", { path, reveal }),
   groupCancelRun: (group_id: string) => req<{ ok: boolean; cancelled: boolean }>("POST", `/api/groups/${group_id}/cancel`, {}),
-  groupQuotas: () => req<{ quotas: AgentQuotaInfo[]; updated_at: string }>("GET", "/api/groups/quotas"),
+  groupQuotas: (refresh = false) =>
+    req<{ quotas: AgentQuotaInfo[]; updated_at: string }>("GET", `/api/groups/quotas${refresh ? "?refresh=1" : ""}`),
   usageReport: (params?: { year?: number; source?: UsageSourceKey; refresh?: boolean }) => {
     const qs = new URLSearchParams();
     if (params?.year) qs.set("year", String(params.year));
@@ -908,6 +957,7 @@ export const edcaApi = {
     local_hostname?: string;
   }) => req<DeviceLinkStatus>("POST", "/api/device-link/role", payload),
   deviceLinkProbeHost: () => req<DeviceLinkStatus>("POST", "/api/device-link/probe-host", {}),
+  deviceLinkSyncNow: () => req<DeviceLinkStatus>("POST", "/api/device-link/sync-now", {}),
   deviceLinkExportClientKit: () =>
     req<DeviceLinkClientKitResult>("POST", "/api/device-link/export-client-kit", {}),
   // Cross-Project Experience Distillation API
@@ -978,6 +1028,18 @@ export interface DeviceLinkProbeResult {
   checked_at: string;
 }
 
+export interface DeviceLinkMirrorSync {
+  enabled: boolean;
+  host_online: boolean | null;
+  failover_active: boolean;
+  last_sync_at: string;
+  last_host_seen_at: string;
+  synced_count: number;
+  local_count?: number;
+  pending_push_count: number;
+  last_error: string;
+}
+
 export interface DeviceLinkStatus {
   ok: boolean;
   available: boolean;
@@ -989,6 +1051,8 @@ export interface DeviceLinkStatus {
   target_port?: number;
   local_hostname?: string;
   last_probe?: DeviceLinkProbeResult | null;
+  mirror_sync?: DeviceLinkMirrorSync | null;
+  sync_result?: Record<string, any>;
   state: "stopped" | "starting" | "needs_login" | "running" | "error" | string;
   mode: string;
   hostname: string;
@@ -1019,9 +1083,11 @@ export interface GroupPolicy {
   watchdog_check_minutes?: number;
   full_access_confirmed: boolean;
   member_digests?: Record<string, string>;
+  auto_effort_enabled?: boolean;
   quota_auto_wakeup?: boolean;
   quota_wakeup_buffer_minutes?: number;
   quota_fallback_wait_minutes?: number;
+  quota_max_retries?: number;
 }
 
 export type UsageSourceKey = "all" | "codex" | "antigravity" | "dsh";
@@ -1135,7 +1201,98 @@ export interface AgentQuotaInfo {
   quota_source?: string;
   quota_stale?: boolean;
   plan_type?: string;
-  quota_rows?: Array<{ label: string; remaining: string; reset_at?: string }>;
+  quota_rows?: Array<{
+    label: string;
+    remaining: string;
+    reset_at?: string;
+    agent_type?: string;
+    pool?: string;
+    pool_label?: string;
+    window_key?: string;
+    window_minutes?: number | null;
+    remaining_pct?: number | null;
+    used_pct?: number | null;
+    reset_ts?: number | null;
+    reset_iso?: string;
+    exhausted?: boolean;
+  }>;
+}
+
+export interface GroupTaskWindowBudget {
+  budget_key?: string;
+  agent_type: "codex" | "antigravity";
+  pool: string;
+  window_key: string;
+  label?: string;
+  max_pct_points: number;
+}
+
+export interface GroupTaskBudgetSpec {
+  enabled?: boolean;
+  max_calls?: number | null;
+  window_budgets?: GroupTaskWindowBudget[];
+}
+
+export interface GroupTaskBudgetWindowState {
+  budget_key: string;
+  agent_type: string;
+  pool: string;
+  window_key: string;
+  label: string;
+  max_pct_points: number;
+  carried_used_pct_points?: number;
+  used_pct_points: number;
+  baseline_remaining_pct: number | null;
+  baseline_reset_ts: number | null;
+  last_remaining_pct: number | null;
+  last_checked_at: string;
+  status: string;
+  status_reason: string;
+}
+
+export interface GroupMission {
+  mission_id: string;
+  group_id: string;
+  source_message_id: string;
+  mode: string;
+  target_member_id: string;
+  user_prompt: string;
+  prompt_preview?: string;
+  effort_mode: "follow_group" | "auto" | "manual" | string;
+  manual_effort: string;
+  difficulty: {
+    level?: string;
+    suggested_effort?: string;
+    reason?: string;
+    signals?: string[];
+  };
+  budget_spec: GroupTaskBudgetSpec;
+  budget_state: {
+    windows?: Record<string, GroupTaskBudgetWindowState>;
+    topup_history?: Array<Record<string, any>>;
+  };
+  max_calls: number | null;
+  calls_used: number;
+  calls_reserved: number;
+  status:
+    | "running"
+    | "queued"
+    | "paused_budget"
+    | "paused_quota"
+    | "paused_untrackable"
+    | "paused_ready"
+    | "completed"
+    | "cancelled"
+    | "failed"
+    | string;
+  pause_kind: string;
+  pause_reason: string;
+  checkpoint: Record<string, any>;
+  wakeup_schedule_id: string;
+  wakeup_retries_used: number;
+  wakeup_max_retries: number;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface MemberContextStats {
@@ -1248,10 +1405,15 @@ export interface GroupTask {
 
 export interface GroupActiveRun {
   run_id: string;
+  mission_id?: string;
   phase: string;
   active_members: string[];
   round_index: number;
   cancelled: boolean;
+  quota_paused?: boolean;
+  budget_paused?: boolean;
+  pause_kind?: string;
+  pause_reason?: string;
   elapsed_sec?: number;
   followup_count?: number;
   pending_followups?: number;
@@ -1301,6 +1463,12 @@ export interface GroupSchedule {
   last_status: string;
   last_error: string;
   run_count: number;
+  mission_id?: string;
+  step_key?: string;
+  schedule_kind?: "manual" | "quota_wakeup" | string;
+  retry_count?: number;
+  max_retries?: number;
+  wakeup_meta?: Record<string, any>;
   created_at: string;
   updated_at: string;
 }
@@ -1325,8 +1493,10 @@ export interface AgentGroupDetail {
   tasks: GroupTask[];
   schedules?: GroupSchedule[];
   goals?: GroupGoal[];
+  missions?: GroupMission[];
   active_run: GroupActiveRun | null;
   queued_messages?: QueuedGroupMessage[];
+  incremental?: boolean;
 }
 
 export interface QueuedGroupMessage {

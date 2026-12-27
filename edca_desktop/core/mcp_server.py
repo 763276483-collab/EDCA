@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
 from .auth import read_ipc_secret
+from .ipc_client import LocalDaemonClient
 from .paths import resolve_paths
 from .semantic import RECOMMENDED_CATEGORIES, validate_structured_memory_payload
 
@@ -75,44 +76,6 @@ TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     },
 ]
-
-
-class LocalDaemonClient:
-    def __init__(self, data_dir: Optional[str] = None, timeout_sec: float = 0.85) -> None:
-        self.paths = resolve_paths(data_dir)
-        self.timeout_sec = timeout_sec
-
-    def _endpoint(self) -> Optional[Dict[str, Any]]:
-        if not self.paths.runtime_port_file.exists():
-            return None
-        try:
-            return json.loads(self.paths.runtime_port_file.read_text(encoding="utf-8"))
-        except Exception:
-            return None
-
-    def call(self, method: str, path: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        ep = self._endpoint()
-        if ep is None:
-            return {"ok": False, "error": "edca_core_not_running"}
-        if ep.get("host") != "127.0.0.1" or type(ep.get("port")) is not int or not 1 <= ep["port"] <= 65535:
-            return {"ok": False, "error": "invalid_local_endpoint"}
-        # Bypass system proxies and never forward the local header via a redirect.
-        conn = http.client.HTTPConnection("127.0.0.1", ep["port"], timeout=self.timeout_sec)
-        try:
-            secret = read_ipc_secret(self.paths.secret_file)
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-            conn.request(method, path, data, {"Content-Type": "application/json", "X-EDCA-Token": secret})
-            resp = conn.getresponse()
-            obj = json.loads(resp.read().decode("utf-8"))
-            if resp.status >= 300:
-                return {"ok": False, "error": obj.get("reason") or obj.get("error") or f"edca_http_{resp.status}"}
-            return obj
-        except TimeoutError:
-            return {"ok": False, "error": "edca_core_timeout"}
-        except (OSError, ValueError, http.client.HTTPException) as exc:
-            return {"ok": False, "error": "edca_ipc_unreachable", "type": type(exc).__name__}
-        finally:
-            conn.close()
 
 
 class RemoteLinkClient:

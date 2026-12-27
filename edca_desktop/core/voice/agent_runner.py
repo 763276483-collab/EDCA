@@ -494,7 +494,8 @@ def _codex_turn(proc, payload, timeout):
         finally:
             events.put(None)
 
-    threading.Thread(target=read_errors,daemon=True).start()
+    error_reader = threading.Thread(target=read_errors, daemon=True)
+    error_reader.start()
     threading.Thread(target=read_events,daemon=True).start()
     deadline = time.monotonic()+timeout
     try:
@@ -511,6 +512,8 @@ def _codex_turn(proc, payload, timeout):
             raise subprocess.TimeoutExpired(proc.args,timeout)
         if line is None:
             rc = proc.wait(timeout=max(0,deadline-time.monotonic()))
+            # A startup failure can close stdout before the last stderr diagnostic arrives.
+            error_reader.join(timeout=min(0.5, max(0, deadline-time.monotonic())))
             return b"".join(lines),bytes(errors),rc
         lines.append(line)
         try:

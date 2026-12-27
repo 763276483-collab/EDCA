@@ -412,7 +412,13 @@ class ExperienceService:
         limit: int = 100,
     ) -> List[Dict[str, Any]]:
         sp = None if (not space_id or space_id == "all") else space_id
-        mems = self.app.active_db.list_memories(space_id=sp, include_superseded=False)
+        mems = self.app.active_db.list_memories(
+            space_id=sp,
+            include_superseded=False,
+            include_vectors=False,
+            include_deliveries=False,
+            category="项目经验",
+        )
         q = (query or "").strip().lower()
         out: List[Dict[str, Any]] = []
         for m in mems:

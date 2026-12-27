@@ -1875,3 +1875,194 @@
   font-size: 11.5px;
   padding: 0 6px;
 }
+
+/* EDCA 2D R3: Auto Effort, Task Budget & Quota Wakeup UI */
+.gc-effort-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: rgba(99, 102, 241, 0.14);
+  color: var(--accent);
+  border: 1px solid rgba(99, 102, 241, 0.3);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.gc-effort-badge.fallback {
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--status-warn);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.gc-mission-bar {
+  margin: 6px 14px 0;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12px;
+}
+
+.gc-mission-bar.budget {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.gc-mission-bar.quota {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.gc-mission-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gc-mission-kind-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 99px;
+}
+
+.gc-mission-kind-tag.budget {
+  background: rgba(245, 158, 11, 0.22);
+  color: var(--status-warn);
+}
+
+.gc-mission-kind-tag.quota {
+  background: rgba(56, 189, 248, 0.2);
+  color: #38bdf8;
+}
+
+.gc-mission-kind-tag.running {
+  background: rgba(94, 234, 212, 0.16);
+  color: var(--accent);
+}
+
+.gc-mission-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.gc-mission-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.gc-budget-drawer {
+  margin-bottom: 6px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.gc-budget-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 8px;
+  align-items: end;
+}
+
+.gc-budget-field {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  height: 100%;
+}
+
+.gc-budget-field > span {
+  line-height: 1.3;
+  min-height: 16px;
+}
+
+.gc-mission-switcher {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--border-hairline);
+}
+
+.gc-mission-tab {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-panel);
+  color: var(--ink-secondary);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  max-width: 240px;
+}
+
+.gc-mission-tab.active {
+  border-color: var(--accent);
+  background: var(--bg-selected);
+  color: var(--ink-primary);
+  font-weight: 600;
+}
+
+.gc-mission-tab-snippet {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 120px;
+}
+
+.gc-budget-note {
+  font-size: 11px;
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+
+.gc-wakeup-policy-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.gc-wakeup-policy-box {
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.gc-wakeup-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: rgba(56, 189, 248, 0.18);
+  color: #38bdf8;
+  font-weight: 600;
+}

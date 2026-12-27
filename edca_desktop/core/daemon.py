@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import mimetypes
 import os
@@ -12,7 +13,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from .adapters.auto_connect import one_click_connect_agent, one_click_disconnect_agent, scan_local_agents
@@ -30,9 +31,9 @@ from .usage_ledger import UsageLedgerService
 from .remote_mcp_server import RemoteMCPManager
 from .device_link import DeviceLink
 from .memory_index import MemoryIndexManager
-from .retrieval_service import RetrievalAndMemoryService, RetrievalTelemetry, SharedBGEHolder, SharedUIEHolder, seed_isolated_demo_db
+from .memory_sync import MemoryMirrorSync
+from .retrieval_service import AsyncEnrichmentWorker, RetrievalAndMemoryService, RetrievalTelemetry, SharedBGEHolder, SharedUIEHolder, seed_isolated_demo_db
 from .semantic import sanitize_semantic_tags
-from .voice import VoiceAssistantService
 
 _APP_ROOT = Path(__file__).resolve().parent.parent
 _DIST_DIR = _APP_ROOT / "dist"
@@ -72,11 +73,15 @@ class EDCACoreApp:
         self.paths: EDCAPaths = resolve_paths(data_dir)
         self.master_secret: str = load_or_create_ipc_secret(self.paths.secret_file)
         self.main_db = DesktopDB(self.paths.main_db_path)
-        self.demo_db = DesktopDB(self.paths.demo_db_path)
+        self._demo_db: Optional[DesktopDB] = None
+        self._demo_db_lock = threading.Lock()
         self.bge_holder = SharedBGEHolder()
         self.uie_holder = SharedUIEHolder()
+        self.enrichment_worker = AsyncEnrichmentWorker(self.bge_holder, self.uie_holder)
         self.memory_index = MemoryIndexManager()
         self.retrieval_telemetry = RetrievalTelemetry()
+        self._graph_cache_lock = threading.Lock()
+        self._graph_cache: Dict[Tuple[str, str], Tuple[Tuple[int, int, int, int], Dict[str, Any]]] = {}
         self.pairing = PairingManager(ttl_seconds=600)
         self.remote_mcp = RemoteMCPManager(
             str(self.paths.root_data_dir),
@@ -89,11 +94,17 @@ class EDCACoreApp:
         self.curator = Curator(self)
         self.recurator = HistoricalReCurator(self)
         self.group_chat = GroupChatService(self)
+        from .mobile_chat import MobileChat
+        self.mobile_chat = MobileChat(self)
         self.experience = ExperienceService(self)
         self.usage_ledger = UsageLedgerService(self.paths.db_dir)
         # Voice assistant disabled by default (user requested removal 2026-12-19);
         # set EDCA_ENABLE_VOICE=1 only if explicitly re-enabling the archived module.
-        self.voice = VoiceAssistantService(self) if os.environ.get("EDCA_ENABLE_VOICE") == "1" else None
+        if os.environ.get("EDCA_ENABLE_VOICE") == "1":
+            from .voice import VoiceAssistantService
+            self.voice = VoiceAssistantService(self)
+        else:
+            self.voice = None
         st = self.main_db.get_settings()
         # Ensure defaults for auto_connect_enabled and close_to_tray
         init_patch: Dict[str, Any] = {}
@@ -119,25 +130,37 @@ class EDCACoreApp:
                         c.get("client_version", "unknown"), c.get("status", "connected"),
                         True, c.get("allowed_spaces", ["personal"]), c.get("perms"), caps, c.get("config_backup_path"),
                     )
-                if st.get("auto_connect_enabled", True) and c.get("status") != "paused":
+                if st.get("auto_connect_enabled", True) and c.get("status") not in ("paused", "connected"):
                     self.main_db.set_connection_status(c["connection_id"], "connected", authorized=True)
         self._auto_load_models = bool(auto_load_models)
+        self.memory_sync = MemoryMirrorSync(
+            self,
+            self.paths.root_data_dir / "device-link" / "mirror_sync.json",
+        )
         self.device_link = DeviceLink(
             self.paths.root_data_dir,
             self.handle_request,
             sync_mcp_peer=self._sync_device_link_mcp_peer,
+            health_extra=self._gateway_health_extra,
+            mirror_sync=self.memory_sync,
         )
         self.device_link.restore()
         self._recovery_stop = threading.Event()
         self._recovery_wake = threading.Event()
         self._recovery_thread: Optional[threading.Thread] = None
+        self.bge_holder.add_ready_listener(self._recovery_wake.set)
+        self.uie_holder.add_ready_listener(self._recovery_wake.set)
         if not self.device_link.is_client_mode():
             try:
-                self.service(db_override=self.main_db).recover_pending_extraction_tasks(limit=32, max_batches=20)
+                svc0 = self.service(db_override=self.main_db)
+                svc0.recover_pending_extraction_tasks(limit=32, max_batches=20)
+                svc0.recover_pending_enrichment_tasks(limit=16, max_batches=10, prune_terminal=True)
             except Exception:
                 pass
             self._start_recovery_scheduler()
             self._ensure_local_models_loaded()
+        elif self._auto_load_models and os.environ.get("EDCA_DISABLE_MIRROR_SYNC") != "1":
+            self.memory_sync.start()
 
     def _start_recovery_scheduler(self) -> None:
         if self._recovery_thread is not None and self._recovery_thread.is_alive():
@@ -148,7 +171,14 @@ class EDCACoreApp:
         def _loop() -> None:
             while not self._recovery_stop.is_set():
                 try:
-                    wait_sec = self.main_db.next_extraction_wake_seconds(default_idle=1.0, max_sleep=5.0)
+                    self.mobile_chat.cleanup()
+                    ext_wait = self.main_db.next_extraction_wake_seconds(default_idle=1.0, max_sleep=5.0)
+                    bge_r = (self.bge_holder.status == "ready" and self.bge_holder.adapter is not None)
+                    uie_r = (self.uie_holder.status == "ready")
+                    enr_wait = self.main_db.next_enrichment_wake_seconds(
+                        default_idle=1.0, max_sleep=5.0, bge_ready=bge_r, uie_ready=uie_r
+                    )
+                    wait_sec = min(ext_wait, enr_wait)
                 except Exception:
                     wait_sec = 1.0
                 woken = self._recovery_wake.wait(timeout=wait_sec)
@@ -157,7 +187,9 @@ class EDCACoreApp:
                     break
                 if woken or wait_sec <= 0.1 or self._recovery_thread is not None:
                     try:
-                        self.service(db_override=self.main_db).recover_pending_extraction_tasks(limit=32, max_batches=10)
+                        svc = self.service(db_override=self.main_db)
+                        svc.recover_pending_extraction_tasks(limit=32, max_batches=10)
+                        svc.recover_pending_enrichment_tasks(limit=16, max_batches=10, prune_terminal=True)
                     except Exception:
                         pass
 
@@ -189,8 +221,24 @@ class EDCACoreApp:
                     self.main_db.update_settings({"uie_model_dir": uie_dir})
                 self.uie_holder.load_async(uie_dir)
 
+    def _gateway_health_extra(self) -> Dict[str, Any]:
+        is_client = hasattr(self, "device_link") and self.device_link.is_client_mode()
+        sync_st = self.memory_sync.status() if hasattr(self, "memory_sync") else {}
+        return {
+            "mobile_control_version": 2,
+            "device_role": "client" if is_client else "host",
+            "failover_active": bool(is_client and sync_st.get("failover_active")),
+            "host_online": sync_st.get("host_online") if is_client else True,
+            "mirror_count": int(sync_st.get("local_count") or sync_st.get("synced_count") or 0),
+            "last_sync_at": str(sync_st.get("last_sync_at") or ""),
+        }
+
     def _proxy_client_mode_request(self, method: str, path: str, query: Dict[str, Any], body: Dict[str, Any]) -> Any:
-        """When this PC is in secondary-PC ('client') mode, forward Agent MCP & memory requests to Host PC."""
+        """When this PC is in secondary-PC ('client') mode:
+        - Forward Agent MCP & memory requests to Primary Host PC when online.
+        - Automatically fail over to this PC's local mirrored memory DB whenever Host PC is offline/unreachable.
+        - Group chat (/api/groups*) is NEVER proxied so each PC runs its own local workspaces & Agents.
+        """
         is_agent_route = method == "POST" and path in (
             "/api/agent/handshake",
             "/api/agent/retrieve",
@@ -206,37 +254,91 @@ class EDCACoreApp:
         if not (is_agent_route or is_spaces_route or is_memory_route):
             return None
 
+        target_host = str(self.device_link.role_config.get("target_host") or "").strip()
+        if not target_host:
+            # No primary host configured yet -> serve local DB seamlessly if local memories exist
+            if hasattr(self, "memory_sync"):
+                self.memory_sync.mark_host_reachable(False, error="尚未配置目标主电脑")
+            return None
+
+        # Fast path during active failover cooldown: serve local mirror immediately without hanging every call
+        if hasattr(self, "memory_sync") and self.memory_sync.recently_failed_host(cooldown_sec=8.0):
+            return None
+
         qs = urlencode(query, doseq=True) if query else ""
         full_path = f"{path}?{qs}" if qs else path
+        timeout = 18.0 if is_agent_route else 8.0
+
+        code, resp = self.device_link.call_host(method, full_path, body, timeout=timeout)
+
+        # Network unreachable / timeout -> AUTOMATIC FAILOVER to local mirrored memory DB!
+        if code in (0, 502, 503, 504):
+            err_msg = str((resp or {}).get("error") or (resp or {}).get("hint") or f"HTTP {code}")
+            if hasattr(self, "memory_sync"):
+                self.memory_sync.mark_host_reachable(False, error=err_msg)
+            if hasattr(self, "_auto_load_models"):
+                self._ensure_local_models_loaded()
+            return None
+
+        if hasattr(self, "memory_sync"):
+            self.memory_sync.mark_host_reachable(True)
 
         if is_agent_route:
-            code, resp = self.device_link.call_host(method, full_path, body, timeout=35.0)
             if code == 403 and isinstance(resp, dict) and resp.get("error") in ("device_not_authorized", "operation_not_allowed"):
                 return (403, {
                     "ok": False,
                     "error": "remote_mcp_not_authorized",
                     "reason": "主电脑尚未授权本机的远程 MCP 权限：请到主电脑 EDCA「设备互联」页勾选本机的「允许远程电脑 AI 接入（MCP 读写记忆库）」。",
                 })
+            if code in (200, 201) and path == "/api/agent/ingest" and hasattr(self, "memory_sync"):
+                self.memory_sync.trigger_soon(2.0)
             return (code, resp)
 
-        # Spaces & Memory UI routes in client mode
-        if not self.device_link.role_config.get("target_host"):
-            if is_spaces_route:
-                return (200, {"spaces": [{"space_id": "personal", "name": "个人（待连接主电脑）", "kind": "personal", "excluded": 0}], "remote_pending": True})
-            if path == "/api/memories/graph":
-                return (200, {"nodes": [], "edges": [], "suggestions": [], "spaces": [], "stats": {"memory_count": 0, "fused_count": 0, "edge_count": 0, "fusion_edge_count": 0, "suggestion_count": 0}, "remote_pending": True})
-            if path == "/api/memories":
-                return (200, {"memories": [], "remote_pending": True})
-            return (503, {"ok": False, "error": "remote_host_not_configured", "hint": "请先在「设备互联」副电脑模式中设置目标主电脑。"})
-
-        code, resp = self.device_link.call_host(method, full_path, body, timeout=25.0)
         if code == 403 and isinstance(resp, dict) and resp.get("error") in ("device_not_authorized", "operation_not_allowed"):
             return (403, {
                 **resp,
                 "remote_client_mode": True,
-                "hint": "当前为副电脑模式，主电脑尚未勾选本机的「允许访问记忆库」权限；若仅需 AI 读写，勾选「允许远程电脑 AI 接入（MCP）」即可，如需在本机界面浏览主电脑星海图谱请同时勾选「允许访问记忆库」。",
+                "hint": "当前为副电脑模式，主电脑尚未勾选本机的「允许访问记忆库」权限；若仅需 AI 读写，勾选「允许远程电脑 AI 接入（MCP）」即可，如需在本机浏览星海图谱及开启离线记忆镜像请同时勾选「允许访问记忆库」。",
             })
+        if code in (200, 201) and method in ("POST", "PATCH", "DELETE") and path != "/api/memories/batch":
+            if hasattr(self, "memory_sync"):
+                self.memory_sync.trigger_soon(2.0)
         return (code, resp)
+
+    def _record_client_failover_mutation(
+        self, method: str, path: str, body: Dict[str, Any], result: Any
+    ) -> None:
+        """Record local memory writes made on secondary PC while host is offline for later pushback."""
+        if not isinstance(result, tuple) or len(result) < 2:
+            return
+        code, resp = result[0], result[1]
+        if code not in (200, 201) or not isinstance(resp, dict):
+            return
+        if method == "POST" and path == "/api/memories":
+            mid = str((resp.get("memory") or {}).get("memory_id") or "")
+            if mid:
+                self.memory_sync.record_offline_op("create", mid)
+        elif method == "POST" and path == "/api/agent/ingest":
+            mid = str(resp.get("memory_created") or "")
+            if mid:
+                self.memory_sync.record_offline_op("create", mid)
+        elif method == "POST" and path.endswith("/save-memory") and path.startswith("/api/groups/"):
+            mid = str((resp.get("memory") or {}).get("memory_id") or "")
+            if mid:
+                self.memory_sync.record_offline_op("create", mid)
+                self.memory_sync.trigger_soon(1.0)
+        elif method == "POST" and path.startswith("/api/memories/") and path.endswith("/pin"):
+            parts = path.split("/")
+            if len(parts) == 5 and parts[3]:
+                self.memory_sync.record_offline_op("patch", parts[3], {"pinned": bool(body.get("pinned"))})
+        elif method == "PATCH" and path.startswith("/api/memories/") and path.endswith("/metadata"):
+            parts = path.split("/")
+            if len(parts) == 5 and parts[3]:
+                self.memory_sync.record_offline_op("patch", parts[3], dict(body or {}))
+        elif method == "DELETE" and path.startswith("/api/memories/"):
+            parts = path.split("/")
+            if len(parts) == 4 and parts[3]:
+                self.memory_sync.record_offline_op("delete", parts[3])
 
     def _sync_device_link_mcp_peer(
         self, peer_id: str, enabled: bool, peer_meta: Optional[Dict[str, Any]] = None
@@ -279,6 +381,19 @@ class EDCACoreApp:
             capabilities={"search_memory": "已授权", "explicit_save": "已授权", "remote_tailscale": "已授权"},
         )
 
+    @property
+    def demo_db(self) -> DesktopDB:
+        if self._demo_db is None:
+            with self._demo_db_lock:
+                if self._demo_db is None:
+                    self._demo_db = DesktopDB(self.paths.demo_db_path)
+        return self._demo_db
+
+    @demo_db.setter
+    def demo_db(self, val: Optional[DesktopDB]) -> None:
+        with self._demo_db_lock:
+            self._demo_db = val
+
     def _resolve_active_db_with_deadline(self, deadline: float) -> DesktopDB:
         return self.demo_db if self.main_db.get_settings(deadline=deadline).get("active_db_mode", "main") == "demo" else self.main_db
 
@@ -293,11 +408,17 @@ class EDCACoreApp:
             self.uie_holder,
             memory_index=getattr(self, "memory_index", None),
             telemetry=getattr(self, "retrieval_telemetry", None),
+            enrichment_worker=getattr(self, "enrichment_worker", None),
         )
 
     def close(self) -> None:
         self._stop_recovery_scheduler()
+        if hasattr(self, "enrichment_worker"):
+            self.enrichment_worker.stop(timeout=1.0)
+        if hasattr(self, "memory_sync"):
+            self.memory_sync.stop()
         self.device_link.close()
+        self.mobile_chat.cleanup(closing=True)
         self.curator.clear()
         try:
             self.group_chat.shutdown()
@@ -324,140 +445,222 @@ class EDCACoreApp:
                 pass
         if hasattr(self, "memory_index"):
             self.memory_index.invalidate_db(self.main_db)
-            self.memory_index.invalidate_db(self.demo_db)
+            if self._demo_db is not None:
+                self.memory_index.invalidate_db(self._demo_db)
         self.main_db.close()
-        self.demo_db.close()
+        if self._demo_db is not None:
+            self._demo_db.close()
 
     def _build_memory_graph(self, space_filter: str, q_str: str) -> Dict[str, Any]:
         from .semantic import is_noise_tag
-        visible = self.active_db.list_memories(space_id=space_filter or "all", include_superseded=False)
+
+        db = self.active_db
+        sp_key = space_filter or "all"
         q_clean = (q_str or "").strip().lower()
-        nodes = []
-        tag_sets: Dict[str, set] = {}
-        for m in visible:
-            m.pop("_vector", None)
-            fus = m.get("fusion") or {}
-            cur = m.get("curation") or {}
-            clean_tags = {
-                str(t).strip() for t in [*(m.get("keywords") or []), *(m.get("entities") or [])]
-                if isinstance(t, str) and t.strip() and not is_noise_tag(t)
-            }
-            tag_sets[m["memory_id"]] = clean_tags
-            hay = f"{m['summary']} {m['verbatim_quote']} {' '.join(clean_tags)} {m.get('category', '')} {fus.get('topic', '')} {cur.get('topic', '')}".lower()
-            match_score = 0.0
-            match_clues: List[str] = []
-            if q_clean:
-                if q_clean in hay:
-                    match_score = 0.92
-                    match_clues = [q_str.strip()]
-                else:
-                    hits = [t for t in clean_tags if q_clean in t.lower() or t.lower() in q_clean]
-                    if hits:
-                        match_score = min(0.85, 0.4 + 0.2 * len(hits))
-                        match_clues = hits[:6]
-            nodes.append({
-                **m,
-                "is_fused": bool(m.get("is_fused") or (isinstance(fus, dict) and fus.get("source_ids")) or m.get("kind") == "fused"),
-                "match_score": round(match_score, 4),
-                "match_clues": match_clues[:8],
-            })
 
-        node_ids = {n["memory_id"] for n in nodes}
-        edges = []
-        edge_keys = set()
-        for n in nodes:
-            fus = n.get("fusion")
-            if isinstance(fus, dict) and fus.get("source_ids"):
-                for src_id in fus["source_ids"]:
-                    if src_id in node_ids:
-                        key = f"fusion:{src_id}->{n['memory_id']}"
-                        edge_keys.add(key)
-                        edges.append({"id": key, "source": src_id, "target": n["memory_id"], "kind": "fusion", "weight": 1.0, "shared_terms": list(fus.get("shared_clues") or [])})
+        # Generation-keyed cache for base graph (nodes, inverted-index edges, fusion suggestions).
+        state_tok = db.index_state_token(sp_key if sp_key != "all" else "personal")
+        cache_sig: Optional[Tuple[int, int, int, int]] = None
+        if not state_tok["in_transaction"] and not state_tok["total_changes_mismatch"]:
+            with db._lock:
+                sp_gen_sum = sum(db._space_generations.values()) if sp_key == "all" else state_tok["space_generation"]
+                total_ch = db.conn.total_changes
+            cache_sig = (state_tok["db_generation"], sp_gen_sum, state_tok["data_version"], total_ch)
 
-        sem_candidates = []
-        for i in range(len(nodes)):
-            for j in range(i + 1, len(nodes)):
-                a, b = nodes[i], nodes[j]
+        cache_key = (state_tok["db_instance_id"], sp_key)
+        base_graph: Optional[Dict[str, Any]] = None
+        if cache_sig is not None:
+            with self._graph_cache_lock:
+                hit = self._graph_cache.get(cache_key)
+                if hit is not None and hit[0] == cache_sig:
+                    base_graph = hit[1]
+
+        if base_graph is None:
+            visible = db.list_memories(space_id=sp_key, include_superseded=False, include_vectors=False)
+            base_nodes: List[Dict[str, Any]] = []
+            tag_sets: List[set] = []
+            hays: List[str] = []
+            for m in visible:
+                m.pop("_vector", None)
+                fus = m.get("fusion") or {}
+                cur = m.get("curation") or {}
+                clean_tags = {
+                    str(t).strip() for t in [*(m.get("keywords") or []), *(m.get("entities") or [])]
+                    if isinstance(t, str) and t.strip() and not is_noise_tag(t)
+                }
+                tag_sets.append(clean_tags)
+                hays.append(
+                    f"{m['summary']} {m['verbatim_quote']} {' '.join(clean_tags)} {m.get('category', '')} {fus.get('topic', '')} {cur.get('topic', '')}".lower()
+                )
+                base_nodes.append({
+                    **m,
+                    "is_fused": bool(m.get("is_fused") or (isinstance(fus, dict) and fus.get("source_ids")) or m.get("kind") == "fused"),
+                    "match_score": 0.0,
+                    "match_clues": [],
+                })
+
+            node_ids = {n["memory_id"] for n in base_nodes}
+            edges = []
+            edge_keys = set()
+            for n in base_nodes:
+                fus = n.get("fusion")
+                if isinstance(fus, dict) and fus.get("source_ids"):
+                    for src_id in fus["source_ids"]:
+                        if src_id in node_ids:
+                            key = f"fusion:{src_id}->{n['memory_id']}"
+                            edge_keys.add(key)
+                            edges.append({"id": key, "source": src_id, "target": n["memory_id"], "kind": "fusion", "weight": 1.0, "shared_terms": list(fus.get("shared_clues") or [])})
+
+            # Inverted index over tags avoids O(N^2) empty pair comparisons with exact edge parity.
+            tag_to_idxs: Dict[str, List[int]] = {}
+            for idx, tset in enumerate(tag_sets):
+                for tag in tset:
+                    tag_to_idxs.setdefault(tag, []).append(idx)
+
+            pair_tags: Dict[Tuple[int, int], List[str]] = {}
+            for tag, idxs in tag_to_idxs.items():
+                n_idx = len(idxs)
+                if n_idx < 2:
+                    continue
+                for a_pos in range(n_idx):
+                    ia = idxs[a_pos]
+                    for b_pos in range(a_pos + 1, n_idx):
+                        ib = idxs[b_pos]
+                        pair_tags.setdefault((ia, ib), []).append(tag)
+
+            sem_candidates = []
+            for (ia, ib), shared_list in pair_tags.items():
+                a, b = base_nodes[ia], base_nodes[ib]
                 aid, bid = a["memory_id"], b["memory_id"]
                 if f"fusion:{aid}->{bid}" in edge_keys or f"fusion:{bid}->{aid}" in edge_keys:
                     continue
-                shared = sorted(tag_sets[aid] & tag_sets[bid])
-                if shared:
-                    is_cross = a.get("source_agent") != b.get("source_agent")
-                    w = min(0.95, 0.36 + len(shared) * 0.22)
-                    sem_candidates.append({
-                        "id": f"sem:{aid}-{bid}",
-                        "source": aid,
-                        "target": bid,
-                        "kind": "cross_agent" if (is_cross and len(shared) >= 2) else "semantic",
-                        "weight": round(w, 3),
-                        "shared_terms": shared[:5],
-                    })
-
-        # Keep the strongest semantic connections per node so the starfield stays crisp and smooth.
-        sem_candidates.sort(key=lambda e: (e["weight"], len(e["shared_terms"])), reverse=True)
-        max_degree = 3
-        max_sem_edges = min(360, max(120, len(nodes) * 2))
-        deg: Dict[str, int] = {}
-        added_sem = 0
-        for edge in sem_candidates:
-            if added_sem >= max_sem_edges:
-                break
-            s_id, t_id = edge["source"], edge["target"]
-            if deg.get(s_id, 0) >= max_degree or deg.get(t_id, 0) >= max_degree:
-                continue
-            edges.append(edge)
-            deg[s_id] = deg.get(s_id, 0) + 1
-            deg[t_id] = deg.get(t_id, 0) + 1
-            added_sem += 1
-
-        suggestions = []
-        non_fused = [n for n in nodes if not n["is_fused"]]
-        visited = set()
-        for i, seed in enumerate(non_fused):
-            if seed["memory_id"] in visited:
-                continue
-            group = [seed]
-            shared_pool: set = set()
-            for j in range(i + 1, len(non_fused)):
-                cand = non_fused[j]
-                if cand["memory_id"] in visited or cand["space_id"] != seed["space_id"]:
-                    continue
-                skw = tag_sets[seed["memory_id"]] & tag_sets[cand["memory_id"]]
-                if len(skw) >= 2:
-                    group.append(cand)
-                    shared_pool.update(skw)
-                if len(group) >= 4:
-                    break
-            if len(group) >= 2:
-                for g in group:
-                    visited.add(g["memory_id"])
-                terms = sorted(shared_pool)[:5]
-                topic = terms[0] if terms else "主题记忆融合"
-                suggestions.append({
-                    "id": f"sug_{i}_{len(group)}",
-                    "topic": topic,
-                    "space_id": seed["space_id"],
-                    "reason": f"检测到 {len(group)} 条同空间记忆共享语义标签（{'、'.join(terms[:3])}），建议融合为一条精简记忆。",
-                    "shared_terms": terms,
-                    "memory_ids": [g["memory_id"] for g in group],
-                    "proposed_summary": f"【融合】{topic}：" + "；".join(g["summary"].rstrip("。！!") for g in group) + "。",
+                shared = sorted(shared_list)
+                is_cross = a.get("source_agent") != b.get("source_agent")
+                w = min(0.95, 0.36 + len(shared) * 0.22)
+                sem_candidates.append({
+                    "id": f"sem:{aid}-{bid}",
+                    "source": aid,
+                    "target": bid,
+                    "kind": "cross_agent" if (is_cross and len(shared) >= 2) else "semantic",
+                    "weight": round(w, 3),
+                    "shared_terms": shared[:5],
                 })
-                if len(suggestions) >= 6:
-                    break
 
+            sem_candidates.sort(key=lambda e: (e["weight"], len(e["shared_terms"])), reverse=True)
+            max_degree = 3
+            max_sem_edges = min(360, max(120, len(base_nodes) * 2))
+            deg: Dict[str, int] = {}
+            added_sem = 0
+            for edge in sem_candidates:
+                if added_sem >= max_sem_edges:
+                    break
+                s_id, t_id = edge["source"], edge["target"]
+                if deg.get(s_id, 0) >= max_degree or deg.get(t_id, 0) >= max_degree:
+                    continue
+                edges.append(edge)
+                deg[s_id] = deg.get(s_id, 0) + 1
+                deg[t_id] = deg.get(t_id, 0) + 1
+                added_sem += 1
+
+            # Build fusion suggestions using inverted pair counts (only pairs with >= 2 shared tags).
+            suggestions = []
+            strong_neighbors: Dict[int, List[int]] = {}
+            for (ia, ib), shared_list in pair_tags.items():
+                if len(shared_list) >= 2:
+                    a, b = base_nodes[ia], base_nodes[ib]
+                    if not a["is_fused"] and not b["is_fused"] and a["space_id"] == b["space_id"]:
+                        strong_neighbors.setdefault(ia, []).append(ib)
+            visited_idx: set[int] = set()
+            non_fused_indices = [idx for idx, n in enumerate(base_nodes) if not n["is_fused"]]
+            for pos_i, seed_idx in enumerate(non_fused_indices):
+                if seed_idx in visited_idx:
+                    continue
+                cands = strong_neighbors.get(seed_idx)
+                if not cands:
+                    continue
+                cands_sorted = sorted(cands)
+                seed = base_nodes[seed_idx]
+                group_idxs = [seed_idx]
+                shared_pool: set = set()
+                for c_idx in cands_sorted:
+                    if c_idx in visited_idx:
+                        continue
+                    group_idxs.append(c_idx)
+                    shared_pool.update(pair_tags[(seed_idx, c_idx)])
+                    if len(group_idxs) >= 4:
+                        break
+                if len(group_idxs) >= 2:
+                    for gi in group_idxs:
+                        visited_idx.add(gi)
+                    group = [base_nodes[gi] for gi in group_idxs]
+                    terms = sorted(shared_pool)[:5]
+                    topic = terms[0] if terms else "主题记忆融合"
+                    suggestions.append({
+                        "id": f"sug_{pos_i}_{len(group)}",
+                        "topic": topic,
+                        "space_id": seed["space_id"],
+                        "reason": f"检测到 {len(group)} 条同空间记忆共享语义标签（{'、'.join(terms[:3])}），建议融合为一条精简记忆。",
+                        "shared_terms": terms,
+                        "memory_ids": [g["memory_id"] for g in group],
+                        "proposed_summary": f"【融合】{topic}：" + "；".join(g["summary"].rstrip("。！!") for g in group) + "。",
+                    })
+                    if len(suggestions) >= 6:
+                        break
+
+            base_graph = {
+                "nodes": base_nodes,
+                "tag_sets": tag_sets,
+                "hays": hays,
+                "edges": edges,
+                "suggestions": suggestions,
+                "spaces": db.list_spaces(),
+                "stats": {
+                    "memory_count": len(base_nodes),
+                    "fused_count": sum(1 for n in base_nodes if n["is_fused"]),
+                    "edge_count": len(edges),
+                    "fusion_edge_count": sum(1 for e in edges if e["kind"] == "fusion"),
+                    "suggestion_count": len(suggestions),
+                },
+            }
+            if cache_sig is not None:
+                with self._graph_cache_lock:
+                    if len(self._graph_cache) >= 8:
+                        self._graph_cache.clear()
+                    self._graph_cache[cache_key] = (cache_sig, base_graph)
+
+        if not q_clean:
+            return {
+                "nodes": base_graph["nodes"],
+                "edges": base_graph["edges"],
+                "suggestions": base_graph["suggestions"],
+                "spaces": base_graph["spaces"],
+                "stats": base_graph["stats"],
+            }
+
+        q_stripped = q_str.strip()
+        scored_nodes = []
+        for n, hay, clean_tags in zip(base_graph["nodes"], base_graph["hays"], base_graph["tag_sets"]):
+            match_score = 0.0
+            match_clues: List[str] = []
+            if q_clean in hay:
+                match_score = 0.92
+                match_clues = [q_stripped]
+            else:
+                hits = [t for t in clean_tags if q_clean in t.lower() or t.lower() in q_clean]
+                if hits:
+                    match_score = min(0.85, 0.4 + 0.2 * len(hits))
+                    match_clues = hits[:6]
+            scored_nodes.append({
+                **n,
+                "match_score": round(match_score, 4),
+                "match_clues": match_clues[:8],
+            })
         return {
-            "nodes": nodes,
-            "edges": edges,
-            "suggestions": suggestions,
-            "spaces": self.active_db.list_spaces(),
-            "stats": {
-                "memory_count": len(nodes),
-                "fused_count": sum(1 for n in nodes if n["is_fused"]),
-                "edge_count": len(edges),
-                "fusion_edge_count": sum(1 for e in edges if e["kind"] == "fusion"),
-                "suggestion_count": len(suggestions),
-            },
+            "nodes": scored_nodes,
+            "edges": base_graph["edges"],
+            "suggestions": base_graph["suggestions"],
+            "spaces": base_graph["spaces"],
+            "stats": base_graph["stats"],
         }
 
     def _fuse_memories(self, body: Dict[str, Any]) -> Any:
@@ -511,17 +714,42 @@ class EDCACoreApp:
         body: Dict[str, Any],
         *,
         url_encoded: bool = False,
+        mobile_peer=None,
     ) -> Any:
+        if path.startswith("/api/mobile/v1/groups/"):
+            return self.mobile_chat.handle(method, path, body, mobile_peer)
         if path.startswith("/api/device-link/"):
             action = path[len("/api/device-link/"):]
             code, resp = self.device_link.handle(method, action, body)
-            if action == "role" and code == 200 and not self.device_link.is_client_mode() and hasattr(self, "_auto_load_models"):
-                self._ensure_local_models_loaded()
+            if action == "role" and code == 200 and hasattr(self, "_auto_load_models"):
+                if not self.device_link.is_client_mode():
+                    if hasattr(self, "memory_sync"):
+                        self.memory_sync.stop()
+                    self._ensure_local_models_loaded()
+                elif self._auto_load_models and os.environ.get("EDCA_DISABLE_MIRROR_SYNC") != "1":
+                    if hasattr(self, "memory_sync"):
+                        self.memory_sync.start()
+                        self.memory_sync.trigger_soon(1.0)
             return (code, resp)
-        if hasattr(self, "device_link") and self.device_link.is_client_mode():
+        is_client = hasattr(self, "device_link") and self.device_link.is_client_mode()
+        if is_client:
             proxied = self._proxy_client_mode_request(method, path, query, body)
             if proxied is not None:
                 return proxied
+        result = self._handle_local_request(method, path, query, body, url_encoded=url_encoded)
+        if is_client and hasattr(self, "memory_sync"):
+            self._record_client_failover_mutation(method, path, body, result)
+        return result
+
+    def _handle_local_request(
+        self,
+        method: str,
+        path: str,
+        query: Dict[str, Any],
+        body: Dict[str, Any],
+        *,
+        url_encoded: bool = False,
+    ) -> Any:
         if method == "POST" and path.startswith("/api/curation/"):
             try:
                 return 200, self.curator.handle(path[len("/api/curation/"):], body)
@@ -542,7 +770,10 @@ class EDCACoreApp:
             is_client = hasattr(self, "device_link") and self.device_link.is_client_mode()
             idx_stats = self.memory_index.stats() if hasattr(self, "memory_index") else None
             ret_stats = self.retrieval_telemetry.snapshot() if hasattr(self, "retrieval_telemetry") else None
-            return (200, {"ok": True, "version": "0.9.1", "started_at": self.started_at, "device_role": "client" if is_client else "host", "remote_target_host": self.device_link.role_config.get("target_host", "") if hasattr(self, "device_link") else "", "active_db_mode": st.get("active_db_mode", "main"), "is_paused": st.get("is_paused", False), "private_mode": st.get("private_mode", False), "paused_until": st.get("paused_until"), "bge": self.bge_holder.info(), "uie": self.uie_holder.info(), "memory_index": idx_stats, "retrieval_stats": ret_stats, "migration_backup_path": self.main_db.last_migration_backup_path, "paths": {"data_dir": str(self.paths.root_data_dir), "main_db": str(self.paths.main_db_path), "models_dir": str(self.paths.models_dir)}})
+            enr_stats = self.enrichment_worker.stats() if hasattr(self, "enrichment_worker") else None
+            enr_queue = self.main_db.get_enrichment_task_stats() if hasattr(self.main_db, "get_enrichment_task_stats") else None
+            mirror_st = self.memory_sync.status() if hasattr(self, "memory_sync") else None
+            return (200, {"ok": True, "version": "0.9.1", "mobile_control_version": 2, "started_at": self.started_at, "device_role": "client" if is_client else "host", "remote_target_host": self.device_link.role_config.get("target_host", "") if hasattr(self, "device_link") else "", "mirror_sync": mirror_st, "active_db_mode": st.get("active_db_mode", "main"), "is_paused": st.get("is_paused", False), "private_mode": st.get("private_mode", False), "paused_until": st.get("paused_until"), "bge": self.bge_holder.info(), "uie": self.uie_holder.info(), "memory_index": idx_stats, "retrieval_stats": ret_stats, "enrichment_stats": enr_stats, "enrichment_queue": enr_queue, "migration_backup_path": self.main_db.last_migration_backup_path, "paths": {"data_dir": str(self.paths.root_data_dir), "main_db": str(self.paths.main_db_path), "models_dir": str(self.paths.models_dir)}})
 
         if method == "POST" and path == "/api/demo/enter":
             if len(self.demo_db.list_memories()) == 0:
@@ -551,12 +782,13 @@ class EDCACoreApp:
             return (200, {"mode": "demo", "memories": len(self.demo_db.list_memories())})
 
         if method == "POST" and path == "/api/demo/clear":
-            if hasattr(self, "memory_index"):
-                self.memory_index.invalidate_db(self.demo_db)
-            self.demo_db.close()
+            if self._demo_db is not None:
+                if hasattr(self, "memory_index"):
+                    self.memory_index.invalidate_db(self._demo_db)
+                self._demo_db.close()
+                self._demo_db = None
             if self.paths.demo_db_path.exists():
                 self.paths.demo_db_path.unlink()
-            self.demo_db = DesktopDB(self.paths.demo_db_path)
             self.main_db.update_settings({"active_db_mode": "main"})
             return (200, {"cleared": True, "mode": "main"})
 
@@ -575,15 +807,7 @@ class EDCACoreApp:
             space = query.get("space", ["all"])[0]
             tab = query.get("tab", ["all"])[0]
             agent = query.get("agent", ["all"])[0]
-            mems = self.active_db.list_memories(space_id=space, tab=tab, source_agent=agent)
-            manifest = [
-                {
-                    "memory_id": m["memory_id"],
-                    "updated_at": m.get("updated_at") or m.get("created_at") or "",
-                    "pinned": bool(m.get("pinned", False)),
-                }
-                for m in mems
-            ]
+            manifest = self.active_db.list_memory_manifest_filtered(space_id=space, tab=tab, source_agent=agent)
             return (200, {"items": manifest, "total": len(manifest)})
 
         if method == "POST" and path == "/api/memories/batch":
@@ -591,12 +815,9 @@ class EDCACoreApp:
             if not isinstance(raw_ids, list):
                 return (400, {"error": "ids must be a list"})
             ids = [str(x).strip() for x in raw_ids if isinstance(x, str) and x.strip()][:100]
-            found = []
-            for mid in ids:
-                m = self.active_db.get_memory(mid)
-                if m is not None:
-                    m.pop("_vector", None)
-                    found.append(m)
+            found = self.active_db.get_memories_by_ids(ids, include_vectors=False)
+            for m in found:
+                m.pop("_vector", None)
             return (200, {"memories": found})
 
         if method == "GET" and path == "/api/memories":
@@ -638,12 +859,15 @@ class EDCACoreApp:
                     return (503, {"memories": [], "error": status, **meta_out})
                 if status in ("blocked_private_mode", "unauthorized_or_paused", "auto_inject_disabled"):
                     return (403, {"memories": [], "error": status, **meta_out})
-                mems = [m for it in res["items"] if (m := t_db.get_memory(it["memory_id"])) is not None]
-                for m, it in zip(mems, res["items"]):
+                item_by_id = {it["memory_id"]: it for it in res["items"]}
+                mems = t_db.get_memories_by_ids([it["memory_id"] for it in res["items"]], include_vectors=False)
+                for m in mems:
                     m.pop("_vector", None)
-                    m["search_clues"], m["raw_score"] = it["match_clues"], it["raw_score"]
+                    it = item_by_id.get(m["memory_id"])
+                    if it:
+                        m["search_clues"], m["raw_score"] = it["match_clues"], it["raw_score"]
                 return (200, {"memories": mems, **meta_out})
-            mems = self.active_db.list_memories(space_id=space, tab=tab, source_agent=agent)
+            mems = self.active_db.list_memories(space_id=space, tab=tab, source_agent=agent, include_vectors=False)
             for m in mems:
                 m.pop("_vector", None)
             return (200, {"memories": mems, "retrieval_mode": self.bge_holder.info()["retrieval_mode"]})
@@ -1239,8 +1463,9 @@ class EDCACoreApp:
                 event_key_source=ek_src,
                 operation_id=op_val,
                 weak_identity=bool(body.get("weak_identity", False)),
+                defer_enrichment=bool(body.get("defer_enrichment", False)),
             )
-            if res_ing.get("retryable"):
+            if res_ing.get("retryable") or res_ing.get("enrichment_deferred"):
                 self._recovery_wake.set()
             return (200, res_ing)
 
@@ -1273,6 +1498,7 @@ class EDCACoreApp:
             if os.environ.get("EDCA_ENABLE_VOICE") != "1":
                 return (404, {"error": "voice_assistant_disabled"})
             if self.voice is None:
+                from .voice import VoiceAssistantService
                 self.voice = VoiceAssistantService(self)
             if method == "GET" and path == "/api/voice/status":
                 inc_pcfg = query.get("powercfg", ["0"])[0] in ("1", "true", "yes")
@@ -1354,7 +1580,8 @@ class EDCACoreApp:
                 refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
                 return (200, self.group_chat.probe_agents(refresh=refresh))
             if method == "GET" and path == "/api/groups/quotas":
-                return (200, self.group_chat.get_account_quotas())
+                refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                return (200, self.group_chat.get_account_quotas(refresh=refresh))
             if method == "GET" and path == "/api/groups/models":
                 atype = query.get("agent_type", [""])[0]
                 refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
@@ -1415,6 +1642,12 @@ class EDCACoreApp:
                         extra_msg_kwargs["budget_minutes"] = int(body.get("budget_minutes") or 40)
                     if "delivery_mode" in body:
                         extra_msg_kwargs["delivery_mode"] = str(body.get("delivery_mode") or "queue")
+                    if "effort_mode" in body:
+                        extra_msg_kwargs["effort_mode"] = str(body.get("effort_mode") or "follow_group")
+                    if "manual_effort" in body:
+                        extra_msg_kwargs["manual_effort"] = str(body.get("manual_effort") or "")
+                    if "budget" in body and isinstance(body.get("budget"), dict):
+                        extra_msg_kwargs["budget"] = body.get("budget")
                     res = self.group_chat.send_user_message(
                         gid,
                         str(body.get("content") or ""),
@@ -1429,14 +1662,19 @@ class EDCACoreApp:
                     return (200, self.group_chat.update_group_policy(gid, body))
                 if method == "PATCH" and sub == "wakeup-policy":
                     allowed_wp = (
+                        "auto_effort_enabled",
                         "quota_auto_wakeup",
                         "quota_wakeup_buffer_minutes",
                         "quota_fallback_wait_minutes",
+                        "quota_max_retries",
                     )
                     clean_wp = {k: body[k] for k in allowed_wp if k in body}
                     if not clean_wp:
                         return (400, {"ok": False, "error": "invalid_wakeup_policy"})
                     return (200, self.group_chat.update_group_policy(gid, clean_wp))
+                if method == "GET" and sub == "missions":
+                    res = self.group_chat.list_group_missions(gid)
+                    return (200 if res.get("ok") else 404, res)
                 if method == "POST" and sub == "summarize-handoff":
                     res = self.group_chat.summarize_group_handoff(
                         gid,
@@ -1517,6 +1755,17 @@ class EDCACoreApp:
                 if method == "POST":
                     res = self.group_chat.save_message_to_memory(gid, msg_id)
                     return (200 if res.get("ok") else 404, res)
+            if len(parts) == 6 and parts[0] == "api" and parts[1] == "groups" and parts[3] == "missions":
+                gid, mid, m_action = parts[2], parts[4], parts[5]
+                if method == "POST" and m_action == "topup":
+                    res = self.group_chat.topup_mission_budget(gid, mid, body)
+                    return (200 if res.get("ok") else 400, res)
+                if method == "POST" and m_action == "resume":
+                    res = self.group_chat.resume_mission(gid, mid, trigger="manual")
+                    return (200 if res.get("ok") else 400, res)
+                if method == "POST" and m_action == "cancel":
+                    res = self.group_chat.cancel_mission(gid, mid)
+                    return (200 if res.get("ok") else 404, res)
 
         # ---- Standalone Cross-Project Experience Distillation API ----
         if path == "/api/experience/overview" and method == "GET":
@@ -1586,15 +1835,33 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
         raise ValueError("Security policy: EDCA daemon MUST bind strictly to 127.0.0.1!")
     app = EDCACoreApp(data_dir=data_dir)
 
+    static_cache: Dict[str, Tuple[int, bytes, str, bool]] = {}
+    static_cache_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self) -> None:
+            super().setup()
+            try:
+                self.connection.settimeout(30.0)
+            except Exception:
+                pass
+
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
         def _send_json(self, code: int, obj: Dict[str, Any]) -> None:
-            raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            use_gzip = len(raw) >= 2048 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+            if use_gzip:
+                raw = gzip.compress(raw, compresslevel=4)
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -1608,21 +1875,46 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
                 target = (_DIST_DIR / "index.html").resolve()
                 if not target.exists():
                     return False
+            t_str = str(target)
+            try:
+                mtime_ns = int(os.stat(t_str).st_mtime_ns)
+            except OSError:
+                return False
             if target.name == "index.html":
                 html = target.read_text(encoding="utf-8")
                 inject = f'<script>window.__EDCA_TOKEN__={json.dumps(app.master_secret)};</script>'
                 html = html.replace("</head>", f"{inject}</head>", 1) if "</head>" in html else inject + html
                 raw = html.encode("utf-8")
                 ctype = "text/html; charset=utf-8"
+                immutable = False
             else:
-                raw = target.read_bytes()
-                ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+                with static_cache_lock:
+                    cached = static_cache.get(t_str)
+                if cached is not None and cached[0] == mtime_ns:
+                    _, raw, ctype, immutable = cached
+                else:
+                    raw = target.read_bytes()
+                    ctype = mimetypes.guess_type(t_str)[0] or "application/octet-stream"
+                    rel_posix = target.relative_to(_DIST_DIR.resolve()).as_posix()
+                    immutable = rel_posix.startswith(("assets/", "fonts/"))
+                    with static_cache_lock:
+                        static_cache[t_str] = (mtime_ns, raw, ctype, immutable)
+            use_gzip = (
+                len(raw) >= 2048
+                and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+                and not ctype.startswith(("image/", "font/", "audio/", "video/"))
+                and not t_str.endswith((".woff2", ".png", ".jpg", ".jpeg", ".ico"))
+            )
+            payload = gzip.compress(raw, compresslevel=4) if use_gzip else raw
             self.send_response(200)
             self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(raw)))
-            self.send_header("Cache-Control", "no-store")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable" if immutable else "no-store")
             self.end_headers()
-            self.wfile.write(raw)
+            self.wfile.write(payload)
             return True
 
         def _dispatch(self, method: str) -> None:
@@ -1635,6 +1927,9 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
                 return
             try:
                 clen = int(self.headers.get("Content-Length", "0"))
+                if parsed.path.startswith("/api/mobile/") and not 0 <= clen <= 131072:
+                    self._send_json(413, {"error": "invalid_request_size"})
+                    return
                 if parsed.path.startswith("/api/curation/") and clen > 3000000:
                     self._send_json(413, {"error": "本次请求过大，请缩小整理范围。"})
                     return
@@ -1659,6 +1954,7 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
         def do_DELETE(self) -> None: self._dispatch("DELETE")
 
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv.daemon_threads = True
     actual_port = srv.server_address[1]
     app.paths.runtime_port_file.write_text(json.dumps({"host": "127.0.0.1", "port": actual_port, "pid": os.getpid(), "started_at": app.started_at}, indent=2) + "\n", encoding="utf-8")
     return (srv, app, actual_port)

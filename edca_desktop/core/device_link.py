@@ -44,10 +44,16 @@ def trusted_login(url):
 
 
 class DeviceLink:
-    def __init__(self, root, dispatch=None, sync_mcp_peer=None):
+    def __init__(self, root, dispatch=None, sync_mcp_peer=None, health_extra=None, mirror_sync=None):
         self.root = Path(root)
         self.directory = self.root / "device-link"
-        self.gateway = Gateway(self.directory, dispatch, sync_mcp_peer=sync_mcp_peer)
+        self.mirror_sync = mirror_sync
+        self.gateway = Gateway(
+            self.directory,
+            dispatch,
+            sync_mcp_peer=sync_mcp_peer,
+            health_extra=health_extra,
+        )
         self.flag = self.directory / "auto-start"
         self.role_file = self.directory / "role_config.json"
         self.lock = threading.Lock()
@@ -124,29 +130,20 @@ class DeviceLink:
                 self.failed = True
 
     def _start_locked(self) -> None:
-        if self.is_client_mode():
-            # Secondary PC mode: run tsnet without exposing local Gateway
-            self.gateway.stop()
-            self.client = TsnetHelperClient(TsnetHelperConfig(
-                HELPER,
-                self.directory / "identity",
-                hostname=self.effective_hostname(),
-                ipc_port=0,
-                proto_port=CLIENT_PROTO_PORT,
-                link_port=0,
-                link_key="",
-            ))
-        else:
-            port, key = self.gateway.start()
-            self.client = TsnetHelperClient(TsnetHelperConfig(
-                HELPER,
-                self.directory / "identity",
-                hostname="edca-desktop",
-                ipc_port=0,
-                proto_port=DEFAULT_PROTO_PORT,
-                link_port=port,
-                link_key=key,
-            ))
+        # Both Primary (host) and Secondary (client) PCs expose local Gateway on 47841 so:
+        # 1) Mobile can create/manage group chats on either PC independently, and
+        # 2) Secondary PC can serve its mirrored memory DB seamlessly when Primary PC is offline.
+        port, key = self.gateway.start()
+        hostname = self.effective_hostname() if self.is_client_mode() else "edca-desktop"
+        self.client = TsnetHelperClient(TsnetHelperConfig(
+            HELPER,
+            self.directory / "identity",
+            hostname=hostname,
+            ipc_port=0,
+            proto_port=DEFAULT_PROTO_PORT,
+            link_port=port,
+            link_key=key,
+        ))
         self.client.launch()
         self.client.start_engine()
         self.failed = False
@@ -256,6 +253,12 @@ class DeviceLink:
         return result
 
     def _status(self, raw):
+        mirror_st = None
+        if self.mirror_sync is not None:
+            try:
+                mirror_st = self.mirror_sync.status()
+            except Exception:
+                mirror_st = None
         return dict(ok=True, available=HELPER.is_file(), auto_start=self.flag.is_file(),
                     role=self.role_config.get("role", "host"),
                     client_transport=self.role_config.get("client_transport", "tsnet"),
@@ -264,9 +267,10 @@ class DeviceLink:
                     target_port=self.role_config.get("target_port", DEFAULT_PROTO_PORT),
                     local_hostname=self.effective_hostname(),
                     last_probe=self.last_probe,
+                    mirror_sync=mirror_st,
                     state=raw.get("state", "error" if self.failed else "stopped"),
                     mode=raw.get("mode", "tsnet"), hostname=raw.get("hostname", self.effective_hostname()),
-                    proto_port=raw.get("proto_port", CLIENT_PROTO_PORT if self.is_client_mode() else DEFAULT_PROTO_PORT),
+                    proto_port=raw.get("proto_port", DEFAULT_PROTO_PORT),
                     tailscale_ips=raw.get("tailscale_ips") or [], peers=[
                         dict(p, recent_request=self.gateway.active(p.get("id")))
                         for p in raw.get("peers") or []],
@@ -364,12 +368,25 @@ class DeviceLink:
         if (method, action) not in {("GET", "status"), ("POST", "start"),
                                     ("POST", "stop"), ("POST", "login"), ("POST", "grant"),
                                     ("POST", "config"), ("POST", "role"), ("POST", "probe-host"),
-                                    ("POST", "export-client-kit")}:
+                                    ("POST", "sync-now"), ("POST", "export-client-kit")}:
             return 404, {"error": "unknown_device_link_action"}
+        if action == "sync-now":
+            if not self.is_client_mode():
+                return 400, {"error": "not_in_client_mode"}
+            if self.mirror_sync is None:
+                return 503, {"error": "mirror_sync_unavailable"}
+            sync_res = self.mirror_sync.sync_once()
+            with self.lock:
+                raw = self.client.status() if (self.client and self.client.is_running()) else {}
+                st = self._status(raw)
+                st["sync_result"] = sync_res
+                return 200, st
         if action == "probe-host":
             if not self.is_client_mode():
                 return 400, {"error": "not_in_client_mode"}
             self.probe_host()
+            if self.mirror_sync is not None and self.last_probe and self.last_probe.get("memory_ready"):
+                self.mirror_sync.trigger_soon(0.5)
             with self.lock:
                 raw = self.client.status() if (self.client and self.client.is_running()) else {}
                 return 200, self._status(raw)

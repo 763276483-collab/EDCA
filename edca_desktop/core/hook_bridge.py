@@ -15,7 +15,7 @@ _APP_ROOT = str(Path(__file__).resolve().parent.parent)
 if _APP_ROOT not in sys.path:
     sys.path.insert(0, _APP_ROOT)
 
-from core.mcp_server import LocalDaemonClient
+from core.ipc_client import LocalDaemonClient
 from core.privacy import is_curation_exchange
 
 _USER_REQ_INNER_RE = re.compile(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", re.IGNORECASE)
@@ -65,32 +65,15 @@ def _namespaced_key(prefix: str, ns: str, val: str) -> str:
     return f"{prefix}_{ns}_{_sha256_hex(val, 24)}"
 
 
-def _compute_transcript_anchor(
-    transcript_path: str,
-    session_id: str,
-    role: str,
-    text: str,
-) -> Optional[str]:
-    """Compute a deterministic O(1)-bounded turn key anchored to exact byte offsets.
-
-    Uses `(file_inode:first_line_sha256, raw_byte_offset, text_sha256)` computed from:
-      - first line (<= 512 bytes) + `st_ino` for rotation/truncation detection, and
-      - strictly bounded tail read (<= _MAX_TRANSCRIPT_BYTES = 512 KB) in binary mode
-        so UTF-8 multibyte chars and partial lines never corrupt byte offsets.
-
-    For user turns, anchors to `prev_visible_end` (the byte offset where the previous
-    visible U or final A step ended), which is identical BEFORE and AFTER the current
-    turn is flushed, invariant to appended tool calls and tail-window movement, and
-    unique across periodic A/B or back-to-back identical turns even past 512 KB.
-    Returns None when empty, missing, unreadable, or first non-truncated turn (so
-    empty -> first flush -> replay converges via server `context_chain`).
-    """
+def _scan_transcript_tail(transcript_path: str) -> Optional[Dict[str, Any]]:
+    """Read and parse the bounded tail (<= 512 KB) of transcriptPath ONCE per hook call."""
     if not transcript_path:
         return None
     p = Path(transcript_path)
     if not p.exists() or not p.is_file():
         return None
     events: list[tuple[str, str, int, int]] = []
+    last_ag_public_reply = ""
     try:
         with p.open("rb") as f:
             st = os.fstat(f.fileno())
@@ -133,6 +116,7 @@ def _compute_transcript_anchor(
                     continue
                 step_type = obj.get("type")
                 if step_type == "USER_INPUT":
+                    last_ag_public_reply = ""
                     raw_c = obj.get("content")
                     if isinstance(raw_c, str):
                         events.append(("U", _clean_user_input(raw_c), line_start, line_end))
@@ -141,7 +125,9 @@ def _compute_transcript_anchor(
                         continue
                     raw_c = obj.get("content")
                     if isinstance(raw_c, str) and raw_c.strip():
-                        events.append(("A", raw_c.strip(), line_start, line_end))
+                        stripped = raw_c.strip()
+                        last_ag_public_reply = stripped
+                        events.append(("A", stripped, line_start, line_end))
                 else:
                     r_raw = str(obj.get("role") or "").strip().lower()
                     raw_c = obj.get("content") if "content" in obj else obj.get("text")
@@ -151,9 +137,31 @@ def _compute_transcript_anchor(
                         events.append(("A", raw_c.strip(), line_start, line_end))
     except Exception:
         return None
+    return {
+        "file_fp": file_fp,
+        "truncated": truncated,
+        "events": events,
+        "last_ag_public_reply": last_ag_public_reply,
+    }
 
+
+def _compute_transcript_anchor(
+    transcript_path: str,
+    session_id: str,
+    role: str,
+    text: str,
+    *,
+    _scan_cache: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Compute a deterministic O(1)-bounded turn key anchored to exact byte offsets."""
+    scan = _scan_cache if _scan_cache is not None else _scan_transcript_tail(transcript_path)
+    if not scan:
+        return None
+    events = scan["events"]
     if not events:
         return None
+    file_fp = scan["file_fp"]
+    truncated = bool(scan["truncated"])
 
     text_hash = _sha256_hex(text, 24)
     if role == "user":
@@ -170,20 +178,14 @@ def _compute_transcript_anchor(
             prior = events
         if not prior:
             if not truncated:
-                # Match empty/missing transcript consistently via server context_chain so
-                # empty -> first-write flush -> replay never creates duplicate ctx_ + trp_.
                 return None
-            # Truncated tail with no prior visible U/A (e.g. >512KB TOOL prefix before Round 1):
-            # anchor to this flushed USER_INPUT's exact byte_start (trp0_ reconciles onto ctx_).
             if cur_u_flushed and last_u_idx >= 0:
                 cur_u_start = events[last_u_idx][2]
                 return "trp0_" + _sha256_hex(f"{session_id}|{file_fp}|user|cur0:{cur_u_start}|{text_hash}", 20)
             return None
-        # Anchor to prior[-1].byte_start (immune to trailing LF/CRLF added to the prior line later).
         prev_visible_start = prior[-1][2]
         return "trp_" + _sha256_hex(f"{session_id}|{file_fp}|user|pend:{prev_visible_start}|{text_hash}", 20)
 
-    # role == "assistant": anchor to exact byte_start of preceding USER_INPUT + full reply hash
     last_u_idx = max((i for i, (k, _c, _st, _en) in enumerate(events) if k == "U"), default=-1)
     if last_u_idx >= 0:
         u_ev = events[last_u_idx]
@@ -197,6 +199,8 @@ def resolve_turn_key(
     role: str,
     text: str,
     hook_payload: Dict[str, Any],
+    *,
+    _scan_cache: Optional[Dict[str, Any]] = None,
 ) -> tuple[str, str]:
     """Resolve (turn_key, turn_key_source) in strict trust order.
 
@@ -265,7 +269,7 @@ def resolve_turn_key(
     # 4. Transcript anchor (when transcriptPath exists and has parsed steps)
     tpath = str(hook_payload.get("transcriptPath") or hook_payload.get("transcript_path") or "").strip()
     if tpath:
-        tr_key = _compute_transcript_anchor(tpath, session_id, role, text)
+        tr_key = _compute_transcript_anchor(tpath, session_id, role, text, _scan_cache=_scan_cache)
         if tr_key is not None:
             return (tr_key, "transcript_anchor")
 
@@ -294,6 +298,7 @@ def resolve_event_key(
     *,
     turn_key: str = "",
     turn_key_source: str = "",
+    _scan_cache: Optional[Dict[str, Any]] = None,
 ) -> tuple[str, str]:
     """Resolve (event_key, event_key_source) independently of turn_key.
 
@@ -345,7 +350,9 @@ def resolve_event_key(
 
     tpath = str(hook_payload.get("transcriptPath") or hook_payload.get("transcript_path") or "").strip()
     if tpath:
-        tr_key = _compute_transcript_anchor(tpath, session_id, role, text)
+        if turn_key and turn_key_source == "transcript_anchor":
+            return (turn_key, "transcript_anchor")
+        tr_key = _compute_transcript_anchor(tpath, session_id, role, text, _scan_cache=_scan_cache)
         if tr_key is not None:
             return (tr_key, "transcript_anchor")
 
@@ -378,50 +385,17 @@ def _log_hook_ingest_issue(agent: str, event_name: str, connection_id: str, res:
         pass
 
 
-def _extract_antigravity_public_reply(transcript_path: str) -> str:
+def _extract_antigravity_public_reply(
+    transcript_path: str,
+    *,
+    _scan_cache: Optional[Dict[str, Any]] = None,
+) -> str:
     """Read ONLY the last final public PLANNER_RESPONSE content after the last USER_INPUT.
 
     Strictly ignores `thinking` / internal reasoning and intermediate tool-calling steps.
     """
-    if not transcript_path:
-        return ""
-    p = Path(transcript_path)
-    if not p.exists() or not p.is_file():
-        return ""
-    try:
-        # Read tail up to 512 KB to stay fast on long conversations
-        size = p.stat().st_size
-        with p.open("rb") as f:
-            if size > 512 * 1024:
-                f.seek(size - 512 * 1024)
-                f.readline()  # discard partial first line
-            raw_lines = f.read().decode("utf-8", errors="ignore").splitlines()
-    except Exception:
-        return ""
-
-    last_public_reply = ""
-    for line in raw_lines:
-        line = line.strip()
-        if not line or not line.startswith("{"):
-            continue
-        try:
-            obj = json.loads(line)
-        except Exception:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        step_type = obj.get("type")
-        if step_type == "USER_INPUT":
-            # Reset so we only capture a reply produced AFTER the latest user input
-            last_public_reply = ""
-        elif step_type == "PLANNER_RESPONSE":
-            # Never capture intermediate tool-call turns or internal thinking
-            if obj.get("tool_calls"):
-                continue
-            content = obj.get("content")
-            if isinstance(content, str) and content.strip():
-                last_public_reply = content.strip()
-    return last_public_reply
+    scan = _scan_cache if _scan_cache is not None else _scan_transcript_tail(transcript_path)
+    return str(scan.get("last_ag_public_reply") or "") if scan else ""
 
 
 def process_hook_event(
@@ -465,10 +439,12 @@ def process_hook_event(
         user_text = _clean_user_input(raw_user)
         if not user_text or is_curation_exchange(user_text):
             return {}
-        turn_key, turn_key_source = resolve_turn_key(session_id, "user", user_text, hook_payload)
+        tpath = str(hook_payload.get("transcriptPath") or hook_payload.get("transcript_path") or "").strip()
+        tr_scan = _scan_transcript_tail(tpath) if tpath else None
+        turn_key, turn_key_source = resolve_turn_key(session_id, "user", user_text, hook_payload, _scan_cache=tr_scan)
         event_key, event_key_source = resolve_event_key(
             session_id, "user", user_text, hook_payload,
-            turn_key=turn_key, turn_key_source=turn_key_source,
+            turn_key=turn_key, turn_key_source=turn_key_source, _scan_cache=tr_scan,
         )
 
         # STEP 1: Retrieve from PRIOR snapshot BEFORE archiving the current prompt!
@@ -508,6 +484,7 @@ def process_hook_event(
             "text": user_text,
             "source_channel": "hook",
             "source_file_path": src_path,
+            "defer_enrichment": True,
         })
         _log_hook_ingest_issue(agent, event_name, connection_id, ingest_res)
         if not context_block:
@@ -538,6 +515,8 @@ def process_hook_event(
         return {"additionalContext": context_block}
 
     if event_name in ("AfterAgent", "Stop", "stop", "after_turn"):
+        tpath = str(hook_payload.get("transcriptPath") or hook_payload.get("transcript_path") or "").strip()
+        tr_scan = _scan_transcript_tail(tpath) if tpath else None
         final_reply = str(
             hook_payload.get("final_response")
             or hook_payload.get("last_assistant_message")
@@ -546,14 +525,13 @@ def process_hook_event(
             or ""
         ).strip()
         if not final_reply and agent == "antigravity":
-            tpath = str(hook_payload.get("transcriptPath") or hook_payload.get("transcript_path") or "")
-            final_reply = _extract_antigravity_public_reply(tpath)
+            final_reply = _extract_antigravity_public_reply(tpath, _scan_cache=tr_scan)
         if not final_reply or is_curation_exchange(final_reply):
             return {}
-        turn_key, turn_key_source = resolve_turn_key(session_id, "assistant", final_reply, hook_payload)
+        turn_key, turn_key_source = resolve_turn_key(session_id, "assistant", final_reply, hook_payload, _scan_cache=tr_scan)
         event_key, event_key_source = resolve_event_key(
             session_id, "assistant", final_reply, hook_payload,
-            turn_key=turn_key, turn_key_source=turn_key_source,
+            turn_key=turn_key, turn_key_source=turn_key_source, _scan_cache=tr_scan,
         )
         src_path = str(hook_payload.get("transcriptPath") or hook_payload.get("transcript_path") or hook_payload.get("source_file_path") or "").strip() or None
         ingest_res = client.call("POST", "/api/agent/ingest", {
@@ -569,6 +547,7 @@ def process_hook_event(
             "text": final_reply,
             "source_channel": "hook",
             "source_file_path": src_path,
+            "defer_enrichment": True,
         })
         _log_hook_ingest_issue(agent, event_name, connection_id, ingest_res)
         return {}

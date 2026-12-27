@@ -20,6 +20,7 @@ Lock ordering invariant (deadlock-free):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -30,6 +31,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, FrozenSet, List, Optional, Tuple
 
 import numpy as np
+
+_VALID_NUM_TYPES = {float, int}
 
 _RELEASE_ROOT = Path(__file__).resolve().parent.parent.parent
 for _sub in ("edca_v08_m1_3", "edca_v08_m1_2", "edca_v08"):
@@ -79,10 +82,9 @@ def _parse_and_normalize_vector(raw_json: Optional[str]) -> Tuple[str, Optional[
         return ("invalid", None)
     if not isinstance(parsed, list) or len(parsed) == 0:
         return ("invalid", None)
-    # Reject booleans or non-numeric entries before NumPy conversion.
-    for x in parsed:
-        if isinstance(x, bool) or not isinstance(x, (int, float)):
-            return ("invalid", None)
+    # C-speed exact type check (rejects bool, str, None, nested lists; bool is not in {float, int}).
+    if not set(map(type, parsed)).issubset(_VALID_NUM_TYPES):
+        return ("invalid", None)
     try:
         arr64 = np.asarray(parsed, dtype=np.float64)
     except Exception:
@@ -96,6 +98,12 @@ def _parse_and_normalize_vector(raw_json: Optional[str]) -> Tuple[str, Optional[
     if not np.all(np.isfinite(unit32)):
         return ("invalid", None)
     return ("valid", unit32)
+
+
+def _compute_row_digest(r: Tuple[Any, ...]) -> bytes:
+    """Fast 16-byte blake2b digest over all raw SQLite columns of an index row."""
+    joined = "\x1f".join("\x00" if col is None else (col if isinstance(col, str) else str(col)) for col in r)
+    return hashlib.blake2b(joined.encode("utf-8", errors="surrogatepass"), digest_size=16).digest()
 
 
 class IndexedMemoryEntry:
@@ -126,6 +134,8 @@ class IndexedMemoryEntry:
         "vector_row_idx",
         "version_sig",
         "unresolved_conflict_ids",
+        "row_digest",
+        "vector_state",
     )
 
     def __init__(
@@ -155,6 +165,8 @@ class IndexedMemoryEntry:
         vector_row_idx: int,
         version_sig: str,
         unresolved_conflict_ids: Tuple[str, ...] = (),
+        row_digest: bytes = b"",
+        vector_state: str = "missing",
     ) -> None:
         self.memory_id = memory_id
         self.space_id = space_id
@@ -180,6 +192,43 @@ class IndexedMemoryEntry:
         self.vector_row_idx = vector_row_idx
         self.version_sig = version_sig
         self.unresolved_conflict_ids = unresolved_conflict_ids
+        self.row_digest = row_digest
+        self.vector_state = vector_state
+
+    def clone_reindexed(
+        self,
+        *,
+        vector_row_idx: int,
+        unresolved_conflict_ids: Tuple[str, ...],
+    ) -> "IndexedMemoryEntry":
+        return IndexedMemoryEntry(
+            memory_id=self.memory_id,
+            space_id=self.space_id,
+            summary=self.summary,
+            verbatim_quote=self.verbatim_quote,
+            speaker=self.speaker,
+            source_agent=self.source_agent,
+            recorded_at=self.recorded_at,
+            recorded_at_dt=self.recorded_at_dt,
+            effective_at=self.effective_at,
+            status=self.status,
+            modality=self.modality,
+            category=self.category,
+            curated=self.curated,
+            curation_topic=self.curation_topic,
+            curation_status_field=self.curation_status_field,
+            curation_effective_at=self.curation_effective_at,
+            has_previous_version=self.has_previous_version,
+            supersedes_id=self.supersedes_id,
+            d_terms=self.d_terms,
+            has_valid_vector=self.has_valid_vector,
+            vector_group_key=self.vector_group_key,
+            vector_row_idx=vector_row_idx,
+            version_sig=self.version_sig,
+            unresolved_conflict_ids=unresolved_conflict_ids,
+            row_digest=self.row_digest,
+            vector_state=self.vector_state,
+        )
 
 
 class VectorMatrixGroup:
@@ -261,6 +310,152 @@ class SpaceMemorySnapshot:
         self.approx_vector_bytes = sum(g.nbytes for g in vector_groups)
 
 
+def _build_entry_from_row(
+    r: Tuple[Any, ...],
+    *,
+    conflict_map: Optional[Dict[str, Tuple[str, ...]]],
+    entry_pos: int,
+    grouped_indices: Dict[Tuple[str, int], List[int]],
+    grouped_vecs: Dict[Tuple[str, int], List[np.ndarray]],
+    intern: Any,
+    memory_version_sig_fn: Any,
+) -> Optional[Tuple[IndexedMemoryEntry, str]]:
+    (
+        memory_id,
+        r_space_id,
+        speaker,
+        source_agent,
+        _kind,
+        modality,
+        summary,
+        verbatim_quote,
+        keywords_json,
+        entities_json,
+        category,
+        recorded_at,
+        effective_at,
+        supersedes_id,
+        status,
+        vector_json,
+        vector_model,
+        curation_json,
+        has_prev_flag,
+    ) = r
+
+    if status == "deleted":
+        return None
+
+    s_summary = summary or ""
+    s_quote = verbatim_quote or ""
+    s_category = category or ""
+
+    try:
+        keywords = json.loads(keywords_json) if keywords_json else []
+        if not isinstance(keywords, list):
+            keywords = []
+    except Exception:
+        keywords = []
+    try:
+        entities = json.loads(entities_json) if entities_json else []
+        if not isinstance(entities, list):
+            entities = []
+    except Exception:
+        entities = []
+
+    curated = False
+    cur_obj: Any = None
+    c_topic = ""
+    c_status_field = ""
+    c_use_when = ""
+    c_effective_at = ""
+    if curation_json:
+        try:
+            cur = json.loads(curation_json)
+            cur_obj = cur
+            if isinstance(cur, dict):
+                curated = True
+                c_topic = str(cur.get("topic", ""))
+                c_status_field = str(cur.get("status", ""))
+                c_use_when = str(cur.get("use_when", ""))
+                c_effective_at = str(cur.get("effective_at", ""))
+        except Exception:
+            curated = False
+            cur_obj = curation_json
+
+    # Exact parity with legacy retrieve_k2_pack lexical document text construction.
+    extra_parts: List[str] = [*keywords, *entities]
+    if s_category:
+        extra_parts.append(str(s_category))
+    if curated:
+        extra_parts.extend([c_topic, c_use_when])
+    extra = " ".join(extra_parts)
+    raw_terms = tokenize_terms(f"{s_summary} {s_quote} {extra}")
+    d_terms = frozenset(intern(t) for t in raw_terms)
+
+    vec_state, unit_vec = _parse_and_normalize_vector(vector_json)
+    v_gkey: Optional[Tuple[str, int]] = None
+    v_row = -1
+    if vec_state == "valid" and unit_vec is not None:
+        mkey = normalize_model_key(vector_model)
+        v_gkey = (mkey, int(unit_vec.shape[0]))
+        bucket_idx = grouped_indices.setdefault(v_gkey, [])
+        bucket_vec = grouped_vecs.setdefault(v_gkey, [])
+        v_row = len(bucket_idx)
+        bucket_idx.append(entry_pos)
+        bucket_vec.append(unit_vec)
+
+    rec_at_str = recorded_at or ""
+    v_sig = memory_version_sig_fn(
+        space_id=r_space_id,
+        status=status,
+        modality=modality,
+        summary=summary,
+        verbatim_quote=verbatim_quote,
+        keywords_json=keywords if keywords_json else "[]",
+        entities_json=entities if entities_json else "[]",
+        category=category,
+        recorded_at=recorded_at,
+        effective_at=effective_at,
+        supersedes_id=supersedes_id,
+        curation_json=cur_obj if curation_json else None,
+    )
+    entry = IndexedMemoryEntry(
+        memory_id=str(memory_id),
+        space_id=str(r_space_id),
+        summary=s_summary,
+        verbatim_quote=s_quote,
+        speaker=speaker or "user",
+        source_agent=source_agent or "manual",
+        recorded_at=rec_at_str,
+        recorded_at_dt=_safe_parse_dt(rec_at_str),
+        effective_at=effective_at or "",
+        status=status or "active",
+        modality=modality or "actual",
+        category=s_category,
+        curated=curated,
+        curation_topic=c_topic,
+        curation_status_field=c_status_field,
+        curation_effective_at=c_effective_at,
+        has_previous_version=bool(has_prev_flag),
+        supersedes_id=str(supersedes_id) if supersedes_id else None,
+        d_terms=d_terms,
+        has_valid_vector=(v_gkey is not None),
+        vector_group_key=v_gkey,
+        vector_row_idx=v_row,
+        version_sig=v_sig,
+        unresolved_conflict_ids=(conflict_map.get(str(memory_id), ()) if conflict_map else ()),
+        row_digest=_compute_row_digest(r),
+        vector_state=vec_state,
+    )
+    return (entry, vec_state)
+
+
+def _prev_vector_lookup(prev_snap: Optional[SpaceMemorySnapshot]) -> Dict[Tuple[str, int], np.ndarray]:
+    if prev_snap is None:
+        return {}
+    return {(g.model_key, g.dim): g.matrix for g in prev_snap.vector_groups}
+
+
 def _build_snapshot_from_rows(
     *,
     rows: List[Tuple[Any, ...]],
@@ -274,7 +469,10 @@ def _build_snapshot_from_rows(
     built_at_iso: str,
     t_build_start: float,
     conflict_map: Optional[Dict[str, Tuple[str, ...]]] = None,
+    prev_snap: Optional[SpaceMemorySnapshot] = None,
 ) -> SpaceMemorySnapshot:
+    from .db import memory_version_sig
+
     intern = sys.intern
     entries: List[IndexedMemoryEntry] = []
     grouped_indices: Dict[Tuple[str, int], List[int]] = {}
@@ -283,138 +481,174 @@ def _build_snapshot_from_rows(
     invalid_vec_count = 0
     missing_vec_count = 0
 
-    for row_idx, r in enumerate(rows):
-        (
-            memory_id,
-            r_space_id,
-            speaker,
-            source_agent,
-            _kind,
-            modality,
-            summary,
-            verbatim_quote,
-            keywords_json,
-            entities_json,
-            category,
-            recorded_at,
-            effective_at,
-            supersedes_id,
-            status,
-            vector_json,
-            vector_model,
-            curation_json,
-            has_prev_flag,
-        ) = r
+    prev_entries_by_id: Dict[str, IndexedMemoryEntry] = {}
+    prev_mats = _prev_vector_lookup(prev_snap)
+    if prev_snap is not None:
+        prev_entries_by_id = {e.memory_id: e for e in prev_snap.entries}
 
+    for r in rows:
+        status = r[14]
         if status == "deleted":
             continue
+        mid = str(r[0])
+        prev_e = prev_entries_by_id.get(mid)
+        if prev_e is not None and prev_e.row_digest:
+            rdig = _compute_row_digest(r)
+            if rdig == prev_e.row_digest:
+                entry_pos = len(entries)
+                v_row = -1
+                if prev_e.has_valid_vector and prev_e.vector_group_key is not None and prev_e.vector_row_idx >= 0:
+                    mat_prev = prev_mats.get(prev_e.vector_group_key)
+                    if mat_prev is not None and prev_e.vector_row_idx < mat_prev.shape[0]:
+                        bucket_idx = grouped_indices.setdefault(prev_e.vector_group_key, [])
+                        bucket_vec = grouped_vecs.setdefault(prev_e.vector_group_key, [])
+                        v_row = len(bucket_idx)
+                        bucket_idx.append(entry_pos)
+                        bucket_vec.append(mat_prev[prev_e.vector_row_idx])
+                        valid_vec_count += 1
+                    else:
+                        prev_e = None
+                elif prev_e.vector_state == "invalid":
+                    invalid_vec_count += 1
+                else:
+                    missing_vec_count += 1
 
-        s_summary = summary or ""
-        s_quote = verbatim_quote or ""
-        s_category = category or ""
+                if prev_e is not None:
+                    c_ids = conflict_map.get(mid, ()) if conflict_map else ()
+                    entries.append(prev_e.clone_reindexed(vector_row_idx=v_row, unresolved_conflict_ids=c_ids))
+                    continue
 
-        try:
-            keywords = json.loads(keywords_json) if keywords_json else []
-            if not isinstance(keywords, list):
-                keywords = []
-        except Exception:
-            keywords = []
-        try:
-            entities = json.loads(entities_json) if entities_json else []
-            if not isinstance(entities, list):
-                entities = []
-        except Exception:
-            entities = []
-
-        curated = False
-        c_topic = ""
-        c_status_field = ""
-        c_use_when = ""
-        c_effective_at = ""
-        if curation_json:
-            try:
-                cur = json.loads(curation_json)
-                if isinstance(cur, dict):
-                    curated = True
-                    c_topic = str(cur.get("topic", ""))
-                    c_status_field = str(cur.get("status", ""))
-                    c_use_when = str(cur.get("use_when", ""))
-                    c_effective_at = str(cur.get("effective_at", ""))
-            except Exception:
-                curated = False
-
-        # Exact parity with legacy retrieve_k2_pack lexical document text construction.
-        extra_parts: List[str] = [*keywords, *entities]
-        if s_category:
-            extra_parts.append(str(s_category))
-        if curated:
-            extra_parts.extend([c_topic, c_use_when])
-        extra = " ".join(extra_parts)
-        raw_terms = tokenize_terms(f"{s_summary} {s_quote} {extra}")
-        d_terms = frozenset(intern(t) for t in raw_terms)
-
-        vec_state, unit_vec = _parse_and_normalize_vector(vector_json)
-        v_gkey: Optional[Tuple[str, int]] = None
-        v_row = -1
-        if vec_state == "valid" and unit_vec is not None:
-            mkey = normalize_model_key(vector_model)
-            v_gkey = (mkey, int(unit_vec.shape[0]))
-            bucket_idx = grouped_indices.setdefault(v_gkey, [])
-            bucket_vec = grouped_vecs.setdefault(v_gkey, [])
-            v_row = len(bucket_idx)
-            bucket_idx.append(len(entries))
-            bucket_vec.append(unit_vec)
+        built = _build_entry_from_row(
+            r,
+            conflict_map=conflict_map,
+            entry_pos=len(entries),
+            grouped_indices=grouped_indices,
+            grouped_vecs=grouped_vecs,
+            intern=intern,
+            memory_version_sig_fn=memory_version_sig,
+        )
+        if built is None:
+            continue
+        entry, vec_state = built
+        if vec_state == "valid":
             valid_vec_count += 1
         elif vec_state == "invalid":
             invalid_vec_count += 1
         else:
             missing_vec_count += 1
+        entries.append(entry)
 
-        from .db import memory_version_sig
+    vector_groups: List[VectorMatrixGroup] = []
+    for gkey in sorted(grouped_indices.keys()):
+        mkey, dim = gkey
+        idxs = np.asarray(grouped_indices[gkey], dtype=np.int32)
+        mat = np.ascontiguousarray(np.vstack(grouped_vecs[gkey]), dtype=np.float32)
+        vector_groups.append(VectorMatrixGroup(mkey, dim, idxs, mat))
 
-        rec_at_str = recorded_at or ""
-        v_sig = memory_version_sig(
-            space_id=r_space_id,
-            status=status,
-            modality=modality,
-            summary=summary,
-            verbatim_quote=verbatim_quote,
-            keywords_json=keywords_json,
-            entities_json=entities_json,
-            category=category,
-            recorded_at=recorded_at,
-            effective_at=effective_at,
-            supersedes_id=supersedes_id,
-            curation_json=curation_json,
+    build_ms = round((time.perf_counter() - t_build_start) * 1000.0, 3)
+    return SpaceMemorySnapshot(
+        db_instance_id=db_instance_id,
+        db_path=db_path,
+        space_id=space_id,
+        snapshot_generation=snapshot_generation,
+        db_generation=db_generation,
+        space_generation=space_generation,
+        data_version=data_version,
+        built_at_iso=built_at_iso,
+        build_time_ms=build_ms,
+        entries=tuple(entries),
+        vector_groups=tuple(vector_groups),
+        valid_vector_count=valid_vec_count,
+        invalid_vector_count=invalid_vec_count,
+        missing_vector_count=missing_vec_count,
+    )
+
+
+def _patch_snapshot_incremental(
+    *,
+    prev_snap: SpaceMemorySnapshot,
+    dirty_ids: Tuple[str, ...],
+    dirty_rows: List[Tuple[Any, ...]],
+    db_instance_id: str,
+    db_path: str,
+    space_id: str,
+    snapshot_generation: int,
+    db_generation: int,
+    space_generation: int,
+    data_version: int,
+    built_at_iso: str,
+    t_build_start: float,
+    conflict_map: Optional[Dict[str, Tuple[str, ...]]] = None,
+) -> SpaceMemorySnapshot:
+    """Apply an O(k) targeted patch to prev_snap for tracked in-process memory mutations."""
+    from .db import memory_version_sig
+
+    intern = sys.intern
+    dirty_set = set(dirty_ids)
+    prev_mats = _prev_vector_lookup(prev_snap)
+
+    # Start with unchanged entries from prev_snap (preserving their vectors without re-parsing).
+    kept_pairs: List[Tuple[str, IndexedMemoryEntry, Optional[np.ndarray]]] = []
+    for e in prev_snap.entries:
+        if e.memory_id in dirty_set:
+            continue
+        vec_arr: Optional[np.ndarray] = None
+        if e.has_valid_vector and e.vector_group_key is not None and e.vector_row_idx >= 0:
+            mat_prev = prev_mats.get(e.vector_group_key)
+            if mat_prev is not None and e.vector_row_idx < mat_prev.shape[0]:
+                vec_arr = mat_prev[e.vector_row_idx]
+        kept_pairs.append((e.recorded_at, e, vec_arr))
+
+    # Build fresh entries only for the dirty rows still active in this space.
+    tmp_gidx: Dict[Tuple[str, int], List[int]] = {}
+    tmp_gvec: Dict[Tuple[str, int], List[np.ndarray]] = {}
+    fresh_pairs: List[Tuple[str, IndexedMemoryEntry, Optional[np.ndarray]]] = []
+    for r in dirty_rows:
+        built = _build_entry_from_row(
+            r,
+            conflict_map=conflict_map,
+            entry_pos=0,
+            grouped_indices=tmp_gidx,
+            grouped_vecs=tmp_gvec,
+            intern=intern,
+            memory_version_sig_fn=memory_version_sig,
         )
-        entries.append(
-            IndexedMemoryEntry(
-                memory_id=str(memory_id),
-                space_id=str(r_space_id),
-                summary=s_summary,
-                verbatim_quote=s_quote,
-                speaker=speaker or "user",
-                source_agent=source_agent or "manual",
-                recorded_at=rec_at_str,
-                recorded_at_dt=_safe_parse_dt(rec_at_str),
-                effective_at=effective_at or "",
-                status=status or "active",
-                modality=modality or "actual",
-                category=s_category,
-                curated=curated,
-                curation_topic=c_topic,
-                curation_status_field=c_status_field,
-                curation_effective_at=c_effective_at,
-                has_previous_version=bool(has_prev_flag),
-                supersedes_id=str(supersedes_id) if supersedes_id else None,
-                d_terms=d_terms,
-                has_valid_vector=(v_gkey is not None),
-                vector_group_key=v_gkey,
-                vector_row_idx=v_row,
-                version_sig=v_sig,
-                unresolved_conflict_ids=(conflict_map.get(str(memory_id), ()) if conflict_map else ()),
-            )
-        )
+        if built is None:
+            continue
+        entry, _vs = built
+        vec_arr = None
+        if entry.has_valid_vector and entry.vector_group_key is not None and entry.vector_row_idx >= 0:
+            vec_arr = tmp_gvec[entry.vector_group_key][entry.vector_row_idx]
+        fresh_pairs.append((entry.recorded_at, entry, vec_arr))
+
+    combined = kept_pairs + fresh_pairs
+    # Keep exact recorded_at DESC ordering parity with SQL ORDER BY m.recorded_at DESC.
+    if fresh_pairs:
+        combined.sort(key=lambda x: x[0], reverse=True)
+
+    entries: List[IndexedMemoryEntry] = []
+    grouped_indices: Dict[Tuple[str, int], List[int]] = {}
+    grouped_vecs: Dict[Tuple[str, int], List[np.ndarray]] = {}
+    valid_vec_count = 0
+    invalid_vec_count = 0
+    missing_vec_count = 0
+
+    for _rec_at, e, vec_arr in combined:
+        pos = len(entries)
+        v_row = -1
+        if e.has_valid_vector and e.vector_group_key is not None and vec_arr is not None:
+            b_idx = grouped_indices.setdefault(e.vector_group_key, [])
+            b_vec = grouped_vecs.setdefault(e.vector_group_key, [])
+            v_row = len(b_idx)
+            b_idx.append(pos)
+            b_vec.append(vec_arr)
+            valid_vec_count += 1
+        elif e.vector_state == "invalid":
+            invalid_vec_count += 1
+        else:
+            missing_vec_count += 1
+        c_ids = conflict_map.get(e.memory_id, ()) if conflict_map else ()
+        entries.append(e.clone_reindexed(vector_row_idx=v_row, unresolved_conflict_ids=c_ids))
 
     vector_groups: List[VectorMatrixGroup] = []
     for gkey in sorted(grouped_indices.keys()):
@@ -583,9 +817,11 @@ class MemoryIndexManager:
             sp_gen_b = state_before["space_generation"]
             tc_mismatch_b = state_before["total_changes_mismatch"]
 
+            prev_snap_for_reuse: Optional[SpaceMemorySnapshot] = None
             with self._lock:
                 prev_dv = self._last_data_version.get(db_id)
                 if tc_mismatch_b or (prev_dv is not None and prev_dv != dv_b):
+                    prev_snap_for_reuse = self._snapshots.get(key)
                     self._evict_db_locked(db_id)
                     self._last_data_version[db_id] = dv_b
                 else:
@@ -601,10 +837,13 @@ class MemoryIndexManager:
                         if meta_out is not None:
                             meta_out["hit"] = True
                         return snap
+                    prev_snap_for_reuse = snap
 
-            # Step 1: read compact raw rows from SQLite under db._lock (1 query, no N+1).
+            # Step 1: read targeted dirty rows (O(k)) when eligible, or compact raw rows (O(N)) under db._lock.
             t_build0 = time.perf_counter()
             t_dbl0 = time.perf_counter()
+            dirty_ids_inc: Optional[Tuple[str, ...]] = None
+            rows: List[Tuple[Any, ...]] = []
             with _acquire_lock_budget(db._lock, deadline):
                 dbl_wait_ms = (time.perf_counter() - t_dbl0) * 1000.0
                 with self._lock:
@@ -615,7 +854,32 @@ class MemoryIndexManager:
                 st_read = db.index_state_token(space_id, deadline=deadline)
                 if st_read["in_transaction"]:
                     return None
-                rows = db.list_memories_for_index_rows(space_id=space_id, include_superseded=True, deadline=deadline)
+                if (
+                    prev_snap_for_reuse is not None
+                    and not st_read["total_changes_mismatch"]
+                    and prev_snap_for_reuse.db_generation == st_read["db_generation"]
+                    and prev_snap_for_reuse.data_version == st_read["data_version"]
+                    and hasattr(db, "get_dirty_memory_ids_since")
+                    and hasattr(db, "list_memories_for_index_rows_by_ids")
+                ):
+                    dirty_ids_inc = db.get_dirty_memory_ids_since(
+                        space_id,
+                        prev_snap_for_reuse.space_generation,
+                        st_read["space_generation"],
+                    )
+                if dirty_ids_inc is not None:
+                    rows = (
+                        db.list_memories_for_index_rows_by_ids(
+                            space_id=space_id,
+                            memory_ids=dirty_ids_inc,
+                            include_superseded=True,
+                            deadline=deadline,
+                        )
+                        if dirty_ids_inc
+                        else []
+                    )
+                else:
+                    rows = db.list_memories_for_index_rows(space_id=space_id, include_superseded=True, deadline=deadline)
                 conflict_map = (
                     db.get_space_unresolved_conflict_map(space_id, deadline=deadline)
                     if hasattr(db, "get_space_unresolved_conflict_map")
@@ -628,19 +892,37 @@ class MemoryIndexManager:
                 self._global_snapshot_gen += 1
                 snap_gen = self._global_snapshot_gen
 
-            new_snap = _build_snapshot_from_rows(
-                rows=rows,
-                db_instance_id=db_id,
-                db_path=st_read["db_path"],
-                space_id=space_id,
-                snapshot_generation=snap_gen,
-                db_generation=st_read["db_generation"],
-                space_generation=st_read["space_generation"],
-                data_version=st_read["data_version"],
-                built_at_iso=built_iso,
-                t_build_start=t_build0,
-                conflict_map=conflict_map,
-            )
+            if dirty_ids_inc is not None and prev_snap_for_reuse is not None:
+                new_snap = _patch_snapshot_incremental(
+                    prev_snap=prev_snap_for_reuse,
+                    dirty_ids=dirty_ids_inc,
+                    dirty_rows=rows,
+                    db_instance_id=db_id,
+                    db_path=st_read["db_path"],
+                    space_id=space_id,
+                    snapshot_generation=snap_gen,
+                    db_generation=st_read["db_generation"],
+                    space_generation=st_read["space_generation"],
+                    data_version=st_read["data_version"],
+                    built_at_iso=built_iso,
+                    t_build_start=t_build0,
+                    conflict_map=conflict_map,
+                )
+            else:
+                new_snap = _build_snapshot_from_rows(
+                    rows=rows,
+                    db_instance_id=db_id,
+                    db_path=st_read["db_path"],
+                    space_id=space_id,
+                    snapshot_generation=snap_gen,
+                    db_generation=st_read["db_generation"],
+                    space_generation=st_read["space_generation"],
+                    data_version=st_read["data_version"],
+                    built_at_iso=built_iso,
+                    t_build_start=t_build0,
+                    conflict_map=conflict_map,
+                    prev_snap=prev_snap_for_reuse,
+                )
 
             # Step 3: verify DB state did not mutate during snapshot construction.
             # If the request budget expired during pure-CPU build, probe db._lock non-blockingly

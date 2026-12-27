@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
@@ -24,17 +24,26 @@ import {
 } from "./api/edcaClient";
 import { KindFilter, MemoryStarfield, getClusterKey, getKindLabel } from "./components/MemoryStarfield";
 import { kinds } from "./components/constellation";
-import { FusionModal } from "./components/FusionModal";
-import { FusionWorkbenchPage } from "./pages/FusionWorkbenchPage";
-import { ConnectionsPage } from "./pages/ConnectionsPage";
-import { DeviceLinkPage } from "./pages/DeviceLinkPage";
-import { GroupChatPage } from "./pages/GroupChatPage";
-import { ExperiencePage } from "./pages/ExperiencePage";
-import { UsagePage } from "./pages/UsagePage";
-import { SessionsPage } from "./pages/SessionsPage";
-import { SettingsPage, SettingsToolKey } from "./pages/SettingsPage";
-import { CuratorPage } from "./pages/CuratorPage";
-import { ReCuratePage } from "./pages/ReCuratePage";
+import type { SettingsToolKey } from "./pages/SettingsPage";
+
+const FusionModal = lazy(() => import("./components/FusionModal").then((m) => ({ default: m.FusionModal })));
+const FusionWorkbenchPage = lazy(() => import("./pages/FusionWorkbenchPage").then((m) => ({ default: m.FusionWorkbenchPage })));
+const ConnectionsPage = lazy(() => import("./pages/ConnectionsPage").then((m) => ({ default: m.ConnectionsPage })));
+const DeviceLinkPage = lazy(() => import("./pages/DeviceLinkPage").then((m) => ({ default: m.DeviceLinkPage })));
+const GroupChatPage = lazy(() => import("./pages/GroupChatPage").then((m) => ({ default: m.GroupChatPage })));
+const ExperiencePage = lazy(() => import("./pages/ExperiencePage").then((m) => ({ default: m.ExperiencePage })));
+const UsagePage = lazy(() => import("./pages/UsagePage").then((m) => ({ default: m.UsagePage })));
+const SessionsPage = lazy(() => import("./pages/SessionsPage").then((m) => ({ default: m.SessionsPage })));
+const SettingsPage = lazy(() => import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })));
+const CuratorPage = lazy(() => import("./pages/CuratorPage").then((m) => ({ default: m.CuratorPage })));
+const ReCuratePage = lazy(() => import("./pages/ReCuratePage").then((m) => ({ default: m.ReCuratePage })));
+
+const LazyFallback: React.FC = () => (
+  <div className="obs-lazy-fallback" role="status" aria-live="polite">
+    <div className="obs-lazy-orb" />
+    <span>正在加载视图…</span>
+  </div>
+);
 
 const TOP_NAV = [
   ["starfield", "记忆星空"],
@@ -90,6 +99,9 @@ export const App: React.FC = () => {
   const [graphState, setGraphState] = useState<"loading" | "ready" | "error">("loading");
   const [connected, setConnected] = useState(false);
   const graphRequest = useRef(0);
+  const graphAbort = useRef<AbortController | null>(null);
+  const hasLoadedGraph = useRef(false);
+  const skipInitialScopeFetch = useRef(false);
   const scope = useRef({ space: activeSpace, q: query });
   // Inspector panel
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -133,23 +145,30 @@ export const App: React.FC = () => {
     document.documentElement.setAttribute("data-theme", resolved);
   }, []);
 
-  const refreshGraph = useCallback(async () => {
+  const refreshGraph = useCallback(async (opts?: { silent?: boolean }) => {
     const params = scope.current;
     const request = ++graphRequest.current;
-    setGraphState("loading");
+    graphAbort.current?.abort();
+    const ctrl = new AbortController();
+    graphAbort.current = ctrl;
+    if (!opts?.silent) setGraphState("loading");
     try {
-      const g = await edcaApi.getMemoryGraph(params);
+      const g = await edcaApi.getMemoryGraph(params, ctrl.signal);
       if (request !== graphRequest.current || params !== scope.current) return;
+      hasLoadedGraph.current = true;
       setNodes(g.nodes);
       setEdges(g.edges);
       setSuggestions(g.suggestions);
       if (g.spaces.length > 0) setSpaces(g.spaces);
       setSelected(prev => prev ? g.nodes.find(n => n.memory_id === prev.memory_id) || null : null);
       setGraphState("ready");
-    } catch {
+    } catch (err: any) {
+      if (err?.name === "AbortError" || ctrl.signal.aborted) return;
       if (request !== graphRequest.current || params !== scope.current) return;
-      setGraphState("error");
-      setNodes([]); setEdges([]); setSuggestions([]); setSelected(null);
+      if (!opts?.silent) {
+        setGraphState("error");
+        setNodes([]); setEdges([]); setSuggestions([]); setSelected(null);
+      }
     }
   }, []);
 
@@ -167,18 +186,35 @@ export const App: React.FC = () => {
     setGraphState("loading");
     try {
       await initEndpoint();
-      await refreshStatus();
+      skipInitialScopeFetch.current = true;
       setConnected(true);
+      await Promise.all([refreshStatus(), refreshGraph()]);
     } catch {
       setHealth(null);
       setGraphState("error");
     }
-  }, [refreshStatus]);
+  }, [refreshStatus, refreshGraph]);
 
   useEffect(() => { void connect(); }, [connect]);
 
   useEffect(() => {
+    const w = window as unknown as {
+      __EDCA_TRAY_ACTION__?: (mode: "15m" | "manual" | "private" | "resume") => void;
+    };
+    w.__EDCA_TRAY_ACTION__ = (mode) => {
+      edcaApi
+        .setPause(mode)
+        .then(() => refreshAll())
+        .catch(() => {});
+    };
+    return () => {
+      delete w.__EDCA_TRAY_ACTION__;
+    };
+  }, [refreshAll]);
+
+  useEffect(() => {
     const switched = activeSpace !== scope.current.space;
+    const prevQ = scope.current.q;
     scope.current = { space: activeSpace, q: query.trim() };
     if (switched) {
       setNodes([]); setEdges([]); setSuggestions([]); setSelected(null);
@@ -186,9 +222,14 @@ export const App: React.FC = () => {
       setKindFilter("all"); setFusionView(false);
     }
     if (!connected) return;
+    if (skipInitialScopeFetch.current && !switched && prevQ === scope.current.q) {
+      skipInitialScopeFetch.current = false;
+      return;
+    }
+    skipInitialScopeFetch.current = false;
     setGraphState("loading");
-    const timer = window.setTimeout(refreshGraph, query.trim() && !switched ? 250 : 0);
-    return () => { window.clearTimeout(timer); graphRequest.current++; };
+    const timer = window.setTimeout(() => { void refreshGraph(); }, query.trim() && !switched ? 220 : 0);
+    return () => { window.clearTimeout(timer); graphRequest.current++; graphAbort.current?.abort(); };
   }, [activeSpace, query, connected, refreshGraph]);
 
   const spaceNameMap = useMemo(() => new Map(spaces.map((s) => [s.space_id, s.name])), [spaces]);
@@ -389,7 +430,7 @@ export const App: React.FC = () => {
                 if (key === "settings") setSettingsTool(null);
                 setDeleteTarget(null);
                 if (key === "starfield") {
-                  void refreshGraph();
+                  void refreshGraph({ silent: hasLoadedGraph.current });
                 }
               }}
             >
@@ -1026,171 +1067,178 @@ export const App: React.FC = () => {
           </MemoryStarfield>
         )}
 
-        {/* VIEW 2: Multi-Agent Group Chat */}
-        {nav === "groups" && <GroupChatPage spaces={spaces} />}
+        {/* VIEW 2+: Lazy-loaded Secondary Views */}
+        {nav !== "starfield" && (
+          <Suspense fallback={<LazyFallback />}>
+            {/* VIEW 2: Multi-Agent Group Chat */}
+            {nav === "groups" && <GroupChatPage spaces={spaces} />}
 
-        {/* VIEW 2.2: Standalone Cross-Project Experience Distillation */}
-        {nav === "experience" && (
-          <ExperiencePage
-            spaces={spaces}
-            onMemoriesChanged={() => {
-              void refreshGraph();
-            }}
-          />
-        )}
+            {/* VIEW 2.2: Standalone Cross-Project Experience Distillation */}
+            {nav === "experience" && (
+              <ExperiencePage
+                spaces={spaces}
+                onMemoriesChanged={() => {
+                  void refreshGraph({ silent: hasLoadedGraph.current });
+                }}
+              />
+            )}
 
-        {/* VIEW 2.3: Unified Local Token & Cost Usage Analytics */}
-        {nav === "usage" && <UsagePage />}
+            {/* VIEW 2.3: Unified Local Token & Cost Usage Analytics */}
+            {nav === "usage" && <UsagePage />}
 
-        {/* VIEW 2.5: Desktop Device Link (Embedded Tailscale, Host & Client Dual-Role) */}
-        {nav === "device-link" && (
-          <DeviceLinkPage
-            onRoleChanged={() => {
-              void refreshAll();
-            }}
-            onOpenConnections={() => setNav("connections")}
-          />
-        )}
+            {/* VIEW 2.5: Desktop Device Link (Embedded Tailscale, Host & Client Dual-Role) */}
+            {nav === "device-link" && (
+              <DeviceLinkPage
+                onRoleChanged={() => {
+                  void refreshAll();
+                }}
+                onOpenConnections={() => setNav("connections")}
+              />
+            )}
 
-        {/* VIEW 3: Connections */}
-        {nav === "connections" && <ConnectionsPage />}
+            {/* VIEW 3: Connections */}
+            {nav === "connections" && <ConnectionsPage />}
 
-        {/* VIEW 3: Settings Hub & Nested Maintenance Tools */}
-        {nav === "settings" &&
-          (settingsTool === null ? (
-            <SettingsPage
-              onThemeChange={applyTheme}
-              fusionSuggestionCount={suggestions.length}
-              totalMemoriesCount={nodes.length}
-              onOpenTool={(tool) => {
-                setSettingsTool(tool);
-                if (tool === "fusion") void refreshGraph();
-              }}
-            />
-          ) : (
-            <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, overflow: "hidden" }}>
-              <div className="settings-subview-bar">
-                <div className="settings-subview-left">
-                  <button
-                    className="btn"
-                    style={{ height: 32, padding: "0 11px", fontSize: 12.5 }}
-                    onClick={() => {
-                      setSettingsTool(null);
-                      setInitialSession(undefined);
-                    }}
-                  >
-                    <ArrowLeft size={14} />
-                    返回设置
-                  </button>
-                  <div className="settings-subview-meta">
-                    <span className="settings-subview-title">{SETTINGS_TOOL_META[settingsTool].title}</span>
-                    <span className="settings-subview-hint">{SETTINGS_TOOL_META[settingsTool].hint}</span>
-                  </div>
-                </div>
-
-                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                  <div className="tab-group">
-                    {(
-                      [
-                        ["fusion", "融合工坊"],
-                        ["sessions", "已归档会话"],
-                        ["curate", "大模型离线整理"],
-                        ["recurate", "历史批量重整"],
-                      ] as const
-                    ).map(([k, lbl]) => (
+            {/* VIEW 3: Settings Hub & Nested Maintenance Tools */}
+            {nav === "settings" &&
+              (settingsTool === null ? (
+                <SettingsPage
+                  onThemeChange={applyTheme}
+                  fusionSuggestionCount={suggestions.length}
+                  totalMemoriesCount={nodes.length}
+                  onOpenTool={(tool) => {
+                    setSettingsTool(tool);
+                    if (tool === "fusion") void refreshGraph({ silent: hasLoadedGraph.current });
+                  }}
+                />
+              ) : (
+                <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, overflow: "hidden" }}>
+                  <div className="settings-subview-bar">
+                    <div className="settings-subview-left">
                       <button
-                        key={k}
-                        className={`tab-btn ${settingsTool === k ? "active" : ""}`}
+                        className="btn"
+                        style={{ height: 32, padding: "0 11px", fontSize: 12.5 }}
                         onClick={() => {
-                          setSettingsTool(k);
-                          if (k === "fusion") void refreshGraph();
+                          setSettingsTool(null);
+                          setInitialSession(undefined);
                         }}
                       >
-                        {lbl}
+                        <ArrowLeft size={14} />
+                        返回设置
                       </button>
-                    ))}
+                      <div className="settings-subview-meta">
+                        <span className="settings-subview-title">{SETTINGS_TOOL_META[settingsTool].title}</span>
+                        <span className="settings-subview-hint">{SETTINGS_TOOL_META[settingsTool].hint}</span>
+                      </div>
+                    </div>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                      <div className="tab-group">
+                        {(
+                          [
+                            ["fusion", "融合工坊"],
+                            ["sessions", "已归档会话"],
+                            ["curate", "大模型离线整理"],
+                            ["recurate", "历史批量重整"],
+                          ] as const
+                        ).map(([k, lbl]) => (
+                          <button
+                            key={k}
+                            className={`tab-btn ${settingsTool === k ? "active" : ""}`}
+                            onClick={() => {
+                              setSettingsTool(k);
+                              if (k === "fusion") void refreshGraph({ silent: hasLoadedGraph.current });
+                            }}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                      {settingsTool === "sessions" && (
+                        <select
+                          className="space-select"
+                          style={{ width: 150, height: 32 }}
+                          value={activeSpace}
+                          onChange={(e) => setActiveSpace(e.target.value)}
+                        >
+                          <option value="all">全部空间</option>
+                          {spaces.map((s) => (
+                            <option key={s.space_id} value={s.space_id}>
+                              {s.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
                   </div>
+
+                  {settingsTool === "fusion" && (
+                    <FusionWorkbenchPage
+                      nodes={nodes}
+                      suggestions={suggestions}
+                      spaces={spaces}
+                      onOpenFusionModal={openFusionModal}
+                      onJumpToStar={handleJumpToStar}
+                    />
+                  )}
+
                   {settingsTool === "sessions" && (
-                    <select
-                      className="space-select"
-                      style={{ width: 150, height: 32 }}
-                      value={activeSpace}
-                      onChange={(e) => setActiveSpace(e.target.value)}
-                    >
-                      <option value="all">全部空间</option>
-                      {spaces.map((s) => (
-                        <option key={s.space_id} value={s.space_id}>
-                          {s.name}
-                        </option>
-                      ))}
-                    </select>
+                    <SessionsPage
+                      key={activeSpace}
+                      space={activeSpace}
+                      onCurate={(space, id) => {
+                        setActiveSpace(space);
+                        setInitialSession(id);
+                        setSettingsTool("curate");
+                      }}
+                    />
+                  )}
+
+                  {settingsTool === "curate" && (
+                    <CuratorPage
+                      key={health?.active_db_mode}
+                      initialSession={initialSession}
+                      activeSpace={activeSpace}
+                      paused={!!(health?.is_paused || health?.private_mode)}
+                      spaces={spaces}
+                      onSaved={(space) => {
+                        setActiveSpace(space);
+                        setInitialSession(undefined);
+                      }}
+                      onOpen={() => {
+                        setSettingsTool(null);
+                        setNav("starfield");
+                        void refreshGraph();
+                      }}
+                    />
+                  )}
+
+                  {settingsTool === "recurate" && (
+                    <ReCuratePage
+                      spaces={spaces}
+                      activeSpace={activeSpace}
+                      paused={!!(health?.is_paused || health?.private_mode)}
+                      onApplied={() => void refreshGraph()}
+                    />
                   )}
                 </div>
-              </div>
-
-              {settingsTool === "fusion" && (
-                <FusionWorkbenchPage
-                  nodes={nodes}
-                  suggestions={suggestions}
-                  spaces={spaces}
-                  onOpenFusionModal={openFusionModal}
-                  onJumpToStar={handleJumpToStar}
-                />
-              )}
-
-              {settingsTool === "sessions" && (
-                <SessionsPage
-                  key={activeSpace}
-                  space={activeSpace}
-                  onCurate={(space, id) => {
-                    setActiveSpace(space);
-                    setInitialSession(id);
-                    setSettingsTool("curate");
-                  }}
-                />
-              )}
-
-              {settingsTool === "curate" && (
-                <CuratorPage
-                  key={health?.active_db_mode}
-                  initialSession={initialSession}
-                  activeSpace={activeSpace}
-                  paused={!!(health?.is_paused || health?.private_mode)}
-                  spaces={spaces}
-                  onSaved={(space) => {
-                    setActiveSpace(space);
-                    setInitialSession(undefined);
-                  }}
-                  onOpen={() => {
-                    setSettingsTool(null);
-                    setNav("starfield");
-                    void refreshGraph();
-                  }}
-                />
-              )}
-
-              {settingsTool === "recurate" && (
-                <ReCuratePage
-                  spaces={spaces}
-                  activeSpace={activeSpace}
-                  paused={!!(health?.is_paused || health?.private_mode)}
-                  onApplied={() => void refreshGraph()}
-                />
-              )}
-            </div>
-          ))}
+              ))}
+          </Suspense>
+        )}
       </div>
 
       {/* Memory Fusion Modal */}
       {fusionModalConfig && modalSourceMemories.length >= 2 && (
-        <FusionModal
-          sourceMemories={modalSourceMemories}
-          spaces={spaces}
-          initialTopic={fusionModalConfig.topic}
-          initialSummary={fusionModalConfig.summary}
-          onClose={() => setFusionModalConfig(null)}
-          onConfirm={handleConfirmFusion}
-        />
+        <Suspense fallback={null}>
+          <FusionModal
+            sourceMemories={modalSourceMemories}
+            spaces={spaces}
+            initialTopic={fusionModalConfig.topic}
+            initialSummary={fusionModalConfig.summary}
+            onClose={() => setFusionModalConfig(null)}
+            onConfirm={handleConfirmFusion}
+          />
+        </Suspense>
       )}
 
       {/* Quick Add Memory Modal */}

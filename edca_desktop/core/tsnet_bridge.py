@@ -309,10 +309,26 @@ class TsnetHelperClient:
         return self._request("GET", "/v1/status")
 
     def start_engine(self) -> Dict[str, Any]:
-        return self._request("POST", "/v1/start", {})
+        # A local helper may finish booting while Windows resets its first
+        # connection. Check its state before retrying the idempotent start.
+        try:
+            return self._request("POST", "/v1/start", {})
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            time.sleep(0.15)
+            state = self.status()
+            if state.get("state") in ("running", "starting", "needs_login"):
+                return state
+            return self._request("POST", "/v1/start", {})
 
     def stop_engine(self) -> Dict[str, Any]:
-        return self._request("POST", "/v1/stop", {})
+        try:
+            return self._request("POST", "/v1/stop", {})
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            time.sleep(0.15)
+            state = self.status()
+            if state.get("state") in ("stopped", "stopping"):
+                return state
+            return self._request("POST", "/v1/stop", {})
 
     def peers(self) -> Dict[str, Any]:
         return self._request("GET", "/v1/peers")

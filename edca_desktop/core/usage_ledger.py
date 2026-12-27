@@ -448,6 +448,9 @@ class UsageLedgerService:
         self._last_scan_mono = 0.0
         self._last_scan_at = ""
         self._last_scan_stats: Dict[str, Any] = {}
+        self._scan_gen = 0
+        self._report_cache: Dict[Tuple[int, int, str], Dict[str, Any]] = {}
+        self._dsh_split_sig: Optional[Tuple[int, int]] = None
         self._dsh_account: Dict[str, Any] = {"available": False}
         self._dsh_split: Dict[str, Any] = {"available": False}
         self._init_db()
@@ -459,6 +462,9 @@ class UsageLedgerService:
         conn = sqlite3.connect(str(self.db_path), timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-16000")
         conn.execute("PRAGMA busy_timeout=5000")
         return conn
 
@@ -520,7 +526,7 @@ class UsageLedgerService:
         home = self._home()
         items: List[Tuple[str, Path]] = []
 
-        # 1. Codex sessions & archived_sessions
+        # 1. Codex sessions & archived_sessions (fast os.walk/scandir avoids Path.rglob overhead)
         codex_roots: List[Path] = []
         env_ch = os.environ.get("CODEX_HOME", "").strip()
         if env_ch and self.home_override is None:
@@ -532,19 +538,27 @@ class UsageLedgerService:
                 d = base / sub
                 if not d.is_dir():
                     continue
-                for p in d.rglob("*.jsonl"):
-                    if p.is_file():
-                        s = str(p)
-                        if s not in seen_codex:
-                            seen_codex.add(s)
-                            items.append(("codex", p))
+                for root_dir, _dirs, fnames in os.walk(str(d)):
+                    for fn in fnames:
+                        if fn.endswith(".jsonl"):
+                            full_s = os.path.join(root_dir, fn)
+                            if full_s not in seen_codex:
+                                seen_codex.add(full_s)
+                                items.append(("codex", Path(full_s)))
 
-        # 2. Antigravity brain transcripts
+        # 2. Antigravity brain transcripts (direct os.scandir avoids slow glob over 500+ dirs)
         ag_brain = home / ".gemini" / "antigravity" / "brain"
         if ag_brain.is_dir():
-            for p in ag_brain.glob("*/.system_generated/logs/transcript.jsonl"):
-                if p.is_file():
-                    items.append(("antigravity", p))
+            try:
+                with os.scandir(str(ag_brain)) as it:
+                    for entry in it:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                        tp = os.path.join(entry.path, ".system_generated", "logs", "transcript.jsonl")
+                        if os.path.isfile(tp):
+                            items.append(("antigravity", Path(tp)))
+            except OSError:
+                pass
 
         # 3. DeepSeek Harness usage JSON
         dsh_usage = home / ".dsh" / ".dshw-usage.json"
@@ -552,6 +566,28 @@ class UsageLedgerService:
             items.append(("dsh", dsh_usage))
 
         return items
+
+    @staticmethod
+    def _dsh_projcache_signature(home: Path) -> Tuple[int, int]:
+        root = home / ".dsh" / "storages" / "session_projcache" / "sessions"
+        if not root.is_dir():
+            return (0, 0)
+        cnt = 0
+        max_mt = 0
+        try:
+            with os.scandir(str(root)) as it:
+                for entry in it:
+                    if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
+                        cnt += 1
+                        try:
+                            mt = int(entry.stat(follow_symlinks=False).st_mtime_ns)
+                            if mt > max_mt:
+                                max_mt = mt
+                        except OSError:
+                            pass
+        except OSError:
+            return (0, 0)
+        return (cnt, max_mt)
 
     def scan_incremental(self, *, rebuild: bool = False) -> Dict[str, Any]:
         t0 = time.monotonic()
@@ -637,9 +673,15 @@ class UsageLedgerService:
                 self._dsh_account = {"available": False}
             conn.commit()
 
-        # Refresh supplementary DSH projcache breakdown when DSH files changed or first run
-        if rebuild or files_scanned > 0 or not self._dsh_split.get("available"):
+        # Refresh supplementary DSH projcache breakdown ONLY when DSH projcache dir/files actually changed.
+        dsh_sig = self._dsh_projcache_signature(home)
+        if rebuild or self._dsh_split_sig != dsh_sig:
             self._dsh_split = _read_dsh_projcache_split(home)
+            self._dsh_split_sig = dsh_sig
+
+        if rebuild or files_scanned > 0 or files_removed > 0 or self._scan_gen == 0:
+            self._scan_gen += 1
+            self._report_cache.clear()
 
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
         self._last_scan_mono = time.monotonic()
@@ -670,6 +712,11 @@ class UsageLedgerService:
             if rebuild or force_refresh or self._last_scan_mono == 0.0 or stale:
                 self.scan_incremental(rebuild=rebuild)
 
+            cache_key = (self._scan_gen, int(year) if year and int(year) > 1999 else 0, src)
+            cached_rep = self._report_cache.get(cache_key)
+            if cached_rep is not None:
+                return cached_rep
+
             with self._connect() as conn:
                 year_rows = conn.execute(
                     "SELECT DISTINCT substr(day, 1, 4) AS y FROM usage_events WHERE length(day) >= 4 ORDER BY y DESC"
@@ -682,86 +729,101 @@ class UsageLedgerService:
                 if eff_year not in available_years:
                     available_years = sorted(set(available_years + [eff_year]), reverse=True)
 
-                year_prefix = f"{eff_year}-%"
-                where_parts = ["day LIKE ?"]
-                params: List[Any] = [year_prefix]
+                # Use sargable ISO date bounds so SQLite utilizes idx_ue_day / idx_ue_source_day.
+                day_start = f"{eff_year:04d}-01-01"
+                day_end = f"{eff_year + 1:04d}-01-01"
+                where_parts = ["day >= ?", "day < ?"]
+                params: List[Any] = [day_start, day_end]
                 if src != "all":
                     where_parts.append("source = ?")
                     params.append(src)
                 where_sql = " AND ".join(where_parts)
 
-                # Overall totals for selected year + source
-                tot_row = conn.execute(
+                # Daily series + fused overall totals in a single scan (day is NOT NULL)
+                daily_rows = conn.execute(
                     f"""
                     SELECT
-                        COALESCE(SUM(total_tokens), 0) AS total_tokens,
-                        COALESCE(SUM(input_tokens), 0) AS input_tokens,
-                        COALESCE(SUM(cached_input_tokens), 0) AS cached_tokens,
-                        COALESCE(SUM(cache_write_input_tokens), 0) AS cache_write_tokens,
-                        COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                        COALESCE(SUM(reasoning_output_tokens), 0) AS reasoning_tokens,
-                        COALESCE(SUM(CASE WHEN input_tokens = 0 AND output_tokens = 0 THEN total_tokens ELSE 0 END), 0) AS unsplit_tokens,
-                        COUNT(*) AS event_count,
-                        COUNT(DISTINCT day) AS active_days,
+                        day,
+                        SUM(total_tokens) AS tokens,
+                        SUM(input_tokens) AS input_tokens,
+                        SUM(output_tokens) AS output_tokens,
+                        SUM(cached_input_tokens) AS cached_tokens,
+                        SUM(cache_write_input_tokens) AS cache_write_tokens,
+                        SUM(reasoning_output_tokens) AS reasoning_tokens,
+                        SUM(CASE WHEN input_tokens = 0 AND output_tokens = 0 THEN total_tokens ELSE 0 END) AS unsplit_tokens,
+                        COUNT(*) AS events,
                         COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
                         COALESCE(SUM(cost_cny), 0.0) AS cost_cny,
-                        COALESCE(SUM(CASE WHEN cost_usd IS NOT NULL OR cost_cny IS NOT NULL THEN total_tokens ELSE 0 END), 0) AS priced_tokens
+                        SUM(CASE WHEN cost_usd IS NOT NULL OR cost_cny IS NOT NULL THEN total_tokens ELSE 0 END) AS priced_tokens
                     FROM usage_events
                     WHERE {where_sql}
+                    GROUP BY day
+                    ORDER BY day ASC
                     """,
                     params,
-                ).fetchone()
+                ).fetchall()
 
-                total_tok = int(tot_row["total_tokens"] or 0)
-                priced_tok = int(tot_row["priced_tokens"] or 0)
+                total_tok = 0
+                inp_tok = 0
+                cached_tok = 0
+                cwrite_tok = 0
+                out_tok = 0
+                reas_tok = 0
+                unsplit_tok = 0
+                ev_cnt = 0
+                cost_usd_sum = 0.0
+                cost_cny_sum = 0.0
+                priced_tok = 0
+                daily: List[Dict[str, Any]] = []
+                for r in daily_rows:
+                    d_tok = int(r["tokens"] or 0)
+                    d_inp = int(r["input_tokens"] or 0)
+                    d_out = int(r["output_tokens"] or 0)
+                    d_cached = int(r["cached_tokens"] or 0)
+                    d_cwrite = int(r["cache_write_tokens"] or 0)
+                    d_reas = int(r["reasoning_tokens"] or 0)
+                    d_ev = int(r["events"] or 0)
+                    d_usd = float(r["cost_usd"] or 0.0)
+                    d_cny = float(r["cost_cny"] or 0.0)
+                    total_tok += d_tok
+                    inp_tok += d_inp
+                    cached_tok += d_cached
+                    cwrite_tok += d_cwrite
+                    out_tok += d_out
+                    reas_tok += d_reas
+                    unsplit_tok += int(r["unsplit_tokens"] or 0)
+                    ev_cnt += d_ev
+                    cost_usd_sum += d_usd
+                    cost_cny_sum += d_cny
+                    priced_tok += int(r["priced_tokens"] or 0)
+                    daily.append(
+                        {
+                            "day": str(r["day"]),
+                            "tokens": d_tok,
+                            "input_tokens": d_inp,
+                            "output_tokens": d_out,
+                            "cached_tokens": d_cached,
+                            "reasoning_tokens": d_reas,
+                            "events": d_ev,
+                            "cost_usd": round(d_usd, 4),
+                            "cost_cny": round(d_cny, 4),
+                        }
+                    )
+
                 totals = {
                     "total_tokens": total_tok,
-                    "input_tokens": int(tot_row["input_tokens"] or 0),
-                    "cached_input_tokens": int(tot_row["cached_tokens"] or 0),
-                    "cache_write_input_tokens": int(tot_row["cache_write_tokens"] or 0),
-                    "output_tokens": int(tot_row["output_tokens"] or 0),
-                    "reasoning_output_tokens": int(tot_row["reasoning_tokens"] or 0),
-                    "unsplit_tokens": int(tot_row["unsplit_tokens"] or 0),
-                    "event_count": int(tot_row["event_count"] or 0),
-                    "active_days": int(tot_row["active_days"] or 0),
-                    "cost_usd": round(float(tot_row["cost_usd"] or 0.0), 4),
-                    "cost_cny": round(float(tot_row["cost_cny"] or 0.0), 4),
+                    "input_tokens": inp_tok,
+                    "cached_input_tokens": cached_tok,
+                    "cache_write_input_tokens": cwrite_tok,
+                    "output_tokens": out_tok,
+                    "reasoning_output_tokens": reas_tok,
+                    "unsplit_tokens": unsplit_tok,
+                    "event_count": ev_cnt,
+                    "active_days": len(daily),
+                    "cost_usd": round(cost_usd_sum, 4),
+                    "cost_cny": round(cost_cny_sum, 4),
                     "priced_tokens_ratio": round(priced_tok / total_tok, 4) if total_tok > 0 else 0.0,
                 }
-
-                # Daily series
-                daily = [
-                    {
-                        "day": str(r["day"]),
-                        "tokens": int(r["tokens"] or 0),
-                        "input_tokens": int(r["input_tokens"] or 0),
-                        "output_tokens": int(r["output_tokens"] or 0),
-                        "cached_tokens": int(r["cached_tokens"] or 0),
-                        "reasoning_tokens": int(r["reasoning_tokens"] or 0),
-                        "events": int(r["events"] or 0),
-                        "cost_usd": round(float(r["cost_usd"] or 0.0), 4),
-                        "cost_cny": round(float(r["cost_cny"] or 0.0), 4),
-                    }
-                    for r in conn.execute(
-                        f"""
-                        SELECT
-                            day,
-                            SUM(total_tokens) AS tokens,
-                            SUM(input_tokens) AS input_tokens,
-                            SUM(output_tokens) AS output_tokens,
-                            SUM(cached_input_tokens) AS cached_tokens,
-                            SUM(reasoning_output_tokens) AS reasoning_tokens,
-                            COUNT(*) AS events,
-                            COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
-                            COALESCE(SUM(cost_cny), 0.0) AS cost_cny
-                        FROM usage_events
-                        WHERE {where_sql}
-                        GROUP BY day
-                        ORDER BY day ASC
-                        """,
-                        params,
-                    ).fetchall()
-                ]
 
                 # Model distribution (grouped by source + model so identical names stay clear)
                 models = [
@@ -816,10 +878,10 @@ class UsageLedgerService:
                         COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
                         COALESCE(SUM(cost_cny), 0.0) AS cost_cny
                     FROM usage_events
-                    WHERE day LIKE ?
+                    WHERE day >= ? AND day < ?
                     GROUP BY source
                     """,
-                    (year_prefix,),
+                    (day_start, day_end),
                 ).fetchall():
                     s_key = str(r["source"])
                     src_map[s_key] = {
@@ -856,7 +918,7 @@ class UsageLedgerService:
                     row["available"] = row["file_count"] > 0 or row["events"] > 0
                     sources_out.append(row)
 
-            return {
+            report_out = {
                 "ok": True,
                 "updated_at": self._last_scan_at or datetime.now(TZ8).isoformat(timespec="seconds"),
                 "scan_stats": dict(self._last_scan_stats),
@@ -874,3 +936,7 @@ class UsageLedgerService:
                     "note": "Codex 按官方公开价目估算 USD（等价 API）；DSH 为 .dshw-usage.json 记录的实付 CNY；Antigravity 暂无公开单价。",
                 },
             }
+            if len(self._report_cache) >= 24:
+                self._report_cache.clear()
+            self._report_cache[cache_key] = report_out
+            return report_out

@@ -7,7 +7,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 
-VALID_SCOPES = ("memory", "chat", "mcp")
+VALID_SCOPES = ("memory", "chat", "mcp", "control")
 
 
 def peer_connection_id(peer_id: str) -> str:
@@ -26,10 +26,11 @@ def _sanitize_remote_agent(raw_agent: object) -> str:
 
 
 class Gateway:
-    def __init__(self, directory, dispatch, sync_mcp_peer=None):
+    def __init__(self, directory, dispatch, sync_mcp_peer=None, health_extra=None):
         self.file = directory / "permissions.json"
         self.dispatch = dispatch
         self.sync_mcp_peer = sync_mcp_peer
+        self.health_extra = health_extra
         self.server = None
         self.recent = {}
         self.grants = {}
@@ -84,7 +85,65 @@ class Gateway:
         url = urlsplit(raw)
         path = url.path
         if method == "GET" and path == "/api/health":
-            return 200, {"ok": True, "scopes": scopes, "mcp_ready": "mcp" in scopes}
+            payload = {"ok": True, "scopes": scopes, "mcp_ready": "mcp" in scopes}
+            if self.health_extra is not None:
+                try:
+                    extra = self.health_extra()
+                    if isinstance(extra, dict):
+                        payload.update(extra)
+                except Exception:
+                    pass
+            return 200, payload
+        # Extended desktop operations require a separate, explicit grant on THIS PC.
+        if peer and "control" in scopes:
+            if path in ("/api/settings", "/api/pause"):
+                allowed = {"is_paused", "private_mode", "paused_until", "theme", "close_to_tray",
+                           "experimental_k3_enabled", "auto_connect_enabled", "autostart_enabled"}
+                if path == "/api/settings" and method == "PATCH":
+                    toggles = {"close_to_tray", "experimental_k3_enabled", "auto_connect_enabled", "autostart_enabled"}
+                    if not body or any((k not in toggles or type(v) is not bool) and
+                                       not (k == "theme" and v in ("light","dark","system")) for k, v in body.items()):
+                        return 400, {"error": "不支持此电脑设置"}
+                elif path == "/api/pause" and method == "POST":
+                    if set(body) != {"mode"} or body["mode"] not in ("15m", "manual", "private", "resume"):
+                        return 400, {"error": "暂停参数无效"}
+                elif not (method == "GET" and path == "/api/settings"):
+                    return 403, {"error": "operation_not_allowed"}
+                code, result = self.dispatch(method, path, {}, body)
+                if code != 200:
+                    return code, {"error": "电脑设置操作失败"}
+                return 200, {"settings": {k: v for k, v in result["settings"].items() if k in allowed},
+                             "bge": {"ready": (result.get("bge") or {}).get("status")=="ready"},
+                             "uie": {"ready": (result.get("uie") or {}).get("status")=="ready"},
+                             "autostart": {"ok": (result.get("autostart") or {}).get("ok", True)}}
+            if method == "GET" and path == "/api/connections/catalog":
+                code, result = self.dispatch(method, path, {}, {})
+                fields = ("display_name", "agent_type", "status", "authorized", "last_handshake_at")
+                return code, {"connections": [{k: row.get(k) for k in fields} for row in result.get("connections", [])]}
+            if "memory" in scopes:
+                memory_tools = {
+                    "GET": r"/api/(?:sessions(?:/[^/]+/messages)?|recuration/jobs)",
+                    "POST": r"/api/(?:spaces|sessions/[^/]+/exclude|curation/(?:prepare|prompt|models|run|review|save|discard)|recuration/jobs(?:/[\w-]+/(?:pause|resume|next-batch|preview|apply|rollback))?)",
+                    "DELETE": r"/api/sessions/[^/]+",
+                }
+                if method in memory_tools and re.fullmatch(memory_tools[method], path):
+                    return self.dispatch(method, path, parse_qs(url.query, max_num_fields=12), body, url_encoded=True)
+                if "chat" in scopes:
+                    experience = {
+                        "GET": r"(?:overview|sources|memories)", "PATCH": "config",
+                        "POST": r"(?:run|cancel|runs/[\w-]+/(?:apply|discard))", "DELETE": r"runs/[\w-]+",
+                    }
+                    if method in experience and re.fullmatch("/api/experience/" + experience[method], path):
+                        return self.dispatch(method, path, parse_qs(url.query, max_num_fields=12), body)
+            if "chat" in scopes and method == "PATCH" and re.fullmatch(r"/api/groups/grp_[\w-]+/policy", path):
+                if set(body) - {"allow_network", "confirm_tool_install", "extra_workspaces"}:
+                    return 400, {"error": "不支持此权限设置"}
+                dirs = body.get("extra_workspaces", [])
+                if (not isinstance(dirs, list) or len(dirs) > 16 or
+                        any(not isinstance(s, str) or not s.strip() or len(s)>512 for s in dirs) or
+                        any(type(v) is not bool for k,v in body.items() if k != "extra_workspaces")):
+                    return 400, {"error": "群权限设置无效"}
+                return self.dispatch(method, path, {}, body)
         if "mcp" in scopes:
             if method == "GET" and path == "/api/spaces":
                 return self.dispatch("GET", "/api/spaces", {}, {})
@@ -145,14 +204,83 @@ class Gateway:
                 return self.dispatch(method, path, {}, {"mode": "memory_only"})
             return self.dispatch(method, path, parse_qs(url.query, max_num_fields=12), body)
         if "chat" in scopes:
+            if ("memory" in scopes and method == "POST" and
+                    re.fullmatch(r"/api/groups/grp_[\w-]+/summarize-handoff", path)):
+                return self.dispatch(method, path, {}, {k: v for k,v in body.items() if k in ("member_id","new_lead_member_id")})
+            if peer and re.fullmatch(r"/api/mobile/v1/groups/grp_[\w-]+/(?:capabilities|policy|messages|uploads(?:/[a-f0-9]{32}/(?:chunk|finish|cancel))?|missions/gmis_[\w-]+/(?:topup|resume|cancel))", path):
+                return self.dispatch(method, path, {}, body, mobile_peer=peer)
             if method == "GET" and (
-                path == "/api/groups"
+                path == "/api/spaces"
+                or path == "/api/groups"
+                or path == "/api/groups/agents"
+                or path == "/api/groups/models"
+                or path == "/api/groups/sessions"
                 or path == "/api/groups/quotas"
                 or path == "/api/usage/report"
                 or re.fullmatch(r"/api/groups/grp_[\w-]+", path)
                 or re.fullmatch(r"/api/groups/grp_[\w-]+/(schedules|goals)", path)
             ):
                 return self.dispatch(method, path, parse_qs(url.query, max_num_fields=12), {})
+            if method == "POST" and path == "/api/groups":
+                allowed_create_keys = (
+                    "name",
+                    "description",
+                    "workspace_dir",
+                    "space_id",
+                    "access_mode",
+                    "max_rounds",
+                    "auto_save_memory",
+                    "members",
+                )
+                clean_g = {k: body[k] for k in allowed_create_keys if k in body}
+                return self.dispatch(method, path, {}, clean_g)
+            if method == "PATCH" and re.fullmatch(r"/api/groups/grp_[\w-]+", path):
+                allowed_group_patch_keys = (
+                    "name",
+                    "description",
+                    "workspace_dir",
+                    "space_id",
+                    "access_mode",
+                    "max_rounds",
+                    "auto_save_memory",
+                )
+                clean_gp = {k: body[k] for k in allowed_group_patch_keys if k in body}
+                if not clean_gp:
+                    return 400, {"error": "invalid_group_patch"}
+                return self.dispatch(method, path, {}, clean_gp)
+            if method == "DELETE" and re.fullmatch(r"/api/groups/grp_[\w-]+", path):
+                return self.dispatch(method, path, {}, {})
+            if method == "POST" and re.fullmatch(r"/api/groups/grp_[\w-]+/members", path):
+                allowed_member_keys = (
+                    "agent_type",
+                    "display_name",
+                    "role",
+                    "specialty",
+                    "session_id",
+                    "session_title",
+                    "model_override",
+                    "enabled",
+                )
+                clean_m = {k: body[k] for k in allowed_member_keys if k in body}
+                return self.dispatch(method, path, {}, clean_m)
+            if method == "PATCH" and re.fullmatch(r"/api/groups/grp_[\w-]+/members/[\w-]+", path):
+                allowed_member_patch_keys = (
+                    "display_name",
+                    "role",
+                    "specialty",
+                    "session_id",
+                    "session_title",
+                    "model_override",
+                    "enabled",
+                )
+                clean_mp = {k: body[k] for k in allowed_member_patch_keys if k in body}
+                if not clean_mp:
+                    return 400, {"error": "invalid_member_patch"}
+                return self.dispatch(method, path, {}, clean_mp)
+            if method == "DELETE" and re.fullmatch(r"/api/groups/grp_[\w-]+/members/[\w-]+", path):
+                return self.dispatch(method, path, {}, {})
+            if method == "POST" and re.fullmatch(r"/api/groups/grp_[\w-]+/members/[\w-]+/(compact|reset-session)", path):
+                return self.dispatch(method, path, {}, {})
             if method == "POST" and path == "/api/usage/refresh":
                 clean_u = {k: body[k] for k in ("year", "source", "rebuild") if k in body}
                 return self.dispatch(method, path, {}, clean_u)
@@ -209,6 +337,10 @@ class Gateway:
                     size = int(self.headers.get("Content-Length", "0"))
                     if (self.path != "/request" or gateway.server is not self.server or
                             not secrets.compare_digest(self.headers.get("X-Link-Key", ""), key)):
+                        # Drain only a bounded loopback request. Closing a TCP socket with
+                        # unread data can reset it on Windows before the 403 arrives.
+                        if 0 < size <= 131072:
+                            self.rfile.read(size)
                         code, data = 403, {"error": "forbidden"}
                     elif not 0 < size <= 131072:
                         code, data = 413, {"error": "invalid_request_size"}

@@ -108,8 +108,8 @@ class TestPreDeploy1DeletedPreviousVersion(unittest.TestCase):
                 if use_index:
                     orig_prev_fn = db.get_previous_version_brief
 
-                    def _wrapped_prev(supersedes_id: Optional[str]) -> Optional[dict]:
-                        res = orig_prev_fn(supersedes_id)
+                    def _wrapped_prev(supersedes_id: Optional[str], *, deadline=None) -> Optional[dict]:
+                        res = orig_prev_fn(supersedes_id, deadline=deadline)
                         if not fired["done"] and supersedes_id == old_id:
                             fired["done"] = True
                             _delete_prev()

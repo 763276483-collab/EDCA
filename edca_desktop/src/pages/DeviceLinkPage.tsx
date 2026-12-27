@@ -32,6 +32,7 @@ interface DeviceLinkPageProps {
 function formatScopeLabel(s: string): string {
   if (s === "memory") return "记忆库";
   if (s === "chat") return "群聊协作";
+  if (s === "control") return "电脑管理";
   if (s === "mcp") return "远程 AI (MCP)";
   return s;
 }
@@ -76,7 +77,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
   const [backendOutdated, setBackendOutdated] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<
-    "start" | "stop" | "login" | "config" | "grant" | "export" | "role" | "probe" | null
+    "start" | "stop" | "login" | "config" | "grant" | "export" | "role" | "probe" | "sync" | null
   >(null);
   const [grantBusyPeerId, setGrantBusyPeerId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -303,6 +304,38 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
     }
   }, [dirtyTarget, onRoleChanged, syncInputsFromStatus, targetHostInput, targetPortInput]);
 
+  const handleSyncNow = useCallback(async () => {
+    if (acting.current) return;
+    acting.current = true;
+    revision.current++;
+    setBusyAction("sync");
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const next = await edcaApi.deviceLinkSyncNow();
+      if (!mountedRef.current) return;
+      setStatus(next);
+      const sr = next.sync_result || {};
+      if (sr.ok) {
+        setNoticeMsg(
+          `记忆库镜像同步完成：拉取 ${sr.pulled ?? 0} 条、回传 ${sr.pushed ?? 0} 条，本机共保存 ${
+            next.mirror_sync?.local_count ?? next.mirror_sync?.synced_count ?? 0
+          } 条热备记忆。`
+        );
+      } else if (sr.failover_active) {
+        setNoticeMsg("主电脑暂不在线，本机已保持热备顶替状态，使用本地镜像记忆库提供服务。");
+      } else {
+        setErrorMsg(sr.error || next.mirror_sync?.last_error || "同步失败，请确认主电脑已勾选本机的「允许访问记忆库」权限。");
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setErrorMsg(getFriendlyError(err));
+    } finally {
+      acting.current = false;
+      if (mountedRef.current) setBusyAction(null);
+    }
+  }, []);
+
   const handleSetGrant = useCallback(async (peerId: string, scopes: string[]) => {
     if (!peerId || acting.current) return;
     acting.current = true;
@@ -372,6 +405,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
   const grants = status?.grants || {};
   const grantedPeerCount = Object.values(grants).filter((s) => Array.isArray(s) && s.length > 0).length;
   const lastProbe = status?.last_probe || null;
+  const mirrorSync = status?.mirror_sync || null;
 
   const primaryIPv4 = ips.find((ip) => !ip.includes(":")) || ips[0] || "";
   const directSnippet = JSON.stringify(
@@ -513,7 +547,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                 )}
               </div>
               <span className="dl-text">
-                本机无需下载 BGE/UIE 大模型，将本机所有 AI 工具的记忆读写透明转发至主电脑的 EDCA 记忆库。
+                自动定时镜像保存主电脑记忆库；主电脑离线时本机自动顶替充当主设备，且支持手机直连在本机创建群聊并调度本机 Agent。
               </span>
             </button>
           </div>
@@ -754,62 +788,186 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
               )}
             </section>
 
-            {/* Discovered Tailnet Hosts (in tsnet client mode) */}
+            {/* Secondary PC Local Memory Mirror & Failover Status Card */}
+            <section className="card dl-card">
+              <div className="dl-between wrap">
+                <strong className="dl-card-title icon">
+                  <Shield size={16} color="var(--accent)" />
+                  本地记忆库热备镜像 &amp; 离线顶替
+                </strong>
+                <button
+                  className="btn btn-primary btn-sm"
+                  disabled={busyAction !== null || (!status?.target_host && !targetHostInput.trim())}
+                  onClick={() => void handleSyncNow()}
+                >
+                  <RefreshCw size={13} />
+                  {busyAction === "sync" ? "同步中…" : "立即同步记忆库"}
+                </button>
+              </div>
+              <div className="dl-steps">
+                <div
+                  className={`dl-step ${
+                    mirrorSync?.failover_active
+                      ? "warn"
+                      : mirrorSync?.host_online === true
+                      ? "ok"
+                      : "neutral"
+                  }`}
+                >
+                  <span className="dl-step-label">当前运行状态</span>
+                  <strong className="dl-step-value">
+                    {mirrorSync?.failover_active
+                      ? "主电脑离线 · 本机已自动顶替"
+                      : mirrorSync?.host_online === true
+                      ? "主电脑在线 · 自动双向热备"
+                      : "待同步主电脑记忆库"}
+                  </strong>
+                </div>
+                <div className="dl-step ok">
+                  <span className="dl-step-label">本机热备记忆</span>
+                  <strong className="mono dl-step-value">
+                    {mirrorSync?.local_count ?? mirrorSync?.synced_count ?? 0} 条
+                  </strong>
+                </div>
+                <div className={`dl-step ${(mirrorSync?.pending_push_count ?? 0) > 0 ? "warn" : "neutral"}`}>
+                  <span className="dl-step-label">离线待回传变更</span>
+                  <strong className="mono dl-step-value">
+                    {mirrorSync?.pending_push_count ?? 0} 条
+                  </strong>
+                </div>
+              </div>
+              <div className="dl-text">
+                {mirrorSync?.last_sync_at ? `最近同步：${mirrorSync.last_sync_at}。` : "尚未完成首次镜像同步。"}
+                主电脑不在线时，本机 AI 工具与手机端会自动无缝切换读写本机镜像库；主电脑恢复上线后离线新增与修改将自动回传合并。
+                {mirrorSync?.last_error ? `（提示：${mirrorSync.last_error}）` : ""}
+              </div>
+            </section>
+
+            {/* Discovered Tailnet Peers & Mobile Authorization (in tsnet client mode) */}
             {clientTransport === "tsnet" && (
               <section className="card dl-card">
-                <div className="dl-between">
+                <div className="dl-between wrap">
                   <strong className="dl-card-title icon">
                     <Laptop size={16} color="var(--accent)" />
-                    私网中发现的主机（{peers.length}）
+                    私网设备管理（选主电脑 / 授权手机在本机建群）({peers.length})
                   </strong>
-                  <span className="dl-muted">点击「选为主电脑」自动填入并探测</span>
+                  <span className="dl-muted">勾选手机的「群聊协作」与「记忆库」即可支持手机在本机建群及离线顶替</span>
                 </div>
                 {peers.length === 0 ? (
                   <div className="dl-empty sm">
-                    暂未发现私网主机。请先点击上方「启动内嵌 Tailscale」并登录与主电脑相同的账号（若本机已装系统 Tailscale，也可直接切换为「系统 Tailscale 直连」并填写主电脑 IP）。
+                    暂未发现私网设备。请先点击上方「启动内嵌 Tailscale」并登录与主电脑、手机相同的账号。
                   </div>
                 ) : (
                   <div className="dl-list">
                     {peers.map((peer, idx) => {
+                      const peerId = peer.id || "";
                       const peerIp =
                         (peer.tailscale_ips || []).find((x) => !x.includes(":")) || (peer.tailscale_ips || [])[0] || "";
                       const isTarget = Boolean(peerIp && peerIp === status?.target_host);
+                      const peerScopes = peerId && Array.isArray(grants[peerId]) ? grants[peerId] : [];
+                      const hasMemory = peerScopes.includes("memory");
+                      const hasChat = peerScopes.includes("chat");
+                      const hasMcp = peerScopes.includes("mcp");
+                      const isGranted = peerScopes.length > 0;
+                      const peerBusy = busyAction !== null || !peerId || backendOutdated;
+                      const toggleScope = (scope: "memory" | "chat" | "mcp" | "control", checked: boolean) => {
+                        if (scope === "control" && checked && !window.confirm("允许此设备管理这台电脑的 EDCA 设置？搭配记忆库权限可整理和删除归档，搭配群聊权限可修改工作区及联网设置。请仅授权自己的设备。")) return;
+                        const set = new Set(peerScopes);
+                        if (checked) set.add(scope);
+                        else set.delete(scope);
+                        void handleSetGrant(peerId, Array.from(set));
+                      };
                       return (
                         <div
-                          key={peer.id || peer.dns_name || idx}
-                          className={`dl-peer ${isTarget ? "target" : ""}`}
+                          key={peerId || peer.dns_name || idx}
+                          className={`dl-peer col ${isTarget ? "target" : isGranted ? "granted" : ""}`}
                         >
-                          <div>
-                            <div className="dl-peer-name">
-                              <span>{peer.hostname || peer.dns_name || "未命名设备"}</span>
-                              <span
-                                className={`dl-chip ${peer.online ? "ok" : ""}`}
-                              >
-                                {peer.online ? "在线" : "离线"}
-                              </span>
+                          <div className="dl-between wrap">
+                            <div>
+                              <div className="dl-peer-name wrap">
+                                {peer.recent_request && <strong className="dl-ok">最近 20 秒有请求</strong>}
+                                <span>{peer.hostname || peer.dns_name || "未命名设备"}</span>
+                                <span className={`dl-chip ${peer.online ? "ok" : ""}`}>
+                                  {peer.online ? "在线" : "离线"}
+                                </span>
+                                {isGranted && (
+                                  <span className="dl-chip ok">
+                                    已授权：{peerScopes.map(formatScopeLabel).join(" / ")}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mono dl-mono">
+                                {peerIp || "无 IP"}
+                                {peer.os ? ` · ${peer.os}` : ""}
+                              </div>
                             </div>
-                            <div className="mono dl-mono">
-                              {peerIp || "无 IP"}
-                              {peer.os ? ` · ${peer.os}` : ""}
-                            </div>
+                            <button
+                              className={`btn btn-sm ${isTarget ? "" : "btn-primary"}`}
+                              disabled={!peerIp || busyAction !== null}
+                              onClick={() =>
+                                void handleSetRoleConfig(
+                                  {
+                                    target_host: peerIp,
+                                    target_hostname: peer.hostname || "edca-desktop",
+                                    target_port: 47841,
+                                  },
+                                  `已选定主电脑 ${peer.hostname || peerIp} 并完成探测。`,
+                                  true
+                                )
+                              }
+                            >
+                              {isTarget ? "当前主电脑（重测）" : "选为主电脑"}
+                            </button>
                           </div>
-                          <button
-                            className={`btn btn-sm ${isTarget ? "" : "btn-primary"}`}
-                            disabled={!peerIp || busyAction !== null}
-                            onClick={() =>
-                              void handleSetRoleConfig(
-                                {
-                                  target_host: peerIp,
-                                  target_hostname: peer.hostname || "edca-desktop",
-                                  target_port: 47841,
-                                },
-                                `已选定主电脑 ${peer.hostname || peerIp} 并完成探测。`,
-                                true
-                              )
-                            }
-                          >
-                            {isTarget ? "当前主电脑（重新探测）" : "选为主电脑"}
-                          </button>
+
+                          <div className="dl-between wrap">
+                            <div className="dl-scopes-row">
+                            <label className="dl-scope">
+                              <input className="dl-checkbox" type="checkbox" checked={peerScopes.includes("control")} disabled={peerBusy}
+                                onChange={e=>toggleScope("control",e.target.checked)}/>
+                              <span>电脑管理（设置、归档与协作权限）</span>
+                            </label>
+                              <label className={`dl-scope ${peerBusy ? "disabled" : ""}`}>
+                                <input
+                                  type="checkbox"
+                                  checked={hasMemory}
+                                  disabled={peerBusy}
+                                  onChange={(e) => toggleScope("memory", e.target.checked)}
+                                  className="dl-checkbox"
+                                />
+                                <span>允许访问记忆库（主电脑离线自动顶替）</span>
+                              </label>
+                              <label className={`dl-scope ${peerBusy ? "disabled" : ""}`}>
+                                <input
+                                  type="checkbox"
+                                  checked={hasChat}
+                                  disabled={peerBusy}
+                                  onChange={(e) => toggleScope("chat", e.target.checked)}
+                                  className="dl-checkbox"
+                                />
+                                <span>允许群聊协作（在本机建群并调用本机 Agent）</span>
+                              </label>
+                              <label className={`dl-scope ${peerBusy ? "disabled" : ""}`}>
+                                <input
+                                  type="checkbox"
+                                  checked={hasMcp}
+                                  disabled={peerBusy}
+                                  onChange={(e) => toggleScope("mcp", e.target.checked)}
+                                  className="dl-checkbox"
+                                />
+                                <span>允许远程电脑 AI 接入（MCP）</span>
+                              </label>
+                            </div>
+                            {isGranted && (
+                              <button
+                                className="btn btn-danger btn-sm"
+                                disabled={peerBusy}
+                                onClick={() => void handleSetGrant(peerId, [])}
+                              >
+                                {grantBusyPeerId === peerId ? "撤销中…" : "撤销授权"}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       );
                     })}
@@ -982,8 +1140,9 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                     const hasMcp = peerScopes.includes("mcp");
                     const isGranted = peerScopes.length > 0;
                     const peerBusy = busyAction !== null || !peerId || backendOutdated;
-                    const toggleScope = (scope: "memory" | "chat" | "mcp", checked: boolean) => {
-                      const set = new Set(peerScopes);
+                    const toggleScope = (scope: "memory" | "chat" | "mcp" | "control", checked: boolean) => {
+                      if (scope === "control" && checked && !window.confirm("允许此设备管理这台电脑的 EDCA 设置？搭配记忆库权限可整理和删除归档，搭配群聊权限可修改工作区及联网设置。请仅授权自己的设备。")) return;
+                        const set = new Set(peerScopes);
                       if (checked) set.add(scope);
                       else set.delete(scope);
                       void handleSetGrant(peerId, Array.from(set));
@@ -1026,6 +1185,11 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                           className="dl-between wrap"
                         >
                           <div className="dl-scopes-row">
+                            <label className="dl-scope">
+                              <input className="dl-checkbox" type="checkbox" checked={peerScopes.includes("control")} disabled={peerBusy}
+                                onChange={e=>toggleScope("control",e.target.checked)}/>
+                              <span>电脑管理（设置、归档与协作权限）</span>
+                            </label>
                             <label className={`dl-scope ${peerBusy ? "disabled" : ""}`}>
                               <input
                                 type="checkbox"

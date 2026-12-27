@@ -12,8 +12,9 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -110,6 +111,7 @@ def classify_auto_memory_candidate(text: str, role: str) -> Dict[str, Any]:
 
 
 _GLOBAL_MODEL_INIT_LOCK = threading.Lock()
+_GLOBAL_BGE_LOAD_LOCK = threading.Lock()
 _GLOBAL_BGE_CACHE: Dict[str, FrozenBGEAdapter] = {}
 _GLOBAL_UIE_WORKER_CACHE: Dict[Tuple[str, Tuple[str, ...]], Any] = {}
 
@@ -130,21 +132,23 @@ class _UIESingleThreadWorker:
     def _loop(self) -> None:
         tf = None
         try:
+            # Ensure PyTorch DLLs initialize before PaddlePaddle on Windows, then release the lock
+            # immediately so BGE (transformers) and UIE-nano (paddlenlp) load in parallel.
             with _GLOBAL_MODEL_INIT_LOCK:
                 try:
                     import torch  # type: ignore  # noqa: F401
                 except Exception:
                     pass
-                from paddlenlp import Taskflow  # type: ignore
-                p = Path(self.resolved_dir)
-                kwargs: Dict[str, Any] = {
-                    "model": "uie-nano",
-                    "schema": self.schema,
-                    "device_id": -1,
-                }
-                if p.exists() and p.is_dir():
-                    kwargs["task_path"] = str(p.resolve())
-                tf = Taskflow("information_extraction", **kwargs)
+            from paddlenlp import Taskflow  # type: ignore
+            p = Path(self.resolved_dir)
+            kwargs: Dict[str, Any] = {
+                "model": "uie-nano",
+                "schema": self.schema,
+                "device_id": -1,
+            }
+            if p.exists() and p.is_dir():
+                kwargs["task_path"] = str(p.resolve())
+            tf = Taskflow("information_extraction", **kwargs)
             self.available = True
         except Exception as exc:
             self.available = False
@@ -180,6 +184,20 @@ class SharedBGEHolder:
         self.status: str = "unloaded"
         self.model_dir: str = ""
         self.error: Optional[str] = None
+        self._ready_listeners: List[Callable[[], None]] = []
+
+    def add_ready_listener(self, cb: Callable[[], None]) -> None:
+        with self._lock:
+            self._ready_listeners.append(cb)
+
+    def _notify_ready(self) -> None:
+        with self._lock:
+            cbs = list(self._ready_listeners)
+        for cb in cbs:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def load_async(self, model_dir: str) -> None:
         if not model_dir:
@@ -187,32 +205,49 @@ class SharedBGEHolder:
             self.error = "未配置本地 BGE 模型目录（当前使用纯词面检索模式）"
             return
         resolved = str(Path(model_dir).resolve()) if Path(model_dir).exists() else model_dir
+        hit_cache = False
         with self._lock:
             if resolved in _GLOBAL_BGE_CACHE:
                 self.adapter = _GLOBAL_BGE_CACHE[resolved]
                 self.model_dir = resolved
                 self.status = "ready"
                 self.error = None
+                hit_cache = True
+            elif self.status == "loading" and self.model_dir == resolved:
                 return
-            if self.status == "loading" and self.model_dir == resolved:
-                return
-            self.status = "loading"
-            self.model_dir = resolved
-            self.error = None
+            else:
+                self.status = "loading"
+                self.model_dir = resolved
+                self.error = None
+        if hit_cache:
+            self._notify_ready()
+            return
 
         def _worker() -> None:
             with _GLOBAL_MODEL_INIT_LOCK:
-                if resolved in _GLOBAL_BGE_CACHE:
-                    ad = _GLOBAL_BGE_CACHE[resolved]
+                try:
+                    import torch  # type: ignore  # noqa: F401
+                except Exception:
+                    pass
+            # Single-flight BGE loading across concurrent holders (avoids transformers lazy-import race
+            # while still letting BGE and UIE-nano initialize in parallel).
+            with _GLOBAL_BGE_LOAD_LOCK:
+                cached = _GLOBAL_BGE_CACHE.get(resolved)
+                if cached is not None:
+                    ad = cached
                 else:
                     ad = FrozenBGEAdapter(model_path=resolved, device="cpu", local_files_only=Path(resolved).exists())
                     if ad.available:
                         _GLOBAL_BGE_CACHE[resolved] = ad
+            became_ready = False
             with self._lock:
                 if ad.available:
                     self.adapter, self.status, self.error = ad, "ready", None
+                    became_ready = True
                 else:
                     self.adapter, self.status, self.error = None, "unavailable", ad.unavailable_reason
+            if became_ready:
+                self._notify_ready()
 
         threading.Thread(target=_worker, daemon=True, name="edca-bge-loader").start()
 
@@ -238,6 +273,20 @@ class SharedUIEHolder:
         self.error: Optional[str] = None
         self.write_calls: int = 0
         self.query_calls: int = 0
+        self._ready_listeners: List[Callable[[], None]] = []
+
+    def add_ready_listener(self, cb: Callable[[], None]) -> None:
+        with self._lock:
+            self._ready_listeners.append(cb)
+
+    def _notify_ready(self) -> None:
+        with self._lock:
+            cbs = list(self._ready_listeners)
+        for cb in cbs:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def load_async(self, model_dir: str) -> None:
         if not model_dir:
@@ -246,6 +295,7 @@ class SharedUIEHolder:
             return
         resolved = str(Path(model_dir).resolve()) if Path(model_dir).exists() else model_dir
         cache_key = (resolved, tuple(self.schema))
+        cached_ready = False
         with self._lock:
             if cache_key in _GLOBAL_UIE_WORKER_CACHE:
                 wk = _GLOBAL_UIE_WORKER_CACHE[cache_key]
@@ -254,12 +304,18 @@ class SharedUIEHolder:
                 if wk.ready_event.is_set():
                     self.status = "ready" if wk.available else "unavailable"
                     self.error = wk.error
+                    cached_ready = bool(wk.available)
+                    if not cached_ready:
+                        return
+            if not cached_ready:
+                if self.status == "loading" and self.model_dir == resolved:
                     return
-            if self.status == "loading" and self.model_dir == resolved:
-                return
-            self.status = "loading"
-            self.model_dir = resolved
-            self.error = None
+                self.status = "loading"
+                self.model_dir = resolved
+                self.error = None
+        if cached_ready:
+            self._notify_ready()
+            return
 
         def _waiter() -> None:
             with self._lock:
@@ -268,12 +324,16 @@ class SharedUIEHolder:
                     wk = _UIESingleThreadWorker(resolved, self.schema)
                     _GLOBAL_UIE_WORKER_CACHE[cache_key] = wk
             wk.ready_event.wait()
+            became_ready = False
             with self._lock:
                 self._worker = wk
                 if wk.available:
                     self.status, self.error = "ready", None
+                    became_ready = True
                 else:
                     self.status, self.error = "unavailable", wk.error
+            if became_ready:
+                self._notify_ready()
 
         threading.Thread(target=_waiter, daemon=True, name="edca-uie-waiter").start()
 
@@ -287,6 +347,7 @@ class SharedUIEHolder:
         if not ok:
             self.error = f"extract_error: {payload}"
             return []
+        self.error = None
         self.write_calls += 1
         raw_dict = payload[0] if isinstance(payload, list) and payload else {}
         out: List[Dict[str, Any]] = []
@@ -482,6 +543,476 @@ def _classify_caller_source(agent_type: str, session_id: str, source_channel: Op
     return "other"
 
 
+def _execute_persistent_enrichment_task(
+    db: DesktopDB,
+    memory_id: str,
+    bge: SharedBGEHolder,
+    uie: SharedUIEHolder,
+    *,
+    lease_owner: str,
+    lease_seconds: float = 30.0,
+    backoff_base_seconds: float = 1.0,
+    force_immediate: bool = False,
+    abort_check: Optional[Callable[[], bool]] = None,
+    on_lease_acquired: Optional[Callable[[DesktopDB, str, str], None]] = None,
+    on_lease_finished: Optional[Callable[[], None]] = None,
+) -> Tuple[str, Optional[str]]:
+    """Claim, run isolated UIE/BGE inference out of locks, and atomically commit one persisted task.
+
+    Verifies live authorization, original permission epochs, and identity BEFORE reading text for
+    model execution, and re-verifies lease ownership + authorization atomically at commit time.
+    """
+    if abort_check is not None and abort_check():
+        return ("aborted_stop", "worker_stopped")
+    if db.is_closed():
+        return ("db_closed", "db_closed")
+
+    bge_ready = (bge.status == "ready" and bge.adapter is not None)
+    uie_ready = (uie.status == "ready")
+    claim_tag, claim_reason, claimed = db.claim_enrichment_task(
+        memory_id,
+        lease_owner,
+        bge_ready=bge_ready,
+        uie_ready=uie_ready,
+        lease_seconds=lease_seconds,
+        force_immediate=force_immediate,
+    )
+    if claim_tag != "claimed" or claimed is None:
+        return (claim_tag, claim_reason)
+
+    if on_lease_acquired is not None:
+        on_lease_acquired(db, memory_id, lease_owner)
+
+    try:
+        text = str(claimed.get("text") or "")
+        clean_kw: Optional[List[str]] = None
+        clean_ent: Optional[List[str]] = None
+        fallback_status: Optional[str] = None
+        uie_attempted_ok = False
+        uie_error_code: Optional[str] = None
+        uie_not_ready = bool(claimed.get("uie_not_ready", False))
+
+        if claimed.get("run_uie"):
+            if abort_check is not None and abort_check():
+                return ("aborted_stop", "worker_stopped")
+            if uie.status != "ready":
+                uie_not_ready = True
+            else:
+                try:
+                    uie_ents = uie.extract_write_entities(text)
+                    if getattr(uie, "_worker", None) is not None and uie.error and str(uie.error).startswith("extract_error:"):
+                        uie_error_code = "uie_extract_error"
+                    else:
+                        uie_attempted_ok = True
+                        if uie_ents:
+                            clean_kw, clean_ent, fallback_status = extract_local_fallback_entities_and_tags(text, uie_ents)
+                except Exception as exc:
+                    uie_error_code = f"uie_{type(exc).__name__}"[:48]
+
+        vec: Optional[List[float]] = None
+        v_model: Optional[str] = None
+        bge_attempted_ok = False
+        bge_error_code: Optional[str] = None
+        bge_not_ready = bool(claimed.get("bge_not_ready", False))
+
+        if claimed.get("run_bge"):
+            if abort_check is not None and abort_check():
+                return ("aborted_stop", "worker_stopped")
+            ad = bge.adapter
+            if bge.status != "ready" or ad is None:
+                bge_not_ready = True
+            else:
+                try:
+                    vecs, _ = ad.encode_memories([text])
+                    if vecs and vecs[0]:
+                        vec, v_model = vecs[0], ad.model_path
+                        bge_attempted_ok = True
+                    else:
+                        bge_error_code = "bge_empty_vector"
+                except Exception as exc:
+                    bge_error_code = f"bge_{type(exc).__name__}"[:48]
+
+        if abort_check is not None and abort_check():
+            return ("aborted_stop", "worker_stopped")
+        if db.is_closed():
+            return ("db_closed", "db_closed")
+
+        commit_res: Dict[str, Any] = {}
+        db.enrich_memory_async_safe(
+            memory_id=memory_id,
+            space_id=str(claimed["space_id"]),
+            connection_id=str(claimed["connection_id"]),
+            session_id=str(claimed["session_id"]),
+            role=str(claimed["role"]),
+            expected_quote=str(claimed["expected_quote"]),
+            expected_permission_epoch=int(claimed.get("permission_epoch", 0) or 0),
+            expected_scope_epochs=claimed.get("scope_epochs"),
+            expected_source_message_id=claimed.get("source_message_id"),
+            expected_msg_version=claimed.get("msg_version"),
+            expected_source_agent=claimed.get("source_agent"),
+            expected_source_channel=claimed.get("source_channel"),
+            expected_turn_key=claimed.get("turn_key"),
+            expected_summary=claimed.get("expected_summary"),
+            expected_quote_hash=claimed.get("expected_quote_hash"),
+            expected_summary_hash=claimed.get("expected_summary_hash"),
+            require_auto_extract=bool(claimed.get("require_auto_extract", True)),
+            keywords=clean_kw,
+            entities=clean_ent,
+            curation_status=fallback_status,
+            vector=vec,
+            vector_model=v_model,
+            expected_lease_owner=lease_owner,
+            bge_attempted_ok=bge_attempted_ok,
+            uie_attempted_ok=uie_attempted_ok,
+            bge_error_code=bge_error_code,
+            uie_error_code=uie_error_code,
+            bge_not_ready=bge_not_ready,
+            uie_not_ready=uie_not_ready,
+            backoff_base_seconds=backoff_base_seconds,
+            abort_check=abort_check,
+            result_out=commit_res,
+        )
+        outcome = str(commit_res.get("outcome") or "failed")
+        reason = commit_res.get("reason_code")
+        if outcome == "deferred_db_busy" and not db.is_closed() and (abort_check is None or not abort_check()):
+            db.defer_enrichment_lease_db_busy(
+                memory_id,
+                lease_owner,
+                backoff_seconds=min(0.5, max(0.01, float(backoff_base_seconds))),
+            )
+        return (outcome, str(reason) if reason else None)
+    finally:
+        if on_lease_finished is not None:
+            on_lease_finished()
+
+
+class AsyncEnrichmentWorker:
+    """Background worker attaching UIE-nano entities and BGE vectors off the Hook critical path.
+
+    Queue acts strictly as a lightweight wakeup channel backed by durable `enrichment_tasks`.
+    All mutations go through `db.enrich_memory_async_safe(...)` with lease ownership and
+    atomic authorization re-verification. Never stores or logs raw text in stats.
+    """
+
+    def __init__(
+        self,
+        bge_holder: SharedBGEHolder,
+        uie_holder: SharedUIEHolder,
+        *,
+        maxsize: int = 256,
+        lease_seconds: float = 30.0,
+        backoff_base_seconds: float = 1.0,
+    ) -> None:
+        self.bge = bge_holder
+        self.uie = uie_holder
+        self._maxsize = max(1, int(maxsize))
+        self._lease_seconds = max(0.05, float(lease_seconds))
+        self._backoff_base_seconds = max(0.0, float(backoff_base_seconds))
+        self._q: "queue.Queue[Dict[str, Any]]" = queue.Queue(maxsize=self._maxsize)
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._active_lease: Optional[Tuple[DesktopDB, str, str]] = None
+        self._in_flight: int = 0
+        self._overflow_dbs: Dict[str, "weakref.ref[DesktopDB]"] = {}
+        self.enqueued = 0
+        self.completed = 0
+        self._stats: Dict[str, Any] = {
+            "enqueued": 0,
+            "queue_full_fallbacks": 0,
+            "stopped_fallbacks": 0,
+            "processed": 0,
+            "succeeded": 0,
+            "partial_succeeded": 0,
+            "skipped_noop": 0,
+            "rejected": 0,
+            "deferred_not_ready": 0,
+            "deferred_db_busy": 0,
+            "retried": 0,
+            "failed": 0,
+            "lease_conflicts": 0,
+            "aborted_stop": 0,
+            "reason_counts": {},
+        }
+
+    def _record_outcome(self, outcome: str, reason: Optional[str]) -> None:
+        with self._lock:
+            self._stats["processed"] += 1
+            self.completed = self._stats["processed"]
+            if outcome == "succeeded":
+                self._stats["succeeded"] += 1
+            elif outcome in ("partial_retry", "partial_deferred", "partial_failed"):
+                self._stats["partial_succeeded"] += 1
+                if outcome == "partial_retry":
+                    self._stats["retried"] += 1
+                elif outcome == "partial_deferred":
+                    self._stats["deferred_not_ready"] += 1
+                else:
+                    self._stats["failed"] += 1
+            elif outcome == "noop":
+                self._stats["skipped_noop"] += 1
+            elif outcome == "rejected":
+                self._stats["rejected"] += 1
+            elif outcome == "deferred_not_ready":
+                self._stats["deferred_not_ready"] += 1
+            elif outcome == "deferred_db_busy":
+                self._stats["deferred_db_busy"] += 1
+            elif outcome == "retried":
+                self._stats["retried"] += 1
+            elif outcome == "failed":
+                self._stats["failed"] += 1
+            elif outcome in ("lease_lost", "lease_conflict"):
+                self._stats["lease_conflicts"] += 1
+            elif outcome == "aborted_stop":
+                self._stats["aborted_stop"] += 1
+            if reason:
+                rc = str(reason)[:64]
+                rmap = self._stats["reason_counts"]
+                rmap[rc] = int(rmap.get(rc, 0)) + 1
+
+    def stats(self) -> Dict[str, Any]:
+        """Return strictly content-free worker counters and reason codes."""
+        with self._lock:
+            out = {k: v for k, v in self._stats.items() if k != "reason_counts"}
+            out["reason_counts"] = dict(self._stats["reason_counts"])
+            out["completed"] = self.completed
+            out["queue_size"] = self._q.qsize()
+            out["queue_maxsize"] = self._maxsize
+            out["running"] = bool(self._thread is not None and self._thread.is_alive() and not self._stop.is_set())
+            out["in_flight"] = self._in_flight
+            return out
+
+    def _ensure_started(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        with self._lock:
+            if self._stop.is_set():
+                return
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._loop, daemon=True, name="edca-async-enrich")
+                self._thread.start()
+
+    def enqueue(self, job: Dict[str, Any]) -> bool:
+        if self._stop.is_set():
+            with self._lock:
+                self._stats["stopped_fallbacks"] += 1
+            return False
+        self._ensure_started()
+        try:
+            self._q.put_nowait(job)
+            with self._lock:
+                self.enqueued += 1
+                self._stats["enqueued"] = self.enqueued
+            self._wake.set()
+            return True
+        except queue.Full:
+            db_ref = job.get("db")
+            db_id = str(job.get("db_instance_id") or getattr(db_ref, "_db_instance_id", "") or "")
+            with self._lock:
+                self._stats["queue_full_fallbacks"] += 1
+                if db_ref is not None and db_id and getattr(db_ref, "_db_instance_id", None) == db_id:
+                    self._overflow_dbs[db_id] = weakref.ref(db_ref)
+            self._wake.set()
+            return False
+
+    def stop(self, timeout: float = 1.0) -> None:
+        self._stop.set()
+        self._wake.set()
+        th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=timeout)
+        with self._lock:
+            active = self._active_lease
+        if active is not None:
+            act_db, act_mid, act_owner = active
+            try:
+                if not act_db.is_closed():
+                    act_db.release_enrichment_lease_on_stop(act_mid, act_owner)
+            except Exception:
+                pass
+        if th is None or not th.is_alive():
+            self._thread = None
+
+    def _set_active_lease(self, db: DesktopDB, memory_id: str, lease_owner: str) -> None:
+        with self._lock:
+            self._active_lease = (db, memory_id, lease_owner)
+
+    def _clear_active_lease(self) -> None:
+        with self._lock:
+            self._active_lease = None
+
+    def _drain_one_overflow_batch(self) -> bool:
+        """Drain a bounded batch of persisted due tasks for DBs that experienced queue overflow."""
+        with self._lock:
+            if not self._overflow_dbs:
+                return False
+            items = list(self._overflow_dbs.items())
+        any_progress = False
+        bge_ready = (self.bge.status == "ready" and self.bge.adapter is not None)
+        uie_ready = (self.uie.status == "ready")
+        for db_id, ref in items:
+            if self._stop.is_set():
+                break
+            db = ref()
+            if db is None or db.is_closed() or getattr(db, "_db_instance_id", None) != db_id:
+                with self._lock:
+                    self._overflow_dbs.pop(db_id, None)
+                continue
+            if not bge_ready and not uie_ready:
+                with self._lock:
+                    self._overflow_dbs.pop(db_id, None)
+                continue
+            mids = db.list_recoverable_enrichment_tasks(limit=16, include_future_backoff=False)
+            if not mids:
+                with self._lock:
+                    self._overflow_dbs.pop(db_id, None)
+                continue
+            batch_progressed = False
+            for mid in mids:
+                if self._stop.is_set() or db.is_closed():
+                    break
+                lease_owner = f"enrich_ovf_{uuid.uuid4().hex[:10]}"
+                with self._lock:
+                    self._in_flight += 1
+                try:
+                    outcome, reason = _execute_persistent_enrichment_task(
+                        db,
+                        mid,
+                        self.bge,
+                        self.uie,
+                        lease_owner=lease_owner,
+                        lease_seconds=self._lease_seconds,
+                        backoff_base_seconds=self._backoff_base_seconds,
+                        force_immediate=False,
+                        abort_check=self._stop.is_set,
+                        on_lease_acquired=self._set_active_lease,
+                        on_lease_finished=self._clear_active_lease,
+                    )
+                finally:
+                    with self._lock:
+                        self._in_flight = max(0, self._in_flight - 1)
+                if outcome in ("already_terminal", "missing", "not_due"):
+                    continue
+                self._record_outcome(outcome, reason)
+                if outcome in ("succeeded", "noop", "rejected", "failed", "retried", "partial_retry", "partial_deferred", "partial_failed"):
+                    batch_progressed = True
+                    any_progress = True
+            if not batch_progressed or len(mids) < 16:
+                if not batch_progressed or not db.list_recoverable_enrichment_tasks(limit=1, include_future_backoff=False):
+                    with self._lock:
+                        self._overflow_dbs.pop(db_id, None)
+        return any_progress
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                job = self._q.get_nowait()
+            except queue.Empty:
+                if self._drain_one_overflow_batch():
+                    continue
+                self._wake.wait(timeout=5.0)
+                self._wake.clear()
+                continue
+            if job is None:
+                break
+            with self._lock:
+                self._in_flight += 1
+            try:
+                outcome, reason = self._process_one(job)
+            except Exception as exc:
+                outcome, reason = ("failed", f"worker_{type(exc).__name__}"[:48])
+            finally:
+                with self._lock:
+                    self._in_flight = max(0, self._in_flight - 1)
+            self._record_outcome(outcome, reason)
+
+    def _process_one(self, job: Dict[str, Any]) -> Tuple[str, Optional[str]]:
+        if self._stop.is_set():
+            return ("aborted_stop", "worker_stopped")
+        db: Optional[DesktopDB] = job.get("db")
+        if db is None or db.is_closed():
+            return ("db_closed", "db_closed")
+        expected_db_id = job.get("db_instance_id")
+        if expected_db_id is not None and str(getattr(db, "_db_instance_id", "")) != str(expected_db_id):
+            return ("rejected", "cross_db_mismatch")
+
+        memory_id = str(job.get("memory_id") or "")
+        if not memory_id:
+            return ("rejected", "missing_memory_id")
+
+        if db.get_enrichment_task(memory_id) is not None:
+            lease_owner = f"enrich_{uuid.uuid4().hex[:10]}"
+            return _execute_persistent_enrichment_task(
+                db,
+                memory_id,
+                self.bge,
+                self.uie,
+                lease_owner=lease_owner,
+                lease_seconds=self._lease_seconds,
+                backoff_base_seconds=self._backoff_base_seconds,
+                force_immediate=True,
+                abort_check=self._stop.is_set,
+                on_lease_acquired=self._set_active_lease,
+                on_lease_finished=self._clear_active_lease,
+            )
+
+        # Backwards-compatible legacy direct-enqueue fallback
+        text = str(job.get("text") or "")
+        if not text:
+            return ("noop", "empty_text")
+        clean_kw: Optional[List[str]] = None
+        clean_ent: Optional[List[str]] = None
+        fallback_status: Optional[str] = None
+        if job.get("need_uie") and self.uie.status == "ready":
+            try:
+                uie_ents = self.uie.extract_write_entities(text)
+                if uie_ents:
+                    clean_kw, clean_ent, fallback_status = extract_local_fallback_entities_and_tags(text, uie_ents)
+            except Exception:
+                pass
+        vec: Optional[List[float]] = None
+        v_model: Optional[str] = None
+        bge_err: Optional[str] = None
+        if job.get("need_bge") and self.bge.status == "ready" and self.bge.adapter is not None:
+            try:
+                vecs, _ = self.bge.adapter.encode_memories([text])
+                if vecs:
+                    vec, v_model = vecs[0], self.bge.adapter.model_path
+            except Exception as exc:
+                bge_err = f"bge_{type(exc).__name__}"[:48]
+        if self._stop.is_set():
+            return ("aborted_stop", "worker_stopped")
+        if vec is None and clean_kw is None and clean_ent is None:
+            return ("failed", bge_err or "no_output")
+        commit_res: Dict[str, Any] = {}
+        db.enrich_memory_async_safe(
+            memory_id=memory_id,
+            space_id=str(job["space_id"]),
+            connection_id=str(job["connection_id"]),
+            session_id=str(job["session_id"]),
+            role=str(job["role"]),
+            expected_quote=str(job["expected_quote"]),
+            expected_permission_epoch=int(job.get("permission_epoch", 0) or 0),
+            expected_scope_epochs=job.get("scope_epochs"),
+            expected_source_message_id=job.get("source_message_id"),
+            expected_msg_version=job.get("msg_version"),
+            expected_source_agent=job.get("source_agent"),
+            expected_source_channel=job.get("source_channel"),
+            expected_turn_key=job.get("turn_key"),
+            expected_summary=job.get("expected_summary"),
+            require_auto_extract=bool(job.get("require_auto_extract", True)),
+            keywords=clean_kw,
+            entities=clean_ent,
+            curation_status=fallback_status,
+            vector=vec,
+            vector_model=v_model,
+            abort_check=self._stop.is_set,
+            result_out=commit_res,
+        )
+        return (str(commit_res.get("outcome") or "rejected"), commit_res.get("reason_code"))
+
+
 class RetrievalAndMemoryService:
     def __init__(
         self,
@@ -490,12 +1021,14 @@ class RetrievalAndMemoryService:
         uie_holder: Optional[SharedUIEHolder] = None,
         memory_index: Optional[MemoryIndexManager] = None,
         telemetry: Optional[RetrievalTelemetry] = None,
+        enrichment_worker: Optional[AsyncEnrichmentWorker] = None,
     ) -> None:
         self.db = db
         self.bge = bge_holder or SharedBGEHolder()
         self.uie = uie_holder or SharedUIEHolder()
         self.memory_index = memory_index
         self.telemetry = telemetry
+        self.enrichment_worker = enrichment_worker
 
     def _build_mem_sig(self, m: Dict[str, Any]) -> str:
         return memory_version_sig(
@@ -520,6 +1053,7 @@ class RetrievalAndMemoryService:
         lease_owner: str,
         *,
         override_structured: Optional[Dict[str, Any]] = None,
+        defer_enrichment: bool = False,
     ) -> Dict[str, Any]:
         """Execute one leased extraction task outside DB write locks, then atomically commit."""
         message_id = str(msg["message_id"])
@@ -579,6 +1113,17 @@ class RetrievalAndMemoryService:
                 "extraction_status": "skipped", "retryable": False,
             }
 
+        want_bge = (self.bge.status == "ready" and self.bge.adapter is not None) or (self.bge.status == "loading")
+        want_uie = self.uie.status in ("ready", "loading")
+        use_async_enrich = bool(
+            defer_enrichment
+            and source_channel == "hook"
+            and not has_llm_structured
+            and self.enrichment_worker is not None
+            and (want_bge or want_uie)
+        )
+        enrichment_deferred = False
+
         if has_llm_structured:
             clean_kw = sanitize_semantic_tags(keywords or [], max_count=8, max_len=40, drop_noise=True)
             clean_ent = sanitize_semantic_tags(entities or [], max_count=16, max_len=60, drop_noise=True)
@@ -587,7 +1132,7 @@ class RetrievalAndMemoryService:
             eff_imp = importance
             eff_conf = confidence
         else:
-            if self.uie.status == "ready":
+            if not use_async_enrich and self.uie.status == "ready":
                 uie_entities = self.uie.extract_write_entities(expected_msg_text)
             clean_kw, clean_ent, fallback_status = extract_local_fallback_entities_and_tags(expected_msg_text, uie_entities)
             eff_category = (category or "").strip()[:40] or infer_category_from_kind(cand["kind"], expected_msg_text)
@@ -675,10 +1220,15 @@ class RetrievalAndMemoryService:
 
         if not merged_from_hook and not skipped_duplicate_hook and write_blocked_reason is None:
             vec, v_model = None, None
-            if self.bge.status == "ready" and self.bge.adapter is not None:
+            if not use_async_enrich and self.bge.status == "ready" and self.bge.adapter is not None:
                 vecs, _ = self.bge.adapter.encode_memories([expected_msg_text])
                 vec, v_model = vecs[0], self.bge.adapter.model_path
             summary_val = expected_msg_text[:200] if has_llm_structured else expected_msg_text[:80]
+            enrichment_spec = (
+                {"need_bge": want_bge, "need_uie": want_uie, "max_attempts": 3}
+                if use_async_enrich
+                else None
+            )
             commit_res = self.db.commit_ingested_memory_if_authorized(
                 connection_id=connection_id,
                 space_id=space_id,
@@ -712,10 +1262,22 @@ class RetrievalAndMemoryService:
                 expected_lease_owner=lease_owner,
                 expected_permission_epoch=perm_epoch,
                 expected_scope_epochs=scope_epochs,
+                enrichment_spec=enrichment_spec,
             )
             if commit_res.get("committed") and commit_res.get("memory") is not None:
                 created_mem = commit_res["memory"]
                 conflict_mem_ids = list(commit_res.get("conflict_memory_ids") or [])
+                if use_async_enrich and self.enrichment_worker is not None:
+                    enq_ok = self.enrichment_worker.enqueue({
+                        "db": self.db,
+                        "db_instance_id": self.db._db_instance_id,
+                        "memory_id": created_mem["memory_id"],
+                    })
+                    enrichment_deferred = (
+                        (not enq_ok)
+                        or (want_bge and (self.bge.status != "ready" or self.bge.adapter is None))
+                        or (want_uie and self.uie.status != "ready")
+                    )
             elif commit_res.get("skipped_duplicate_hook"):
                 existing_mem_id = commit_res.get("existing_memory_id")
                 skipped_duplicate_hook = True
@@ -757,7 +1319,119 @@ class RetrievalAndMemoryService:
             "uie_entities": uie_entities,
             "extraction_status": extraction_status,
             "retryable": retryable,
+            "enrichment_deferred": enrichment_deferred,
         }
+
+    def recover_pending_enrichment_tasks(
+        self,
+        limit: int = 32,
+        *,
+        max_batches: int = 20,
+        lease_seconds: float = 30.0,
+        backoff_base_seconds: float = 1.0,
+        prune_terminal: bool = False,
+    ) -> Dict[str, int]:
+        """Bounded multi-batch recovery for due persisted enrichment_tasks.
+
+        Never scans historical memories without an enrichment_tasks row. Re-verifies permissions
+        and identity before reading text/invoking models and again atomically at commit time.
+        """
+        stats: Dict[str, int] = {
+            "scanned": 0,
+            "claimed": 0,
+            "succeeded": 0,
+            "partial_succeeded": 0,
+            "skipped_noop": 0,
+            "rejected": 0,
+            "retried": 0,
+            "failed": 0,
+            "deferred_not_ready": 0,
+            "deferred_db_busy": 0,
+            "lease_conflicts": 0,
+            "finalized_expired": 0,
+            "batches": 0,
+            "cleaned": 0,
+        }
+        if self.db.is_closed():
+            return stats
+        with self.db._lock:
+            if self.db.is_closed():
+                return stats
+            has_any = self.db.conn.execute(
+                "SELECT 1 FROM enrichment_tasks WHERE status IN ('pending', 'retry_wait', 'leased') LIMIT 1"
+            ).fetchone()
+        if not has_any:
+            if prune_terminal:
+                stats["cleaned"] = self.db.prune_terminal_enrichment_tasks(batch_limit=100)
+            return stats
+
+        fin = self.db.finalize_expired_exhausted_enrichment_leases(limit=limit)
+        stats["finalized_expired"] = int(fin.get("scanned", 0))
+        stats["skipped_noop"] += int(fin.get("completed", 0))
+        stats["failed"] += int(fin.get("failed", 0))
+
+        for _ in range(max(1, int(max_batches))):
+            if self.db.is_closed():
+                break
+            mids = self.db.list_recoverable_enrichment_tasks(limit=limit, include_future_backoff=False)
+            if not mids:
+                break
+            stats["batches"] += 1
+            made_progress = False
+            for mid in mids:
+                if self.db.is_closed():
+                    break
+                stats["scanned"] += 1
+                lease_owner = f"enrich_rec_{uuid.uuid4().hex[:10]}"
+                outcome, _reason = _execute_persistent_enrichment_task(
+                    self.db,
+                    mid,
+                    self.bge,
+                    self.uie,
+                    lease_owner=lease_owner,
+                    lease_seconds=lease_seconds,
+                    backoff_base_seconds=backoff_base_seconds,
+                    force_immediate=False,
+                )
+                if outcome == "succeeded":
+                    stats["claimed"] += 1
+                    stats["succeeded"] += 1
+                    made_progress = True
+                elif outcome in ("partial_retry", "partial_deferred", "partial_failed"):
+                    stats["claimed"] += 1
+                    stats["partial_succeeded"] += 1
+                    if outcome == "partial_retry":
+                        stats["retried"] += 1
+                    elif outcome == "partial_deferred":
+                        stats["deferred_not_ready"] += 1
+                    else:
+                        stats["failed"] += 1
+                    made_progress = True
+                elif outcome == "noop":
+                    stats["skipped_noop"] += 1
+                    made_progress = True
+                elif outcome == "rejected":
+                    stats["rejected"] += 1
+                    made_progress = True
+                elif outcome == "retried":
+                    stats["claimed"] += 1
+                    stats["retried"] += 1
+                    made_progress = True
+                elif outcome == "failed":
+                    stats["failed"] += 1
+                    made_progress = True
+                elif outcome == "deferred_not_ready":
+                    stats["deferred_not_ready"] += 1
+                elif outcome == "deferred_db_busy":
+                    stats["deferred_db_busy"] += 1
+                elif outcome in ("lease_conflict", "lease_lost"):
+                    stats["lease_conflicts"] += 1
+            if not made_progress or len(mids) < limit:
+                break
+
+        if prune_terminal:
+            stats["cleaned"] = self.db.prune_terminal_enrichment_tasks(batch_limit=100)
+        return stats
 
     def recover_pending_extraction_tasks(self, limit: int = 32, *, max_batches: int = 20) -> Dict[str, int]:
         """Bounded multi-batch recovery for due retry-wait or lease-expired extraction tasks.
@@ -765,6 +1439,12 @@ class RetrievalAndMemoryService:
         Isolates per-task exceptions and logs metadata-only diagnostics (never message text).
         """
         stats = {"scanned": 0, "completed": 0, "skipped": 0, "retried": 0, "failed": 0, "batches": 0, "finalized_expired": 0}
+        with self.db._lock:
+            has_any = self.db.conn.execute(
+                "SELECT 1 FROM extraction_tasks WHERE status IN ('pending', 'retry_wait', 'leased') LIMIT 1"
+            ).fetchone()
+        if not has_any:
+            return stats
         if hasattr(self.db, "finalize_expired_exhausted_leases"):
             fin = self.db.finalize_expired_exhausted_leases(limit=limit)
             stats["finalized_expired"] = int(fin.get("scanned", 0))
@@ -839,6 +1519,7 @@ class RetrievalAndMemoryService:
         event_key_source: Optional[str] = None,
         operation_id: Optional[str] = None,
         weak_identity: bool = False,
+        defer_enrichment: bool = False,
     ) -> Dict[str, Any]:
         if is_curation_exchange(text):
             return {"accepted": False, "reason": "curation_exchange"}
@@ -922,6 +1603,7 @@ class RetrievalAndMemoryService:
         uie_entities: List[Dict[str, Any]] = []
         extraction_status = "skipped"
         retryable = False
+        enrichment_deferred = False
 
         msg_invalid_or_tombstoned = bool(msg.get("tombstoned_no_regen")) or msg.get("deleted_at") is not None
 
@@ -933,7 +1615,7 @@ class RetrievalAndMemoryService:
                 lease_owner = f"sync_{uuid.uuid4().hex[:10]}"
                 task = self.db.claim_extraction_task(msg["message_id"], lease_owner, lease_seconds=30.0, force_immediate=True)
                 if task is not None:
-                    res_t = self._run_claimed_extraction_task(task, msg, lease_owner)
+                    res_t = self._run_claimed_extraction_task(task, msg, lease_owner, defer_enrichment=defer_enrichment)
                     created_mem = res_t["created_mem"]
                     updated_mem = res_t["updated_mem"]
                     existing_mem_id = res_t["existing_mem_id"]
@@ -944,6 +1626,7 @@ class RetrievalAndMemoryService:
                     uie_entities = res_t["uie_entities"]
                     extraction_status = res_t["extraction_status"]
                     retryable = res_t["retryable"]
+                    enrichment_deferred = bool(res_t.get("enrichment_deferred", False))
                 else:
                     extraction_status = "pending"
                     retryable = True
@@ -1071,6 +1754,7 @@ class RetrievalAndMemoryService:
             "uie_entities": uie_entities,
             "extraction_status": extraction_status,
             "retryable": retryable,
+            "enrichment_deferred": enrichment_deferred,
             "turn_key_source": turn_key_source,
             "event_key": str(msg.get("event_key") or ""),
             "event_key_source": str(msg.get("event_key_source") or ""),

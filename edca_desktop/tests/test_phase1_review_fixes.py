@@ -293,7 +293,7 @@ class TestIssue2MidRetrievalMutationRace(unittest.TestCase):
         self._run_both_paths(
             "exclude_space",
             lambda app, _mid: app.main_db.set_space_excluded("sp_r", True),
-            ("empty", "skipped_by_trigger"),
+            ("space_not_authorized_or_unavailable",),
         )
 
     def test_02_cross_connection_delete_mid_encode(self) -> None:

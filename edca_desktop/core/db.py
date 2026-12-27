@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from copy import copy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .privacy import redact_sensitive_text
 from .semantic import (
@@ -97,6 +97,14 @@ def now_iso() -> str:
     return datetime.now(TZ8).isoformat(timespec="seconds")
 
 
+def now_iso_ms() -> str:
+    return datetime.now(TZ8).isoformat(timespec="milliseconds")
+
+
+def _sha256_text(val: str) -> str:
+    return hashlib.sha256((val or "").encode("utf-8")).hexdigest()
+
+
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:14]}"
 
@@ -158,16 +166,32 @@ def memory_version_sig(
 
 
 class DesktopDB:
+    _MEMORY_COLS_NO_VEC = (
+        "memory_id, owner_id, space_id, source_message_id, source_agent, speaker, "
+        "kind, modality, summary, verbatim_quote, span_start, span_end, keywords_json, "
+        "recorded_at, effective_at, valid_to, supersedes_id, status, pinned, "
+        "(vector_json IS NOT NULL) AS has_vector, vector_model, deleted_at, "
+        "curation_json, category, importance, confidence, entities_json, curation_status, turn_key, session_id"
+    )
+
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = str(db_path)
         self.last_migration_backup_path: Optional[str] = None
         self._lock = threading.RLock()
+        self._closed = False
         self._db_instance_id = uuid.uuid4().hex
         self._memory_generation = 0
         self._space_generations: Dict[str, int] = {}
+        self._space_mutation_log: Dict[str, List[Tuple[int, Optional[Tuple[str, ...]]]]] = {}
+        self._settings_cache: Optional[Tuple[int, Dict[str, Any]]] = None
+        self._conn_touch_mono: Dict[str, float] = {}
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode = WAL;")
+        self.conn.execute("PRAGMA synchronous = NORMAL;")
+        self.conn.execute("PRAGMA cache_size = -32000;")
+        self.conn.execute("PRAGMA mmap_size = 134217728;")
+        self.conn.execute("PRAGMA temp_store = MEMORY;")
         self.conn.execute("PRAGMA foreign_keys = ON;")
         self._init_schema()
         self._ensure_defaults()
@@ -175,7 +199,13 @@ class DesktopDB:
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self.conn.close()
+
+    def is_closed(self) -> bool:
+        return bool(self._closed)
 
     def is_in_transaction(self, *, deadline: Optional[float] = None) -> bool:
         with _acquire_lock_budget(self._lock, deadline):
@@ -203,24 +233,42 @@ class DesktopDB:
         if delta > 0:
             self._expected_total_changes += delta
 
-    def mark_memories_dirty(self, space_ids: Optional[Sequence[str]] = None, tc_before: Optional[int] = None) -> None:
+    def mark_memories_dirty(
+        self,
+        space_ids: Optional[Sequence[str]] = None,
+        tc_before: Optional[int] = None,
+        memory_ids: Optional[Sequence[str]] = None,
+    ) -> None:
         """Bump memory index generations AFTER a committed mutation affecting memories or spaces.
 
         When tc_before is provided, checks whether expected_total_changes already diverged
         prior to this known write. If so, an untracked raw SQL mutation occurred earlier on
         this connection, so we escalate to full-DB invalidation instead of swallowing it.
         When tc_before is omitted, scope cannot be proven so the whole DB is invalidated.
+        When memory_ids is provided alongside space_ids, records the exact mutated IDs for
+        O(k) incremental snapshot patching.
         """
         with self._lock:
+            norm_mids: Optional[Tuple[str, ...]] = None
+            if memory_ids:
+                dedup = tuple(dict.fromkeys(str(m) for m in memory_ids if m))
+                if dedup:
+                    norm_mids = dedup
             if tc_before is not None:
                 had_prior_mismatch = (tc_before != self._expected_total_changes)
                 delta = self.conn.total_changes - tc_before
                 if space_ids and not had_prior_mismatch:
                     for sid in space_ids:
                         if sid:
-                            self._space_generations[sid] = self._space_generations.get(sid, 0) + 1
+                            nxt = self._space_generations.get(sid, 0) + 1
+                            self._space_generations[sid] = nxt
+                            log = self._space_mutation_log.setdefault(sid, [])
+                            log.append((nxt, norm_mids))
+                            if len(log) > 64:
+                                del log[:-64]
                 else:
                     self._memory_generation += 1
+                    self._space_mutation_log.clear()
                 if had_prior_mismatch:
                     # Safe to sync only AFTER bumping _memory_generation (all spaces invalidated).
                     self._expected_total_changes = self.conn.total_changes
@@ -228,7 +276,44 @@ class DesktopDB:
                     self._expected_total_changes += delta
             else:
                 self._memory_generation += 1
+                self._space_mutation_log.clear()
                 self._expected_total_changes = self.conn.total_changes
+
+    def get_dirty_memory_ids_since(
+        self,
+        space_id: str,
+        since_space_gen: int,
+        target_space_gen: int,
+    ) -> Optional[Tuple[str, ...]]:
+        """Return exact deduplicated mutated memory_ids between (since_space_gen, target_space_gen].
+
+        Returns None whenever any intermediate mutation was space-wide/untracked or the log
+        rolled over, forcing a full verified space scan.
+        """
+        with self._lock:
+            if since_space_gen >= target_space_gen:
+                return ()
+            if target_space_gen - since_space_gen > 64:
+                return None
+            log = self._space_mutation_log.get(space_id)
+            if not log:
+                return None
+            by_gen = {g: mids for g, mids in log}
+            collected: List[str] = []
+            seen: set[str] = set()
+            for g in range(since_space_gen + 1, target_space_gen + 1):
+                if g not in by_gen:
+                    return None
+                mids = by_gen[g]
+                if mids is None:
+                    return None
+                for mid in mids:
+                    if mid not in seen:
+                        seen.add(mid)
+                        collected.append(mid)
+                        if len(collected) > 64:
+                            return None
+            return tuple(collected)
 
     def index_state_token(self, space_id: str, *, deadline: Optional[float] = None) -> Dict[str, Any]:
         """Return a thread-safe consistency token for MemoryIndexManager."""
@@ -262,8 +347,13 @@ class DesktopDB:
         tx = copy(self)
         tx._lock = threading.RLock()
         tx._space_generations = {}
+        tx._space_mutation_log = {}
+        tx._settings_cache = None
+        tx._conn_touch_mono = {}
         tx.conn = sqlite3.connect(self.db_path)
         tx.conn.row_factory = sqlite3.Row
+        tx.conn.execute("PRAGMA synchronous = NORMAL;")
+        tx.conn.execute("PRAGMA temp_store = MEMORY;")
         try:
             with tx.conn:
                 tx.conn.execute("BEGIN IMMEDIATE")
@@ -664,6 +754,39 @@ class DesktopDB:
             );
             CREATE INDEX IF NOT EXISTS idx_ext_tasks_status ON extraction_tasks(status, next_retry_at);
             CREATE INDEX IF NOT EXISTS idx_ext_tasks_scope ON extraction_tasks(space_id, session_id, connection_id, status);
+            CREATE TABLE IF NOT EXISTS enrichment_tasks (
+                memory_id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL DEFAULT 'local_user',
+                space_id TEXT NOT NULL,
+                connection_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                source_agent TEXT NOT NULL DEFAULT '',
+                source_channel TEXT NOT NULL DEFAULT 'hook',
+                source_message_id TEXT,
+                msg_version INTEGER NOT NULL DEFAULT 1,
+                turn_key TEXT,
+                require_auto_extract INTEGER NOT NULL DEFAULT 1,
+                expected_quote_hash TEXT NOT NULL,
+                expected_summary_hash TEXT NOT NULL,
+                permission_epoch INTEGER NOT NULL DEFAULT 0,
+                scope_epochs_json TEXT NOT NULL DEFAULT '{}',
+                need_bge INTEGER NOT NULL DEFAULT 0,
+                need_uie INTEGER NOT NULL DEFAULT 0,
+                bge_done INTEGER NOT NULL DEFAULT 0,
+                uie_done INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 3,
+                next_retry_at TEXT,
+                lease_owner TEXT,
+                lease_until TEXT,
+                last_reason_code TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_enrich_tasks_due ON enrichment_tasks(status, next_retry_at, lease_until);
+            CREATE INDEX IF NOT EXISTS idx_enrich_tasks_scope ON enrichment_tasks(connection_id, space_id, status);
             CREATE TABLE IF NOT EXISTS scope_permission_epochs (
                 scope_key TEXT PRIMARY KEY,
                 epoch INTEGER NOT NULL DEFAULT 0,
@@ -806,12 +929,49 @@ class DesktopDB:
                 last_status TEXT NOT NULL DEFAULT '',
                 last_error TEXT NOT NULL DEFAULT '',
                 run_count INTEGER NOT NULL DEFAULT 0,
+                mission_id TEXT NOT NULL DEFAULT '',
+                step_key TEXT NOT NULL DEFAULT '',
+                schedule_kind TEXT NOT NULL DEFAULT 'manual',
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 6,
+                wakeup_meta_json TEXT NOT NULL DEFAULT '{}',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY (group_id) REFERENCES agent_groups(group_id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_group_schedules_gid ON group_schedules(group_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_group_schedules_due ON group_schedules(enabled, next_run_at);
+            CREATE TABLE IF NOT EXISTS group_missions (
+                mission_id TEXT PRIMARY KEY,
+                group_id TEXT NOT NULL,
+                source_message_id TEXT NOT NULL DEFAULT '',
+                mode TEXT NOT NULL DEFAULT 'dev',
+                target_member_id TEXT NOT NULL DEFAULT '',
+                user_prompt TEXT NOT NULL DEFAULT '',
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                council_rounds INTEGER NOT NULL DEFAULT 2,
+                max_steps INTEGER NOT NULL DEFAULT 5,
+                budget_minutes INTEGER NOT NULL DEFAULT 40,
+                effort_mode TEXT NOT NULL DEFAULT 'follow_group',
+                manual_effort TEXT NOT NULL DEFAULT '',
+                difficulty_json TEXT NOT NULL DEFAULT '{}',
+                budget_spec_json TEXT NOT NULL DEFAULT '{}',
+                budget_state_json TEXT NOT NULL DEFAULT '{}',
+                max_calls INTEGER,
+                calls_used INTEGER NOT NULL DEFAULT 0,
+                calls_reserved INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'running',
+                pause_kind TEXT NOT NULL DEFAULT '',
+                pause_reason TEXT NOT NULL DEFAULT '',
+                checkpoint_json TEXT NOT NULL DEFAULT '{}',
+                wakeup_schedule_id TEXT NOT NULL DEFAULT '',
+                wakeup_retries_used INTEGER NOT NULL DEFAULT 0,
+                wakeup_max_retries INTEGER NOT NULL DEFAULT 6,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (group_id) REFERENCES agent_groups(group_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_group_missions_gid ON group_missions(group_id, updated_at DESC);
             CREATE TABLE IF NOT EXISTS group_goals (
                 goal_id TEXT PRIMARY KEY,
                 group_id TEXT NOT NULL,
@@ -850,8 +1010,20 @@ class DesktopDB:
             """
         )
         sched_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(group_schedules)")}
-        if "advance_goals" not in sched_cols:
-            self.conn.execute("ALTER TABLE group_schedules ADD COLUMN advance_goals INTEGER NOT NULL DEFAULT 0")
+        for col, ddl in (
+            ("advance_goals", "INTEGER NOT NULL DEFAULT 0"),
+            ("mission_id", "TEXT NOT NULL DEFAULT ''"),
+            ("step_key", "TEXT NOT NULL DEFAULT ''"),
+            ("schedule_kind", "TEXT NOT NULL DEFAULT 'manual'"),
+            ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("max_retries", "INTEGER NOT NULL DEFAULT 6"),
+            ("wakeup_meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if col not in sched_cols:
+                self.conn.execute(f"ALTER TABLE group_schedules ADD COLUMN {col} {ddl}")
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_group_schedules_mission ON group_schedules(group_id, mission_id, step_key)"
+        )
         mem_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(memories)")}
         additive_mem_cols = [
             ("owner_id", "TEXT NOT NULL DEFAULT 'local_user'"),
@@ -916,7 +1088,19 @@ class DesktopDB:
 
     def get_settings(self, *, deadline: Optional[float] = None) -> Dict[str, Any]:
         with _acquire_lock_budget(self._lock, deadline):
-            out = {r["key"]: json.loads(r["value_json"]) for r in self.conn.execute("SELECT key, value_json FROM settings").fetchall()}
+            in_tx = bool(self.conn.in_transaction)
+            out: Optional[Dict[str, Any]] = None
+            dv: Optional[int] = None
+            if not in_tx and self._settings_cache is not None:
+                dv = int(self.conn.execute("PRAGMA data_version").fetchone()[0])
+                if self._settings_cache[0] == dv:
+                    out = dict(self._settings_cache[1])
+            if out is None:
+                if not in_tx and dv is None:
+                    dv = int(self.conn.execute("PRAGMA data_version").fetchone()[0])
+                out = {r["key"]: json.loads(r["value_json"]) for r in self.conn.execute("SELECT key, value_json FROM settings").fetchall()}
+                if not in_tx and dv is not None:
+                    self._settings_cache = (dv, dict(out))
             pu = out.get("paused_until")
             if pu:
                 try:
@@ -950,7 +1134,15 @@ class DesktopDB:
         )
         return nxt
 
-    def _get_scope_epochs_locked(self, space_id: str, session_id: str, connection_id: str, role: str) -> Dict[str, int]:
+    def _get_scope_epochs_locked(
+        self,
+        space_id: str,
+        session_id: str,
+        connection_id: str,
+        role: str,
+        *,
+        include_auto_extract: bool = True,
+    ) -> Dict[str, int]:
         isid = internal_session_id("local_user", space_id, connection_id, session_id)
         keys = [
             f"space:{space_id}",
@@ -959,6 +1151,8 @@ class DesktopDB:
             f"conn_role:{connection_id}:{role}",
             f"conn_space:{connection_id}:{space_id}",
         ]
+        if include_auto_extract:
+            keys.append(f"conn_auto_extract:{connection_id}")
         ph = ",".join("?" for _ in keys)
         rows = self.conn.execute(
             f"SELECT scope_key, epoch FROM scope_permission_epochs WHERE scope_key IN ({ph})",
@@ -1022,6 +1216,57 @@ class DesktopDB:
         )
         return int(cur.rowcount or 0)
 
+    def _cancel_active_enrichment_tasks_locked(
+        self,
+        reason: str,
+        *,
+        space_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        connection_id: Optional[str] = None,
+        role: Optional[str] = None,
+        memory_ids: Optional[Sequence[str]] = None,
+        require_auto_extract_only: bool = False,
+        excluded_allowed_spaces: Optional[Sequence[str]] = None,
+    ) -> int:
+        clauses = ["status IN ('pending', 'retry_wait', 'leased')"]
+        params: List[Any] = []
+        if space_id is not None:
+            clauses.append("space_id = ?")
+            params.append(space_id)
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if connection_id is not None:
+            clauses.append("connection_id = ?")
+            params.append(connection_id)
+        if role is not None:
+            clauses.append("role = ?")
+            params.append(role)
+        if require_auto_extract_only:
+            clauses.append("require_auto_extract = 1")
+        if memory_ids is not None:
+            mids = [str(m) for m in memory_ids if m]
+            if not mids:
+                return 0
+            ph = ",".join("?" for _ in mids)
+            clauses.append(f"memory_id IN ({ph})")
+            params.extend(mids)
+        if excluded_allowed_spaces is not None:
+            keep = [str(s) for s in excluded_allowed_spaces if s]
+            if keep:
+                ph = ",".join("?" for _ in keep)
+                clauses.append(f"space_id NOT IN ({ph})")
+                params.extend(keep)
+        ts = now_iso_ms()
+        cur = self.conn.execute(
+            f"UPDATE enrichment_tasks SET status = 'cancelled', "
+            f"lease_owner = NULL, lease_until = NULL, next_retry_at = NULL, "
+            f"last_reason_code = ?, updated_at = ? "
+            f"WHERE {' AND '.join(clauses)}",
+            [reason[:64], ts, *params],
+        )
+        return int(cur.rowcount or 0)
+
     def update_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
         ts = now_iso()
         with self._lock:
@@ -1032,7 +1277,9 @@ class DesktopDB:
             if restrictive:
                 self._bump_permission_epoch_locked()
                 self._cancel_active_tasks_locked("paused_or_private_mode")
+                self._cancel_active_enrichment_tasks_locked("paused_or_private_mode")
             self.conn.commit()
+            self._settings_cache = None
             self._note_non_memory_commit(tc_before)
             return self.get_settings()
 
@@ -1057,12 +1304,40 @@ class DesktopDB:
             self.mark_memories_dirty()
             return dict(self.conn.execute("SELECT * FROM spaces WHERE space_id = ?", (sid,)).fetchone())
 
+    def upsert_synced_space(self, space: Dict[str, Any]) -> None:
+        """Mirror a space definition from the primary host PC without breaking local rows."""
+        sid = str(space.get("space_id") or "").strip()
+        if not sid:
+            return
+        name = str(space.get("name") or sid).strip()
+        kind = str(space.get("kind") or ("personal" if sid == "personal" else "project")).strip()
+        desc = str(space.get("description") or "").strip()
+        excluded = 1 if space.get("excluded") else 0
+        created_at = str(space.get("created_at") or now_iso())
+        with self._lock:
+            tc_before = self.conn.total_changes
+            self.conn.execute(
+                """
+                INSERT INTO spaces (space_id, name, kind, description, excluded, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(space_id) DO UPDATE SET
+                    name = excluded.name,
+                    kind = excluded.kind,
+                    description = excluded.description,
+                    excluded = excluded.excluded
+                """,
+                (sid, name, kind, desc, excluded, created_at),
+            )
+            self.conn.commit()
+            self.mark_memories_dirty((sid,), tc_before=tc_before)
+
     def set_space_excluded(self, space_id: str, excluded: bool) -> None:
         with self._lock:
             self.conn.execute("UPDATE spaces SET excluded = ? WHERE space_id = ?", (1 if excluded else 0, space_id))
             if excluded:
                 self._bump_scope_epoch_locked(f"space:{space_id}")
                 self._cancel_active_tasks_locked("space_excluded", space_id=space_id)
+                self._cancel_active_enrichment_tasks_locked("space_excluded", space_id=space_id)
             self.conn.commit()
             self.mark_memories_dirty()
 
@@ -1076,78 +1351,159 @@ class DesktopDB:
         dp = {"allow_read": True, "save_user": True, "save_assistant": True, "auto_extract": True, "auto_inject": True}
         if perms:
             dp.update(perms)
+        new_allowed_list = list(
+            dict.fromkeys(str(s) for s in (allowed_spaces or ()) if s is not None and str(s) != "")
+        )
+        allowed_set = set(new_allowed_list)
         with self._lock:
-            ex = self.conn.execute("SELECT created_at, last_handshake_at, last_auto_record_at, capabilities_json FROM connections WHERE connection_id = ?", (connection_id,)).fetchone()
-            merged_caps = dict(capabilities or {"search_memory": "待测试", "explicit_save": "待测试", "auto_record_user": "待测试", "auto_record_assistant": "待测试", "auto_inject_context": "待测试"})
-            if ex and ex["capabilities_json"]:
-                try:
-                    prev_caps = json.loads(ex["capabilities_json"])
-                    for k, v in prev_caps.items():
-                        if v == "已验证" and merged_caps.get(k) != "当前不支持":
-                            merged_caps[k] = "已验证"
-                except Exception:
-                    pass
-            if authorized:
-                for k, v in list(merged_caps.items()):
-                    if v == "需授权":
-                        merged_caps[k] = "已授权"
-            caps = merged_caps
-            tc_before = self.conn.total_changes
-            self.conn.execute(
-                """
-                INSERT OR REPLACE INTO connections (
-                    connection_id, agent_type, display_name, client_version, status, authorized,
-                    allowed_spaces_json, perms_json, capabilities_json, config_backup_path,
-                    last_handshake_at, last_auto_record_at, last_error, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
-                """,
-                (
-                    connection_id, agent_type, display_name, client_version, status, 1 if authorized else 0,
-                    json.dumps(list(dict.fromkeys(allowed_spaces)), ensure_ascii=False),
-                    json.dumps(dp, ensure_ascii=False), json.dumps(caps, ensure_ascii=False),
-                    config_backup_path, ex["last_handshake_at"] if ex else None,
-                    ex["last_auto_record_at"] if ex else None, ex["created_at"] if ex else ts, ts,
-                ),
-            )
-            if (not authorized) or status in ("paused", "disconnected"):
-                self._bump_scope_epoch_locked(f"conn:{connection_id}")
-                self._cancel_active_tasks_locked("connection_not_authorized_or_paused", connection_id=connection_id)
-            else:
-                if not dp.get("save_user", True):
-                    self._bump_scope_epoch_locked(f"conn_role:{connection_id}:user")
-                    self._cancel_active_tasks_locked("save_user_disabled", connection_id=connection_id, role="user")
-                if not dp.get("save_assistant", True):
-                    self._bump_scope_epoch_locked(f"conn_role:{connection_id}:assistant")
-                    self._cancel_active_tasks_locked("save_assistant_disabled", connection_id=connection_id, role="assistant")
-                if not dp.get("auto_extract", True):
-                    self._bump_scope_epoch_locked(f"conn:{connection_id}")
-                    self.conn.execute(
-                        "UPDATE extraction_tasks SET status = 'cancelled', extract_required = 0, "
-                        "lease_owner = NULL, lease_until = NULL, next_retry_at = NULL, "
-                        "last_error_code = 'auto_extract_disabled', payload_json = '{}', updated_at = ? "
-                        "WHERE connection_id = ? AND source_channel != 'mcp' AND status IN ('pending', 'retry_wait', 'leased')",
-                        (ts, connection_id),
-                    )
-                allowed_set = set(allowed_spaces)
+            manage_tx = not self.conn.in_transaction
+            started_tx = False
+            if manage_tx:
+                self.conn.execute("BEGIN IMMEDIATE")
+                started_tx = True
+            try:
+                ex = self.conn.execute(
+                    "SELECT created_at, last_handshake_at, last_auto_record_at, capabilities_json, allowed_spaces_json "
+                    "FROM connections WHERE connection_id = ?",
+                    (connection_id,),
+                ).fetchone()
+                prev_allowed: set[str] = set()
+                prev_allowed_corrupt = False
+                if ex and ex["allowed_spaces_json"] is not None:
+                    try:
+                        parsed_prev = json.loads(ex["allowed_spaces_json"])
+                        if isinstance(parsed_prev, list):
+                            prev_allowed = {str(s) for s in parsed_prev if s is not None and str(s) != ""}
+                        else:
+                            prev_allowed_corrupt = True
+                    except Exception:
+                        prev_allowed_corrupt = True
+                revoked_from_prev = prev_allowed - allowed_set
+
+                merged_caps = dict(capabilities or {"search_memory": "待测试", "explicit_save": "待测试", "auto_record_user": "待测试", "auto_record_assistant": "待测试", "auto_inject_context": "待测试"})
+                if ex and ex["capabilities_json"]:
+                    try:
+                        prev_caps = json.loads(ex["capabilities_json"])
+                        for k, v in prev_caps.items():
+                            if v == "已验证" and merged_caps.get(k) != "当前不支持":
+                                merged_caps[k] = "已验证"
+                    except Exception:
+                        pass
+                if authorized:
+                    for k, v in list(merged_caps.items()):
+                        if v == "需授权":
+                            merged_caps[k] = "已授权"
+                caps = merged_caps
+                tc_before = self.conn.total_changes
+                self.conn.execute(
+                    """
+                    INSERT OR REPLACE INTO connections (
+                        connection_id, agent_type, display_name, client_version, status, authorized,
+                        allowed_spaces_json, perms_json, capabilities_json, config_backup_path,
+                        last_handshake_at, last_auto_record_at, last_error, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                    """,
+                    (
+                        connection_id, agent_type, display_name, client_version, status, 1 if authorized else 0,
+                        json.dumps(new_allowed_list, ensure_ascii=False),
+                        json.dumps(dp, ensure_ascii=False), json.dumps(caps, ensure_ascii=False),
+                        config_backup_path, ex["last_handshake_at"] if ex else None,
+                        ex["last_auto_record_at"] if ex else None, ex["created_at"] if ex else ts, ts,
+                    ),
+                )
                 if allowed_set:
                     ph = ",".join("?" for _ in allowed_set)
-                    revoked_sp = [
+                    active_revoked_sp = {
                         str(r[0]) for r in self.conn.execute(
-                            f"SELECT DISTINCT space_id FROM extraction_tasks WHERE connection_id = ? AND space_id NOT IN ({ph}) AND status IN ('pending', 'retry_wait', 'leased')",
+                            f"SELECT DISTINCT space_id FROM extraction_tasks "
+                            f"WHERE connection_id = ? AND space_id NOT IN ({ph}) "
+                            f"AND status IN ('pending', 'retry_wait', 'leased')",
                             [connection_id, *allowed_set],
                         ).fetchall()
-                    ]
-                    for rsp in revoked_sp:
-                        self._bump_scope_epoch_locked(f"conn_space:{connection_id}:{rsp}")
-                    self.conn.execute(
-                        f"UPDATE extraction_tasks SET status = 'cancelled', extract_required = 0, "
-                        f"lease_owner = NULL, lease_until = NULL, next_retry_at = NULL, "
-                        f"last_error_code = 'space_not_authorized_for_connection', payload_json = '{{}}', updated_at = ? "
-                        f"WHERE connection_id = ? AND space_id NOT IN ({ph}) AND status IN ('pending', 'retry_wait', 'leased')",
-                        [ts, connection_id, *allowed_set],
-                    )
-            self.conn.commit()
-            self._note_non_memory_commit(tc_before)
+                    } | {
+                        str(r[0]) for r in self.conn.execute(
+                            f"SELECT DISTINCT space_id FROM enrichment_tasks "
+                            f"WHERE connection_id = ? AND space_id NOT IN ({ph}) "
+                            f"AND status IN ('pending', 'retry_wait', 'leased')",
+                            [connection_id, *allowed_set],
+                        ).fetchall()
+                    }
+                else:
+                    active_revoked_sp = {
+                        str(r[0]) for r in self.conn.execute(
+                            "SELECT DISTINCT space_id FROM extraction_tasks "
+                            "WHERE connection_id = ? AND status IN ('pending', 'retry_wait', 'leased')",
+                            (connection_id,),
+                        ).fetchall()
+                    } | {
+                        str(r[0]) for r in self.conn.execute(
+                            "SELECT DISTINCT space_id FROM enrichment_tasks "
+                            "WHERE connection_id = ? AND status IN ('pending', 'retry_wait', 'leased')",
+                            (connection_id,),
+                        ).fetchall()
+                    }
+                for rsp in sorted(revoked_from_prev | active_revoked_sp):
+                    self._bump_scope_epoch_locked(f"conn_space:{connection_id}:{rsp}")
+                if prev_allowed_corrupt:
+                    self._bump_scope_epoch_locked(f"conn:{connection_id}")
+                    self._cancel_active_tasks_locked("corrupt_allowed_spaces_json", connection_id=connection_id)
+                    self._cancel_active_enrichment_tasks_locked("corrupt_allowed_spaces_json", connection_id=connection_id)
+
+                if (not authorized) or status in ("paused", "disconnected"):
+                    self._bump_scope_epoch_locked(f"conn:{connection_id}")
+                    self._cancel_active_tasks_locked("connection_not_authorized_or_paused", connection_id=connection_id)
+                    self._cancel_active_enrichment_tasks_locked("connection_not_authorized_or_paused", connection_id=connection_id)
+                else:
+                    if not dp.get("save_user", True):
+                        self._bump_scope_epoch_locked(f"conn_role:{connection_id}:user")
+                        self._cancel_active_tasks_locked("save_user_disabled", connection_id=connection_id, role="user")
+                        self._cancel_active_enrichment_tasks_locked("save_user_disabled", connection_id=connection_id, role="user")
+                    if not dp.get("save_assistant", True):
+                        self._bump_scope_epoch_locked(f"conn_role:{connection_id}:assistant")
+                        self._cancel_active_tasks_locked("save_assistant_disabled", connection_id=connection_id, role="assistant")
+                        self._cancel_active_enrichment_tasks_locked("save_assistant_disabled", connection_id=connection_id, role="assistant")
+                    if not dp.get("auto_extract", True):
+                        self._bump_scope_epoch_locked(f"conn_auto_extract:{connection_id}")
+                        self.conn.execute(
+                            "UPDATE extraction_tasks SET status = 'cancelled', extract_required = 0, "
+                            "lease_owner = NULL, lease_until = NULL, next_retry_at = NULL, "
+                            "last_error_code = 'auto_extract_disabled', payload_json = '{}', updated_at = ? "
+                            "WHERE connection_id = ? AND source_channel != 'mcp' AND status IN ('pending', 'retry_wait', 'leased')",
+                            (ts, connection_id),
+                        )
+                        self._cancel_active_enrichment_tasks_locked(
+                            "auto_extract_disabled",
+                            connection_id=connection_id,
+                            require_auto_extract_only=True,
+                        )
+                    if allowed_set:
+                        ph = ",".join("?" for _ in allowed_set)
+                        self.conn.execute(
+                            f"UPDATE extraction_tasks SET status = 'cancelled', extract_required = 0, "
+                            f"lease_owner = NULL, lease_until = NULL, next_retry_at = NULL, "
+                            f"last_error_code = 'space_not_authorized_for_connection', payload_json = '{{}}', updated_at = ? "
+                            f"WHERE connection_id = ? AND space_id NOT IN ({ph}) AND status IN ('pending', 'retry_wait', 'leased')",
+                            [ts, connection_id, *allowed_set],
+                        )
+                        self._cancel_active_enrichment_tasks_locked(
+                            "space_not_authorized_for_connection",
+                            connection_id=connection_id,
+                            excluded_allowed_spaces=list(allowed_set),
+                        )
+                    else:
+                        self._cancel_active_tasks_locked("space_not_authorized_for_connection", connection_id=connection_id)
+                        self._cancel_active_enrichment_tasks_locked("space_not_authorized_for_connection", connection_id=connection_id)
+                if manage_tx:
+                    self.conn.commit()
+                    started_tx = False
+                    self._note_non_memory_commit(tc_before)
+            except Exception:
+                if started_tx and self.conn.in_transaction:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                raise
             return self.get_connection(connection_id)  # type: ignore
 
     def get_connection(self, connection_id: str, *, deadline: Optional[float] = None) -> Optional[Dict[str, Any]]:
@@ -1164,7 +1520,16 @@ class DesktopDB:
 
     def list_connections(self) -> List[Dict[str, Any]]:
         with self._lock:
-            return [c for r in self.conn.execute("SELECT connection_id FROM connections ORDER BY created_at ASC").fetchall() if (c := self.get_connection(r["connection_id"]))]
+            rows = self.conn.execute("SELECT * FROM connections ORDER BY created_at ASC").fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["authorized"] = bool(d["authorized"])
+                d["allowed_spaces"] = json.loads(d.pop("allowed_spaces_json"))
+                d["perms"] = json.loads(d.pop("perms_json"))
+                d["capabilities"] = json.loads(d.pop("capabilities_json"))
+                out.append(d)
+            return out
 
     def _handshake_connection_once_locked(
         self,
@@ -1221,6 +1586,24 @@ class DesktopDB:
             return ("timeout", {})
         if deadline is not None and time.perf_counter() >= deadline:
             return ("timeout", {})
+
+        # Fast-path read-only handshake when capabilities are already verified and timestamp
+        # was persisted recently (avoids redundant BEGIN IMMEDIATE write commits on every hook turn).
+        caps_pre = conn.get("capabilities") or {}
+        needs_cap_upgrade = any(caps_pre.get(k) == "待测试" for k in ("search_memory", "explicit_save"))
+        now_m = time.monotonic()
+        if (
+            not needs_cap_upgrade
+            and conn.get("last_handshake_at")
+            and (now_m - self._conn_touch_mono.get(f"hs:{connection_id}", 0.0)) < 30.0
+        ):
+            return ("done", {
+                "ok": True,
+                "http_status": 200,
+                "connection_id": connection_id,
+                "allowed_spaces": conn["allowed_spaces"],
+                "perms": conn["perms"],
+            })
 
         started_tx = False
         if deadline is None:
@@ -1291,6 +1674,7 @@ class DesktopDB:
             )
             self.conn.commit()
             started_tx = False
+            self._conn_touch_mono[f"hs:{connection_id}"] = time.monotonic()
             self._note_non_memory_commit(tc_before)
             return ("done", {
                 "ok": True,
@@ -1358,28 +1742,52 @@ class DesktopDB:
             if not c:
                 return
             caps = c["capabilities"]
-            if role == "user":
+            cap_changed = False
+            if role == "user" and caps.get("auto_record_user") != "已验证":
                 caps["auto_record_user"] = "已验证"
-            elif role == "assistant":
+                cap_changed = True
+            elif role == "assistant" and caps.get("auto_record_assistant") != "已验证":
                 caps["auto_record_assistant"] = "已验证"
+                cap_changed = True
+            now_m = time.monotonic()
+            touch_key = f"ar:{connection_id}:{role}"
+            if not cap_changed and c.get("last_auto_record_at") and (now_m - self._conn_touch_mono.get(touch_key, 0.0)) < 30.0:
+                return
             tc_before = self.conn.total_changes
             self.conn.execute("UPDATE connections SET last_auto_record_at = ?, capabilities_json = ?, updated_at = ? WHERE connection_id = ?", (ts, json.dumps(caps, ensure_ascii=False), ts, connection_id))
             self.conn.commit()
+            self._conn_touch_mono[touch_key] = now_m
             self._note_non_memory_commit(tc_before)
 
     def set_connection_status(self, connection_id: str, status: str, authorized: Optional[bool] = None) -> None:
         ts = now_iso()
         with self._lock:
-            tc_before = self.conn.total_changes
-            if authorized is None:
-                self.conn.execute("UPDATE connections SET status = ?, updated_at = ? WHERE connection_id = ?", (status, ts, connection_id))
-            else:
-                self.conn.execute("UPDATE connections SET status = ?, authorized = ?, updated_at = ? WHERE connection_id = ?", (status, 1 if authorized else 0, ts, connection_id))
-            if authorized is False or status in ("paused", "disconnected"):
-                self._bump_scope_epoch_locked(f"conn:{connection_id}")
-                self._cancel_active_tasks_locked("connection_not_authorized_or_paused", connection_id=connection_id)
-            self.conn.commit()
-            self._note_non_memory_commit(tc_before)
+            manage_tx = not self.conn.in_transaction
+            started_tx = False
+            if manage_tx:
+                self.conn.execute("BEGIN IMMEDIATE")
+                started_tx = True
+            try:
+                tc_before = self.conn.total_changes
+                if authorized is None:
+                    self.conn.execute("UPDATE connections SET status = ?, updated_at = ? WHERE connection_id = ?", (status, ts, connection_id))
+                else:
+                    self.conn.execute("UPDATE connections SET status = ?, authorized = ?, updated_at = ? WHERE connection_id = ?", (status, 1 if authorized else 0, ts, connection_id))
+                if authorized is False or status in ("paused", "disconnected"):
+                    self._bump_scope_epoch_locked(f"conn:{connection_id}")
+                    self._cancel_active_tasks_locked("connection_not_authorized_or_paused", connection_id=connection_id)
+                    self._cancel_active_enrichment_tasks_locked("connection_not_authorized_or_paused", connection_id=connection_id)
+                if manage_tx:
+                    self.conn.commit()
+                    started_tx = False
+                    self._note_non_memory_commit(tc_before)
+            except Exception:
+                if started_tx and self.conn.in_transaction:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                raise
 
     def resolve_session_scope(
         self,
@@ -1480,6 +1888,7 @@ class DesktopDB:
             if excluded:
                 self._bump_scope_epoch_locked(f"session_scope:{isid}")
                 self._cancel_active_tasks_locked("session_excluded", space_id=sp, session_id=hs, connection_id=cid)
+                self._cancel_active_enrichment_tasks_locked("session_excluded", space_id=sp, session_id=hs, connection_id=cid)
             self.conn.commit()
             self._note_non_memory_commit(tc_before)
             return {"ok": True, "internal_session_id": isid, "session_id": hs, "space_id": sp, "connection_id": cid, "excluded": bool(excluded)}
@@ -1494,13 +1903,59 @@ class DesktopDB:
                 sql += " AND agent_type = ?"
                 params.append(agent_type)
             rows = [dict(r) for r in self.conn.execute(sql + " ORDER BY updated_at DESC", params).fetchall()]
-            out = []
+            if not rows:
+                return []
+            # Single-query message aggregation (eliminates 2*N N+1 queries per session).
+            agg_sql = (
+                "SELECT owner_id, space_id, connection_id, session_id, COUNT(*) AS cnt, "
+                "(SELECT m2.text FROM messages m2 "
+                " WHERE m2.owner_id = m1.owner_id AND m2.space_id = m1.space_id "
+                "   AND m2.connection_id = m1.connection_id AND m2.session_id = m1.session_id "
+                "   AND m2.deleted_at IS NULL "
+                " ORDER BY m2.recorded_at DESC, m2.rowid DESC LIMIT 1) AS last_text "
+                "FROM messages m1 WHERE m1.deleted_at IS NULL "
+            )
+            agg_params: List[Any] = []
+            if space_id:
+                agg_sql += "AND m1.space_id = ? "
+                agg_params.append(space_id)
+            agg_sql += "GROUP BY owner_id, space_id, connection_id, session_id"
+            agg_map: Dict[Tuple[str, str, str, str], Tuple[int, str]] = {}
+            for ar in self.conn.execute(agg_sql, agg_params).fetchall():
+                key = (str(ar["owner_id"]), str(ar["space_id"]), str(ar["connection_id"]), str(ar["session_id"]))
+                agg_map[key] = (int(ar["cnt"] or 0), str(ar["last_text"] or "")[:80])
+
+            q_low = search.lower() if search else ""
+            matched_msg_sessions: Optional[set[Tuple[str, str, str, str]]] = None
+            if q_low:
+                matched_msg_sessions = set()
+                ms_sql = "SELECT owner_id, space_id, connection_id, session_id, text FROM messages WHERE deleted_at IS NULL"
+                ms_params: List[Any] = []
+                if space_id:
+                    ms_sql += " AND space_id = ?"
+                    ms_params.append(space_id)
+                for mr in self.conn.execute(ms_sql, ms_params):
+                    if q_low in str(mr["text"] or "").lower():
+                        matched_msg_sessions.add(
+                            (str(mr["owner_id"]), str(mr["space_id"]), str(mr["connection_id"]), str(mr["session_id"]))
+                        )
+
+            out: List[Dict[str, Any]] = []
             for s in rows:
-                msgs = self.get_session_messages(s["session_id"], space_id=s["space_id"], connection_id=s["connection_id"])
-                if search and not any(search.lower() in m["text"].lower() for m in msgs) and search.lower() not in s["title"].lower():
-                    continue
-                s["message_count"] = len(msgs)
-                s["preview"] = msgs[-1]["text"][:80] if msgs else ""
+                skey = (
+                    str(s.get("owner_id") or "local_user"),
+                    str(s["space_id"]),
+                    str(s["connection_id"]),
+                    str(s["session_id"]),
+                )
+                cnt, prev = agg_map.get(skey, (0, ""))
+                if q_low:
+                    if q_low not in str(s.get("title") or "").lower() and (
+                        matched_msg_sessions is None or skey not in matched_msg_sessions
+                    ):
+                        continue
+                s["message_count"] = cnt
+                s["preview"] = prev
                 out.append(s)
             return out
 
@@ -1622,7 +2077,13 @@ class DesktopDB:
                     return (None, False, "session_excluded_or_deleted")
 
                 perm_epoch = int(st_rows.get("permission_epoch", 0) or 0)
-                scope_epochs = self._get_scope_epochs_locked(space_id, session_id, connection_id, role)
+                scope_epochs = self._get_scope_epochs_locked(
+                    space_id,
+                    session_id,
+                    connection_id,
+                    role,
+                    include_auto_extract=(source_channel != "mcp"),
+                )
                 dup: Optional[sqlite3.Row] = None
                 eff_turn_key = raw_tk
                 eff_event_key = raw_ek
@@ -1925,13 +2386,354 @@ class DesktopDB:
                 )
             if commit:
                 self.conn.commit()
-                self.mark_memories_dirty(None if supersedes_id else (space_id,), tc_before=tc_before)
+                self.mark_memories_dirty(
+                    None if supersedes_id else (space_id,),
+                    tc_before=tc_before,
+                    memory_ids=None if supersedes_id else (mid,),
+                )
             return self.get_memory(mid)
 
-    def get_memory(self, memory_id: str) -> Optional[Dict[str, Any]]:
+    def get_memory(self, memory_id: str, *, include_vectors: bool = True) -> Optional[Dict[str, Any]]:
         with self._lock:
-            r = self.conn.execute("SELECT * FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (memory_id,)).fetchone()
-            return self._row_to_memory(r) if r else None
+            if include_vectors:
+                r = self.conn.execute("SELECT * FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (memory_id,)).fetchone()
+            else:
+                r = self.conn.execute(
+                    f"SELECT {self._MEMORY_COLS_NO_VEC} FROM memories WHERE memory_id = ? AND deleted_at IS NULL",
+                    (memory_id,),
+                ).fetchone()
+            return self._row_to_memory(r, include_vectors=include_vectors) if r else None
+
+    def get_memories_by_ids(
+        self,
+        memory_ids: Sequence[str],
+        *,
+        include_vectors: bool = False,
+        include_deliveries: bool = True,
+    ) -> List[Dict[str, Any]]:
+        ids = [str(x).strip() for x in memory_ids if isinstance(x, str) and x.strip()]
+        if not ids:
+            return []
+        unique_ids = list(dict.fromkeys(ids))
+        cols = "*" if include_vectors else self._MEMORY_COLS_NO_VEC
+        with self._lock:
+            rows_by_id: Dict[str, sqlite3.Row] = {}
+            for i in range(0, len(unique_ids), 400):
+                chunk = unique_ids[i : i + 400]
+                ph = ",".join("?" for _ in chunk)
+                for r in self.conn.execute(
+                    f"SELECT {cols} FROM memories WHERE memory_id IN ({ph}) AND deleted_at IS NULL",
+                    tuple(chunk),
+                ).fetchall():
+                    rows_by_id[str(r["memory_id"])] = r
+            ordered_rows = [rows_by_id[mid] for mid in ids if mid in rows_by_id]
+            return self._batch_hydrate_memories_locked(
+                ordered_rows,
+                include_vectors=include_vectors,
+                include_deliveries=include_deliveries,
+            )
+
+    def count_active_memories(self) -> int:
+        with self._lock:
+            row = self.conn.execute("SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL").fetchone()
+            return int(row[0] or 0) if row else 0
+
+    def list_memory_manifest_filtered(
+        self,
+        space_id: Optional[str] = None,
+        tab: str = "all",
+        source_agent: Optional[str] = None,
+        include_superseded: bool = False,
+    ) -> List[Dict[str, Any]]:
+        sql = "SELECT memory_id, recorded_at, pinned FROM memories WHERE deleted_at IS NULL"
+        params: List[Any] = []
+        if space_id and space_id != "all":
+            sql += " AND space_id = ?"
+            params.append(space_id)
+        if not include_superseded:
+            sql += " AND status != 'superseded'"
+        if tab == "pinned":
+            sql += " AND pinned = 1"
+        elif tab == "pending_confirm":
+            sql += " AND status = 'pending_confirm'"
+        elif tab in ("llm_curated", "local_auto", "pending_semantic", "user_confirmed"):
+            sql += " AND curation_status = ?"
+            params.append(tab)
+        if source_agent and source_agent != "all":
+            sql += " AND source_agent = ?"
+            params.append(source_agent)
+        with self._lock:
+            rows = self.conn.execute(sql + " ORDER BY recorded_at DESC", params).fetchall()
+            return [
+                {
+                    "memory_id": str(r["memory_id"]),
+                    "updated_at": str(r["recorded_at"] or ""),
+                    "pinned": bool(r["pinned"]),
+                }
+                for r in rows
+            ]
+
+    def list_local_memory_manifest(self) -> Dict[str, Dict[str, Any]]:
+        """Lightweight snapshot of non-deleted memories for mirror sync diffing."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT memory_id, recorded_at, effective_at, pinned, summary, status FROM memories WHERE deleted_at IS NULL"
+            ).fetchall()
+            out: Dict[str, Dict[str, Any]] = {}
+            for r in rows:
+                out[str(r["memory_id"])] = {
+                    "updated_at": str(r["recorded_at"] or r["effective_at"] or ""),
+                    "pinned": bool(r["pinned"]),
+                    "summary": str(r["summary"] or ""),
+                    "status": str(r["status"] or "active"),
+                }
+            return out
+
+    def upsert_synced_memory(self, mem: Dict[str, Any]) -> None:
+        """Upsert a memory record mirrored from the primary host PC, preserving its memory_id."""
+        mid = str(mem.get("memory_id") or "").strip()
+        if not mid:
+            return
+        space_id = str(mem.get("space_id") or "personal").strip() or "personal"
+        summary = str(mem.get("summary") or "").strip()
+        quote = str(mem.get("verbatim_quote") or summary)
+        keywords = mem.get("keywords")
+        if isinstance(keywords, str):
+            kw_json = keywords
+        else:
+            kw_json = json.dumps(list(keywords or []), ensure_ascii=False)
+        entities = mem.get("entities")
+        if isinstance(entities, str):
+            ent_json = entities
+        else:
+            ent_json = json.dumps(list(entities or []), ensure_ascii=False)
+        curation = mem.get("curation")
+        curation_json = (
+            json.dumps(curation, ensure_ascii=False)
+            if isinstance(curation, dict)
+            else (mem.get("curation_json") if isinstance(mem.get("curation_json"), str) else None)
+        )
+        ts = str(mem.get("recorded_at") or mem.get("created_at") or now_iso())
+        eff = str(mem.get("effective_at") or ts)
+        with self._lock:
+            tc_before = self.conn.total_changes
+            self.conn.execute(
+                """
+                INSERT INTO memories (
+                    memory_id, owner_id, space_id, source_message_id, source_agent, speaker,
+                    kind, modality, summary, verbatim_quote, span_start, span_end, keywords_json,
+                    recorded_at, effective_at, valid_to, supersedes_id, status, pinned,
+                    vector_json, vector_model, deleted_at, curation_json,
+                    category, importance, confidence, entities_json, curation_status, turn_key, session_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(memory_id) DO UPDATE SET
+                    space_id = excluded.space_id,
+                    source_agent = excluded.source_agent,
+                    speaker = excluded.speaker,
+                    kind = excluded.kind,
+                    modality = excluded.modality,
+                    summary = excluded.summary,
+                    verbatim_quote = excluded.verbatim_quote,
+                    keywords_json = excluded.keywords_json,
+                    recorded_at = excluded.recorded_at,
+                    effective_at = excluded.effective_at,
+                    valid_to = excluded.valid_to,
+                    supersedes_id = excluded.supersedes_id,
+                    status = excluded.status,
+                    pinned = excluded.pinned,
+                    deleted_at = NULL,
+                    curation_json = COALESCE(excluded.curation_json, memories.curation_json),
+                    category = excluded.category,
+                    importance = excluded.importance,
+                    confidence = excluded.confidence,
+                    entities_json = excluded.entities_json,
+                    curation_status = excluded.curation_status,
+                    turn_key = COALESCE(excluded.turn_key, memories.turn_key),
+                    session_id = COALESCE(excluded.session_id, memories.session_id)
+                """,
+                (
+                    mid,
+                    str(mem.get("owner_id") or "local_user"),
+                    space_id,
+                    mem.get("source_message_id"),
+                    str(mem.get("source_agent") or "manual"),
+                    str(mem.get("speaker") or "user"),
+                    str(mem.get("kind") or "fact"),
+                    str(mem.get("modality") or "actual"),
+                    summary,
+                    quote,
+                    int(mem.get("span_start") or 0),
+                    int(mem.get("span_end") or len(quote)),
+                    kw_json,
+                    ts,
+                    eff,
+                    mem.get("valid_to"),
+                    mem.get("supersedes_id"),
+                    str(mem.get("status") or "active"),
+                    1 if mem.get("pinned") else 0,
+                    curation_json,
+                    str(mem.get("category") or ""),
+                    mem.get("importance"),
+                    mem.get("confidence"),
+                    ent_json,
+                    str(mem.get("curation_status") or "user_confirmed"),
+                    mem.get("turn_key"),
+                    mem.get("session_id"),
+                ),
+            )
+            self.conn.commit()
+            self.mark_memories_dirty((space_id,), tc_before=tc_before, memory_ids=(mid,))
+
+    def upsert_synced_memories_batch(self, mems: Sequence[Dict[str, Any]]) -> int:
+        """Upsert a batch of mirrored memories inside one SQLite transaction."""
+        valid = [m for m in mems if isinstance(m, dict) and str(m.get("memory_id") or "").strip()]
+        if not valid:
+            return 0
+        dirty_spaces: Dict[str, List[str]] = {}
+        with self._lock:
+            tc_before = self.conn.total_changes
+            for mem in valid:
+                mid = str(mem.get("memory_id") or "").strip()
+                space_id = str(mem.get("space_id") or "personal").strip() or "personal"
+                summary = str(mem.get("summary") or "").strip()
+                quote = str(mem.get("verbatim_quote") or summary)
+                keywords = mem.get("keywords")
+                kw_json = keywords if isinstance(keywords, str) else json.dumps(list(keywords or []), ensure_ascii=False)
+                entities = mem.get("entities")
+                ent_json = entities if isinstance(entities, str) else json.dumps(list(entities or []), ensure_ascii=False)
+                curation = mem.get("curation")
+                curation_json = (
+                    json.dumps(curation, ensure_ascii=False)
+                    if isinstance(curation, dict)
+                    else (mem.get("curation_json") if isinstance(mem.get("curation_json"), str) else None)
+                )
+                ts = str(mem.get("recorded_at") or mem.get("created_at") or now_iso())
+                eff = str(mem.get("effective_at") or ts)
+                self.conn.execute(
+                    """
+                    INSERT INTO memories (
+                        memory_id, owner_id, space_id, source_message_id, source_agent, speaker,
+                        kind, modality, summary, verbatim_quote, span_start, span_end, keywords_json,
+                        recorded_at, effective_at, valid_to, supersedes_id, status, pinned,
+                        vector_json, vector_model, deleted_at, curation_json,
+                        category, importance, confidence, entities_json, curation_status, turn_key, session_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(memory_id) DO UPDATE SET
+                        space_id = excluded.space_id,
+                        source_agent = excluded.source_agent,
+                        speaker = excluded.speaker,
+                        kind = excluded.kind,
+                        modality = excluded.modality,
+                        summary = excluded.summary,
+                        verbatim_quote = excluded.verbatim_quote,
+                        keywords_json = excluded.keywords_json,
+                        recorded_at = excluded.recorded_at,
+                        effective_at = excluded.effective_at,
+                        valid_to = excluded.valid_to,
+                        supersedes_id = excluded.supersedes_id,
+                        status = excluded.status,
+                        pinned = excluded.pinned,
+                        deleted_at = NULL,
+                        curation_json = COALESCE(excluded.curation_json, memories.curation_json),
+                        category = excluded.category,
+                        importance = excluded.importance,
+                        confidence = excluded.confidence,
+                        entities_json = excluded.entities_json,
+                        curation_status = excluded.curation_status,
+                        turn_key = COALESCE(excluded.turn_key, memories.turn_key),
+                        session_id = COALESCE(excluded.session_id, memories.session_id)
+                    """,
+                    (
+                        mid,
+                        str(mem.get("owner_id") or "local_user"),
+                        space_id,
+                        mem.get("source_message_id"),
+                        str(mem.get("source_agent") or "manual"),
+                        str(mem.get("speaker") or "user"),
+                        str(mem.get("kind") or "fact"),
+                        str(mem.get("modality") or "actual"),
+                        summary,
+                        quote,
+                        int(mem.get("span_start") or 0),
+                        int(mem.get("span_end") or len(quote)),
+                        kw_json,
+                        ts,
+                        eff,
+                        mem.get("valid_to"),
+                        mem.get("supersedes_id"),
+                        str(mem.get("status") or "active"),
+                        1 if mem.get("pinned") else 0,
+                        curation_json,
+                        str(mem.get("category") or ""),
+                        mem.get("importance"),
+                        mem.get("confidence"),
+                        ent_json,
+                        str(mem.get("curation_status") or "user_confirmed"),
+                        mem.get("turn_key"),
+                        mem.get("session_id"),
+                    ),
+                )
+                dirty_spaces.setdefault(space_id, []).append(mid)
+            self.conn.commit()
+            if len(dirty_spaces) == 1:
+                sp_only, mids_only = next(iter(dirty_spaces.items()))
+                self.mark_memories_dirty((sp_only,), tc_before=tc_before, memory_ids=mids_only if len(mids_only) <= 64 else None)
+            else:
+                self.mark_memories_dirty(tuple(dirty_spaces.keys()), tc_before=tc_before)
+        return len(valid)
+
+    def soft_delete_synced_memory(self, memory_id: str) -> bool:
+        """Soft-delete a mirrored memory removed on the primary host PC."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT space_id FROM memories WHERE memory_id = ? AND deleted_at IS NULL",
+                (memory_id,),
+            ).fetchone()
+            if not row:
+                return False
+            tc_before = self.conn.total_changes
+            self.conn.execute(
+                "UPDATE memories SET deleted_at = ? WHERE memory_id = ? AND deleted_at IS NULL",
+                (now_iso(), memory_id),
+            )
+            self.conn.commit()
+            self.mark_memories_dirty((str(row["space_id"] or "personal"),), tc_before=tc_before, memory_ids=(memory_id,))
+            return True
+
+    def soft_delete_synced_memories_batch(self, memory_ids: Sequence[str]) -> int:
+        ids = [str(m).strip() for m in memory_ids if isinstance(m, str) and m.strip()]
+        if not ids:
+            return 0
+        with self._lock:
+            ts = now_iso()
+            dirty_spaces: Dict[str, List[str]] = {}
+            tc_before = self.conn.total_changes
+            for i in range(0, len(ids), 400):
+                chunk = ids[i : i + 400]
+                ph = ",".join("?" for _ in chunk)
+                rows = self.conn.execute(
+                    f"SELECT memory_id, space_id FROM memories WHERE memory_id IN ({ph}) AND deleted_at IS NULL",
+                    tuple(chunk),
+                ).fetchall()
+                if not rows:
+                    continue
+                found_ids = [str(r["memory_id"]) for r in rows]
+                for r in rows:
+                    dirty_spaces.setdefault(str(r["space_id"] or "personal"), []).append(str(r["memory_id"]))
+                fph = ",".join("?" for _ in found_ids)
+                self.conn.execute(
+                    f"UPDATE memories SET deleted_at = ? WHERE memory_id IN ({fph}) AND deleted_at IS NULL",
+                    (ts, *found_ids),
+                )
+            total_del = sum(len(v) for v in dirty_spaces.values())
+            if total_del > 0:
+                self.conn.commit()
+                if len(dirty_spaces) == 1:
+                    sp_only, mids_only = next(iter(dirty_spaces.items()))
+                    self.mark_memories_dirty((sp_only,), tc_before=tc_before, memory_ids=mids_only if len(mids_only) <= 64 else None)
+                else:
+                    self.mark_memories_dirty(tuple(dirty_spaces.keys()), tc_before=tc_before)
+            return total_del
 
     def get_previous_version_brief(self, supersedes_id: Optional[str], *, deadline: Optional[float] = None) -> Optional[Dict[str, Any]]:
         if not supersedes_id:
@@ -1974,8 +2776,41 @@ class DesktopDB:
         )
         return [dict(zip(cols, row)) for row in self.list_memories_for_index_rows(space_id=space_id, include_superseded=include_superseded)]
 
-    def _row_to_memory(self, r: sqlite3.Row) -> Dict[str, Any]:
+    def list_memories_for_index_rows_by_ids(
+        self,
+        space_id: str,
+        memory_ids: Sequence[str],
+        include_superseded: bool = True,
+        *,
+        deadline: Optional[float] = None,
+    ) -> List[Tuple[Any, ...]]:
+        """Single-query targeted index reader for O(k) incremental snapshot patching."""
+        ids = [str(m) for m in memory_ids if m]
+        if not ids:
+            return []
+        ph = ",".join("?" for _ in ids)
+        sql = (
+            "SELECT m.memory_id, m.space_id, m.speaker, m.source_agent, m.kind, m.modality, "
+            "m.summary, m.verbatim_quote, m.keywords_json, m.entities_json, m.category, "
+            "m.recorded_at, m.effective_at, m.supersedes_id, m.status, "
+            "m.vector_json, m.vector_model, m.curation_json, "
+            "CASE WHEN pv.memory_id IS NOT NULL AND pv.deleted_at IS NULL THEN 1 ELSE 0 END AS has_previous_version "
+            "FROM memories m "
+            "LEFT JOIN memories pv ON pv.memory_id = m.supersedes_id "
+            f"WHERE m.deleted_at IS NULL AND m.space_id = ? AND m.memory_id IN ({ph})"
+        )
+        params: List[Any] = [space_id, *ids]
+        if not include_superseded:
+            sql += " AND m.status != 'superseded'"
+        sql += " ORDER BY m.recorded_at DESC"
+        with _acquire_lock_budget(self._lock, deadline):
+            cur = self.conn.cursor()
+            cur.row_factory = None  # type: ignore[assignment]
+            return cur.execute(sql, params).fetchall()
+
+    def _hydrate_memory_base(self, r: sqlite3.Row, *, include_vectors: bool = True) -> Dict[str, Any]:
         d = dict(r)
+        d.pop("src_connection_id", None)
         d["keywords"] = json.loads(d.pop("keywords_json") or "[]")
         d["entities"] = json.loads(d.pop("entities_json", "[]") or "[]")
         d["category"] = d.get("category") or ""
@@ -1986,11 +2821,84 @@ class DesktopDB:
         if raw:
             d["curation"] = json.loads(raw)
         d["pinned"] = bool(d["pinned"])
-        vj = d.pop("vector_json")
-        d["has_vector"] = vj is not None
-        d["_vector"] = json.loads(vj) if vj else None
-        delivs = self.conn.execute("SELECT * FROM memory_deliveries WHERE memory_id = ? ORDER BY delivered_at DESC LIMIT 10", (d["memory_id"],)).fetchall()
-        d["deliveries"] = [{**dict(dr), "match_clues": json.loads(dr["match_clues_json"])} for dr in delivs]
+        if "vector_json" in d:
+            vj = d.pop("vector_json")
+            d["has_vector"] = vj is not None
+            d["_vector"] = json.loads(vj) if (include_vectors and vj) else None
+        else:
+            d["has_vector"] = bool(d.get("has_vector"))
+            d["_vector"] = None
+        return d
+
+    def _batch_hydrate_memories_locked(
+        self,
+        rows: Sequence[sqlite3.Row],
+        *,
+        include_vectors: bool = True,
+        include_deliveries: bool = True,
+        include_previous_version: bool = True,
+        deadline: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        if not rows:
+            return []
+        out: List[Dict[str, Any]] = []
+        mids: List[str] = []
+        sup_ids: set[str] = set()
+        for r in rows:
+            if deadline is not None and time.perf_counter() >= deadline:
+                raise LockBudgetExceeded("list_memories_budget_exceeded")
+            d = self._hydrate_memory_base(r, include_vectors=include_vectors)
+            out.append(d)
+            mids.append(str(d["memory_id"]))
+            if include_previous_version and d.get("supersedes_id"):
+                sup_ids.add(str(d["supersedes_id"]))
+
+        deliv_map: Dict[str, List[Dict[str, Any]]] = {}
+        if include_deliveries and mids:
+            for i in range(0, len(mids), 400):
+                if deadline is not None and time.perf_counter() >= deadline:
+                    raise LockBudgetExceeded("list_memories_budget_exceeded")
+                chunk = mids[i : i + 400]
+                ph = ",".join("?" for _ in chunk)
+                drows = self.conn.execute(
+                    f"SELECT * FROM memory_deliveries WHERE memory_id IN ({ph}) ORDER BY delivered_at DESC",
+                    tuple(chunk),
+                ).fetchall()
+                for dr in drows:
+                    mid_k = str(dr["memory_id"])
+                    bucket = deliv_map.setdefault(mid_k, [])
+                    if len(bucket) < 10:
+                        bucket.append({**dict(dr), "match_clues": json.loads(dr["match_clues_json"])})
+
+        prev_map: Dict[str, Dict[str, Any]] = {}
+        if include_previous_version and sup_ids:
+            sup_list = list(sup_ids)
+            for i in range(0, len(sup_list), 400):
+                if deadline is not None and time.perf_counter() >= deadline:
+                    raise LockBudgetExceeded("list_memories_budget_exceeded")
+                chunk = sup_list[i : i + 400]
+                ph = ",".join("?" for _ in chunk)
+                prows = self.conn.execute(
+                    f"SELECT memory_id, summary, verbatim_quote, recorded_at, effective_at, valid_to "
+                    f"FROM memories WHERE memory_id IN ({ph}) AND deleted_at IS NULL",
+                    tuple(chunk),
+                ).fetchall()
+                for pr in prows:
+                    prev_map[str(pr["memory_id"])] = dict(pr)
+
+        for d in out:
+            d["deliveries"] = deliv_map.get(str(d["memory_id"]), []) if include_deliveries else []
+            sid = d.get("supersedes_id")
+            d["previous_version"] = prev_map.get(str(sid)) if (include_previous_version and sid) else None
+        return out
+
+    def _row_to_memory(self, r: sqlite3.Row, *, include_vectors: bool = True, include_deliveries: bool = True) -> Dict[str, Any]:
+        d = self._hydrate_memory_base(r, include_vectors=include_vectors)
+        if include_deliveries:
+            delivs = self.conn.execute("SELECT * FROM memory_deliveries WHERE memory_id = ? ORDER BY delivered_at DESC LIMIT 10", (d["memory_id"],)).fetchall()
+            d["deliveries"] = [{**dict(dr), "match_clues": json.loads(dr["match_clues_json"])} for dr in delivs]
+        else:
+            d["deliveries"] = []
         if d.get("supersedes_id"):
             prev = self.conn.execute("SELECT memory_id, summary, verbatim_quote, recorded_at, effective_at, valid_to FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (d["supersedes_id"],)).fetchone()
             d["previous_version"] = dict(prev) if prev else None
@@ -1998,8 +2906,20 @@ class DesktopDB:
             d["previous_version"] = None
         return d
 
-    def list_memories(self, space_id: Optional[str] = None, tab: str = "all", source_agent: Optional[str] = None, include_superseded: bool = False, *, deadline: Optional[float] = None) -> List[Dict[str, Any]]:
-        sql, params = "SELECT * FROM memories WHERE deleted_at IS NULL", []
+    def list_memories(
+        self,
+        space_id: Optional[str] = None,
+        tab: str = "all",
+        source_agent: Optional[str] = None,
+        include_superseded: bool = False,
+        *,
+        include_vectors: bool = True,
+        include_deliveries: bool = True,
+        category: Optional[str] = None,
+        deadline: Optional[float] = None,
+    ) -> List[Dict[str, Any]]:
+        cols = "*" if include_vectors else self._MEMORY_COLS_NO_VEC
+        sql, params = f"SELECT {cols} FROM memories WHERE deleted_at IS NULL", []
         if space_id and space_id != "all":
             sql += " AND space_id = ?"
             params.append(space_id)
@@ -2015,14 +2935,17 @@ class DesktopDB:
         if source_agent and source_agent != "all":
             sql += " AND source_agent = ?"
             params.append(source_agent)
+        if category:
+            sql += " AND category = ?"
+            params.append(category)
         with _acquire_lock_budget(self._lock, deadline):
             rows = self.conn.execute(sql + " ORDER BY recorded_at DESC", params).fetchall()
-            out: List[Dict[str, Any]] = []
-            for r in rows:
-                if deadline is not None and time.perf_counter() >= deadline:
-                    raise LockBudgetExceeded("list_memories_budget_exceeded")
-                out.append(self._row_to_memory(r))
-            return out
+            return self._batch_hydrate_memories_locked(
+                rows,
+                include_vectors=include_vectors,
+                include_deliveries=include_deliveries,
+                deadline=deadline,
+            )
 
     def _real_sessions_for_turn_key_locked(
         self,
@@ -2247,8 +3170,552 @@ class DesktopDB:
             )
             if commit:
                 self.conn.commit()
-                self.mark_memories_dirty((existing["space_id"],), tc_before=tc_before)
+                self.mark_memories_dirty((existing["space_id"],), tc_before=tc_before, memory_ids=(memory_id,))
             return self.get_memory(memory_id)
+
+    def _verify_enrichment_auth_and_identity_locked(
+        self,
+        *,
+        memory_id: str,
+        space_id: str,
+        connection_id: str,
+        session_id: str,
+        role: str,
+        expected_permission_epoch: int,
+        expected_scope_epochs: Optional[Dict[str, int]],
+        expected_quote: Optional[str] = None,
+        expected_summary: Optional[str] = None,
+        expected_quote_hash: Optional[str] = None,
+        expected_summary_hash: Optional[str] = None,
+        expected_source_message_id: Optional[str] = None,
+        expected_msg_version: Optional[int] = None,
+        expected_source_agent: Optional[str] = None,
+        expected_source_channel: Optional[str] = None,
+        expected_turn_key: Optional[str] = None,
+        require_auto_extract: bool = True,
+        require_all_scope_keys: bool = False,
+    ) -> Tuple[Optional[sqlite3.Row], Optional[str]]:
+        """Fail-closed authorization, epoch, exclusion, target-space, and identity check.
+
+        Must be called inside an active BEGIN IMMEDIATE transaction with self._lock held.
+        Returns (memory_row, None) on success or (None, reason_code) on rejection.
+        """
+        st_rows: Dict[str, Any] = {}
+        for r in self.conn.execute(
+            "SELECT key, value_json FROM settings "
+            "WHERE key IN ('private_mode', 'paused_manual', 'paused_until', 'permission_epoch')"
+        ).fetchall():
+            try:
+                st_rows[str(r["key"])] = json.loads(r["value_json"])
+            except Exception:
+                return (None, "corrupt_settings_json")
+        if st_rows.get("private_mode"):
+            return (None, "blocked_private_mode")
+        pu = st_rows.get("paused_until")
+        if pu:
+            try:
+                if datetime.fromisoformat(str(pu)) > datetime.now(TZ8):
+                    return (None, "paused_or_private_mode")
+            except Exception:
+                return (None, "corrupt_paused_until")
+        if st_rows.get("paused_manual"):
+            return (None, "paused_or_private_mode")
+
+        try:
+            raw_ep = st_rows.get("permission_epoch", 0)
+            if isinstance(raw_ep, bool):
+                return (None, "corrupt_permission_epoch")
+            live_epoch = int(raw_ep or 0)
+        except Exception:
+            return (None, "corrupt_permission_epoch")
+        if live_epoch != int(expected_permission_epoch or 0):
+            return (None, "permission_epoch_changed")
+
+        live_scopes = self._get_scope_epochs_locked(
+            space_id,
+            session_id,
+            connection_id,
+            role,
+            include_auto_extract=require_auto_extract,
+        )
+        if expected_scope_epochs is not None:
+            if not isinstance(expected_scope_epochs, dict) or not expected_scope_epochs:
+                return (None, "corrupt_scope_epochs_json")
+            if require_all_scope_keys:
+                for req_k in live_scopes:
+                    if req_k not in expected_scope_epochs:
+                        return (None, "corrupt_scope_epochs_json")
+            for k, v in expected_scope_epochs.items():
+                if not require_auto_extract and str(k).startswith("conn_auto_extract:"):
+                    continue
+                if isinstance(v, bool):
+                    return (None, "corrupt_scope_epochs_json")
+                try:
+                    iv = int(v)
+                except Exception:
+                    return (None, "corrupt_scope_epochs_json")
+                if k not in live_scopes:
+                    return (None, "scope_key_mismatch")
+                if int(live_scopes[k]) != iv:
+                    return (None, "permission_epoch_changed")
+        elif require_all_scope_keys:
+            return (None, "corrupt_scope_epochs_json")
+
+        crow = self.conn.execute(
+            "SELECT authorized, status, allowed_spaces_json, perms_json "
+            "FROM connections WHERE connection_id = ?",
+            (connection_id,),
+        ).fetchone()
+        if crow is None or not bool(crow["authorized"]) or crow["status"] in ("paused", "disconnected"):
+            return (None, "connection_not_authorized_or_paused")
+        try:
+            allowed_spaces = json.loads(crow["allowed_spaces_json"] if crow["allowed_spaces_json"] is not None else "[]")
+        except Exception:
+            return (None, "corrupt_allowed_spaces_json")
+        if not isinstance(allowed_spaces, list):
+            return (None, "corrupt_allowed_spaces_json")
+        if space_id not in allowed_spaces:
+            return (None, "space_not_authorized_for_connection")
+        try:
+            perms = json.loads(crow["perms_json"] if crow["perms_json"] is not None else "{}")
+        except Exception:
+            return (None, "corrupt_permissions_json")
+        if not isinstance(perms, dict):
+            return (None, "corrupt_permissions_json")
+        if role == "user":
+            if not perms.get("save_user", True):
+                return (None, "save_user_disabled")
+        elif role == "assistant":
+            if not perms.get("save_assistant", True):
+                return (None, "save_assistant_disabled")
+        else:
+            return (None, "invalid_role")
+        if require_auto_extract and not perms.get("auto_extract", True):
+            return (None, "auto_extract_disabled")
+
+        sp_row = self.conn.execute(
+            "SELECT excluded FROM spaces WHERE space_id = ?",
+            (space_id,),
+        ).fetchone()
+        if sp_row is None or bool(sp_row["excluded"]):
+            return (None, "space_excluded")
+
+        row = self.conn.execute(
+            "SELECT space_id, source_message_id, source_agent, speaker, session_id, turn_key, "
+            "status, summary, verbatim_quote, curation_status, vector_json "
+            "FROM memories WHERE memory_id = ? AND deleted_at IS NULL",
+            (memory_id,),
+        ).fetchone()
+        if not row or str(row["status"]) in ("deleted", "superseded"):
+            return (None, "memory_deleted_or_superseded")
+        if str(row["space_id"]) != str(space_id):
+            return (None, "target_space_mismatch")
+        live_quote = str(row["verbatim_quote"] or "")
+        live_summary = str(row["summary"] or "")
+        if expected_quote is not None and live_quote != str(expected_quote):
+            return (None, "quote_changed")
+        if expected_summary is not None and live_summary != str(expected_summary):
+            return (None, "summary_changed")
+        if expected_quote_hash is not None and _sha256_text(live_quote) != str(expected_quote_hash):
+            return (None, "quote_changed")
+        if expected_summary_hash is not None and _sha256_text(live_summary) != str(expected_summary_hash):
+            return (None, "summary_changed")
+        if row["speaker"] and str(row["speaker"]) != str(role):
+            return (None, "role_mismatch")
+        if row["session_id"] and str(row["session_id"]) != str(session_id):
+            return (None, "session_mismatch")
+        if expected_source_agent is not None and str(row["source_agent"] or "") != str(expected_source_agent):
+            return (None, "source_agent_mismatch")
+        if expected_turn_key is not None and str(row["turn_key"] or "") != str(expected_turn_key):
+            return (None, "turn_key_mismatch")
+        if expected_source_message_id is not None and str(row["source_message_id"] or "") != str(expected_source_message_id):
+            return (None, "source_message_mismatch")
+
+        isid = internal_session_id("local_user", space_id, connection_id, session_id)
+        sess_row = self.conn.execute(
+            "SELECT excluded, deleted_at FROM sessions WHERE internal_session_id = ?",
+            (isid,),
+        ).fetchone()
+        if sess_row is not None:
+            if bool(sess_row["excluded"]) or sess_row["deleted_at"] is not None:
+                return (None, "session_excluded_or_deleted")
+        elif row["source_message_id"] is not None or row["session_id"] or expected_source_message_id is not None:
+            return (None, "session_missing")
+
+        eff_src_msg_id = expected_source_message_id or (
+            str(row["source_message_id"]) if row["source_message_id"] else None
+        )
+        if eff_src_msg_id:
+            mrow = self.conn.execute(
+                "SELECT connection_id, session_id, space_id, role, msg_version, source_channel, "
+                "tombstoned_no_regen, deleted_at "
+                "FROM messages WHERE message_id = ?",
+                (eff_src_msg_id,),
+            ).fetchone()
+            if mrow is None or mrow["deleted_at"] is not None or bool(mrow["tombstoned_no_regen"]):
+                return (None, "source_message_deleted_or_tombstoned")
+            if (
+                str(mrow["connection_id"]) != str(connection_id)
+                or str(mrow["session_id"]) != str(session_id)
+                or str(mrow["space_id"]) != str(space_id)
+                or str(mrow["role"]) != str(role)
+            ):
+                return (None, "source_message_identity_mismatch")
+            if expected_msg_version is not None and int(mrow["msg_version"]) != int(expected_msg_version):
+                return (None, "source_message_version_changed")
+            if expected_source_channel is not None and str(mrow["source_channel"] or "") != str(expected_source_channel):
+                return (None, "source_channel_mismatch")
+
+            trow = self.conn.execute(
+                "SELECT status, connection_id, space_id, session_id, role, result_memory_id, "
+                "permission_epoch, scope_epochs_json "
+                "FROM extraction_tasks WHERE message_id = ?",
+                (eff_src_msg_id,),
+            ).fetchone()
+            if trow is not None:
+                if (
+                    str(trow["status"]) != "completed"
+                    or str(trow["connection_id"]) != str(connection_id)
+                    or str(trow["space_id"]) != str(space_id)
+                    or str(trow["session_id"]) != str(session_id)
+                    or str(trow["role"]) != str(role)
+                    or str(trow["result_memory_id"] or "") != str(memory_id)
+                ):
+                    return (None, "extraction_task_identity_mismatch")
+                if int(trow["permission_epoch"] or 0) != live_epoch:
+                    return (None, "permission_epoch_changed")
+                raw_tse = trow["scope_epochs_json"]
+                if raw_tse is not None and str(raw_tse).strip() != "":
+                    try:
+                        task_se = json.loads(raw_tse)
+                    except Exception:
+                        return (None, "corrupt_scope_epochs_json")
+                    if not isinstance(task_se, dict):
+                        return (None, "corrupt_scope_epochs_json")
+                    if task_se:
+                        for sk, exp_e in task_se.items():
+                            if not require_auto_extract and str(sk).startswith("conn_auto_extract:"):
+                                continue
+                            if isinstance(exp_e, bool):
+                                return (None, "corrupt_scope_epochs_json")
+                            try:
+                                iv_e = int(exp_e)
+                            except Exception:
+                                return (None, "corrupt_scope_epochs_json")
+                            if sk not in live_scopes or int(live_scopes[sk]) != iv_e:
+                                return (None, "permission_epoch_changed")
+            elif expected_source_message_id is not None:
+                return (None, "extraction_task_missing")
+
+        return (row, None)
+
+    def enrich_memory_async_safe(
+        self,
+        *,
+        memory_id: str,
+        space_id: str,
+        connection_id: str,
+        session_id: str,
+        role: str,
+        expected_quote: str,
+        expected_permission_epoch: int,
+        expected_scope_epochs: Optional[Dict[str, int]] = None,
+        expected_source_message_id: Optional[str] = None,
+        expected_msg_version: Optional[int] = None,
+        expected_source_agent: Optional[str] = None,
+        expected_source_channel: Optional[str] = None,
+        expected_turn_key: Optional[str] = None,
+        expected_summary: Optional[str] = None,
+        expected_quote_hash: Optional[str] = None,
+        expected_summary_hash: Optional[str] = None,
+        require_auto_extract: bool = True,
+        keywords: Optional[Sequence[str]] = None,
+        entities: Optional[Sequence[str]] = None,
+        curation_status: Optional[str] = None,
+        vector: Optional[List[float]] = None,
+        vector_model: Optional[str] = None,
+        expected_lease_owner: Optional[str] = None,
+        bge_attempted_ok: bool = False,
+        uie_attempted_ok: bool = False,
+        bge_error_code: Optional[str] = None,
+        uie_error_code: Optional[str] = None,
+        bge_not_ready: bool = False,
+        uie_not_ready: bool = False,
+        backoff_base_seconds: float = 1.0,
+        abort_check: Optional[Callable[[], bool]] = None,
+        result_out: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Atomically attach background-computed vector and/or UIE entities to an existing memory.
+
+        Runs inside ONE BEGIN IMMEDIATE transaction to serialize against concurrent SQLite
+        connections changing authorization, pause, exclusions, leases, or memory state.
+        Preserves boolean return compatibility (True iff memory row updated) while optionally
+        writing structured non-sensitive outcome/reason_code into `result_out`.
+        """
+        def _set_res(outcome: str, reason: Optional[str], wrote: bool) -> bool:
+            if result_out is not None:
+                result_out["outcome"] = outcome
+                result_out["reason_code"] = reason
+                result_out["wrote"] = wrote
+            return wrote
+
+        if abort_check is not None and abort_check():
+            return _set_res("aborted_stop", "worker_stopped", False)
+
+        with self._lock:
+            if self._closed:
+                return _set_res("db_closed", "db_closed", False)
+            if abort_check is not None and abort_check():
+                return _set_res("aborted_stop", "worker_stopped", False)
+            if self.conn.in_transaction:
+                return _set_res("deferred_db_busy", "caller_transaction_active", False)
+            started_tx = False
+            try:
+                self.conn.execute("BEGIN IMMEDIATE")
+                started_tx = True
+            except sqlite3.OperationalError as exc:
+                if self.conn.in_transaction:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                if _is_sqlite_busy_error(exc):
+                    return _set_res("deferred_db_busy", "db_busy", False)
+                return _set_res("failed", "db_error", False)
+
+            def _abort(outcome: str, reason: str) -> bool:
+                if started_tx and self.conn.in_transaction:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                return _set_res(outcome, reason, False)
+
+            try:
+                if abort_check is not None and abort_check():
+                    return _abort("aborted_stop", "worker_stopped")
+
+                now_dt = datetime.now(TZ8)
+                now_ms = now_dt.isoformat(timespec="milliseconds")
+                et_row: Optional[sqlite3.Row] = None
+                if expected_lease_owner is not None:
+                    et_row = self.conn.execute(
+                        "SELECT memory_id, status, lease_owner, lease_until, attempt_count, max_attempts, "
+                        "need_bge, need_uie, bge_done, uie_done, last_reason_code, "
+                        "permission_epoch, scope_epochs_json, expected_quote_hash, expected_summary_hash "
+                        "FROM enrichment_tasks WHERE memory_id = ?",
+                        (memory_id,),
+                    ).fetchone()
+                    if et_row is None:
+                        return _abort("lease_lost", "enrichment_task_missing")
+                    if str(et_row["status"]) == "cancelled":
+                        return _abort("rejected", str(et_row["last_reason_code"] or "cancelled"))
+                    if str(et_row["status"]) != "leased" or str(et_row["lease_owner"] or "") != str(expected_lease_owner):
+                        return _abort("lease_lost", "task_lease_lost")
+                    lu_raw = et_row["lease_until"]
+                    if not lu_raw:
+                        return _abort("lease_lost", "task_lease_expired")
+                    try:
+                        if datetime.fromisoformat(str(lu_raw)) <= now_dt:
+                            return _abort("lease_lost", "task_lease_expired")
+                    except Exception:
+                        return _abort("lease_lost", "task_lease_expired")
+
+                    # Always bind to the ORIGINAL persisted epochs and content hashes from enrichment_tasks
+                    try:
+                        persisted_se = json.loads(et_row["scope_epochs_json"] or "")
+                    except Exception:
+                        tc_c = self.conn.total_changes
+                        self.conn.execute(
+                            "UPDATE enrichment_tasks SET status = 'cancelled', lease_owner = NULL, lease_until = NULL, "
+                            "next_retry_at = NULL, last_reason_code = 'corrupt_scope_epochs_json', updated_at = ? "
+                            "WHERE memory_id = ? AND lease_owner = ?",
+                            (now_ms, memory_id, expected_lease_owner),
+                        )
+                        self.conn.commit()
+                        started_tx = False
+                        self._note_non_memory_commit(tc_c)
+                        return _set_res("rejected", "corrupt_scope_epochs_json", False)
+                    eff_pe = int(et_row["permission_epoch"] or 0)
+                    eff_se = persisted_se
+                    eff_qh = str(et_row["expected_quote_hash"] or "")
+                    eff_sh = str(et_row["expected_summary_hash"] or "")
+                else:
+                    eff_pe = int(expected_permission_epoch or 0)
+                    eff_se = expected_scope_epochs
+                    eff_qh = expected_quote_hash
+                    eff_sh = expected_summary_hash
+
+                row, reject_reason = self._verify_enrichment_auth_and_identity_locked(
+                    memory_id=memory_id,
+                    space_id=space_id,
+                    connection_id=connection_id,
+                    session_id=session_id,
+                    role=role,
+                    expected_permission_epoch=eff_pe,
+                    expected_scope_epochs=eff_se,
+                    expected_quote=expected_quote if expected_lease_owner is None else None,
+                    expected_summary=expected_summary,
+                    expected_quote_hash=eff_qh,
+                    expected_summary_hash=eff_sh,
+                    expected_source_message_id=expected_source_message_id,
+                    expected_msg_version=expected_msg_version,
+                    expected_source_agent=expected_source_agent,
+                    expected_source_channel=expected_source_channel,
+                    expected_turn_key=expected_turn_key,
+                    require_auto_extract=require_auto_extract,
+                    require_all_scope_keys=(expected_lease_owner is not None),
+                )
+                if reject_reason is not None or row is None:
+                    reason_s = str(reject_reason or "unauthorized")[:64]
+                    if et_row is not None and expected_lease_owner is not None:
+                        tc_c = self.conn.total_changes
+                        self.conn.execute(
+                            "UPDATE enrichment_tasks SET status = 'cancelled', lease_owner = NULL, lease_until = NULL, "
+                            "next_retry_at = NULL, last_reason_code = ?, updated_at = ? "
+                            "WHERE memory_id = ? AND lease_owner = ?",
+                            (reason_s, now_ms, memory_id, expected_lease_owner),
+                        )
+                        self.conn.commit()
+                        started_tx = False
+                        self._note_non_memory_commit(tc_c)
+                        return _set_res("rejected", reason_s, False)
+                    return _abort("rejected", reason_s)
+
+                sets: List[str] = []
+                params: List[Any] = []
+                if vector is not None and row["vector_json"] is None:
+                    sets.append("vector_json = ?")
+                    params.append(json.dumps(vector))
+                    sets.append("vector_model = ?")
+                    params.append(vector_model)
+                cur_st = str(row["curation_status"] or "pending_semantic")
+                if cur_st in ("local_auto", "pending_semantic"):
+                    if keywords is not None:
+                        clean_kw = sanitize_semantic_tags(keywords, max_count=8, max_len=40, drop_noise=False)
+                        sets.append("keywords_json = ?")
+                        params.append(json.dumps(clean_kw, ensure_ascii=False))
+                    if entities is not None:
+                        clean_ent = sanitize_semantic_tags(entities, max_count=16, max_len=60, drop_noise=False)
+                        sets.append("entities_json = ?")
+                        params.append(json.dumps(clean_ent, ensure_ascii=False))
+                    if curation_status and curation_status != cur_st:
+                        sets.append("curation_status = ?")
+                        params.append(curation_status)
+
+                if et_row is None:
+                    # Legacy direct call without durable enrichment_tasks lease
+                    if not sets:
+                        return _abort("noop", "noop_already_satisfied")
+                    params.append(memory_id)
+                    tc_before = self.conn.total_changes
+                    cur = self.conn.execute(
+                        f"UPDATE memories SET {', '.join(sets)} "
+                        f"WHERE memory_id = ? AND deleted_at IS NULL AND status NOT IN ('deleted', 'superseded')",
+                        params,
+                    )
+                    if int(cur.rowcount or 0) <= 0:
+                        return _abort("rejected", "memory_deleted_or_superseded")
+                    self.conn.commit()
+                    started_tx = False
+                    self.mark_memories_dirty((str(row["space_id"]),), tc_before=tc_before, memory_ids=(memory_id,))
+                    return _set_res("succeeded", None, True)
+
+                # Durable lease-verified path: apply any successful modality and update enrichment_tasks atomically
+                tc_before = self.conn.total_changes
+                wrote_any = False
+                if sets:
+                    params.append(memory_id)
+                    cur = self.conn.execute(
+                        f"UPDATE memories SET {', '.join(sets)} "
+                        f"WHERE memory_id = ? AND deleted_at IS NULL AND status NOT IN ('deleted', 'superseded')",
+                        params,
+                    )
+                    if int(cur.rowcount or 0) <= 0:
+                        return _abort("rejected", "memory_deleted_or_superseded")
+                    wrote_any = True
+
+                need_bge_i = int(et_row["need_bge"] or 0)
+                need_uie_i = int(et_row["need_uie"] or 0)
+                new_bge_done = int(et_row["bge_done"] or 0)
+                new_uie_done = int(et_row["uie_done"] or 0)
+                if bge_attempted_ok or vector is not None or (need_bge_i and row["vector_json"] is not None):
+                    new_bge_done = 1
+                if uie_attempted_ok or (need_uie_i and cur_st not in ("local_auto", "pending_semantic")):
+                    new_uie_done = 1
+
+                all_done = (not need_bge_i or bool(new_bge_done)) and (not need_uie_i or bool(new_uie_done))
+                err_code = bge_error_code or uie_error_code
+                not_ready_code = (
+                    "bge_not_ready" if (bge_not_ready and need_bge_i and not new_bge_done)
+                    else ("uie_not_ready" if (uie_not_ready and need_uie_i and not new_uie_done) else None)
+                )
+
+                if all_done:
+                    final_reason = None if wrote_any else "noop_already_satisfied"
+                    self.conn.execute(
+                        "UPDATE enrichment_tasks SET bge_done = ?, uie_done = ?, status = 'completed', "
+                        "lease_owner = NULL, lease_until = NULL, next_retry_at = NULL, "
+                        "last_reason_code = ?, updated_at = ? "
+                        "WHERE memory_id = ? AND lease_owner = ?",
+                        (new_bge_done, new_uie_done, final_reason, now_ms, memory_id, expected_lease_owner),
+                    )
+                    outcome = "succeeded" if wrote_any else "noop"
+                    out_reason = final_reason
+                elif err_code:
+                    err_s = str(err_code)[:64]
+                    att = int(et_row["attempt_count"] or 0)
+                    mx = int(et_row["max_attempts"] or 3)
+                    if att >= mx:
+                        self.conn.execute(
+                            "UPDATE enrichment_tasks SET bge_done = ?, uie_done = ?, status = 'failed', "
+                            "lease_owner = NULL, lease_until = NULL, next_retry_at = NULL, "
+                            "last_reason_code = ?, updated_at = ? "
+                            "WHERE memory_id = ? AND lease_owner = ?",
+                            (new_bge_done, new_uie_done, err_s, now_ms, memory_id, expected_lease_owner),
+                        )
+                        outcome = "partial_failed" if wrote_any else "failed"
+                        out_reason = err_s
+                    else:
+                        delay = min(60.0, max(0.0, float(backoff_base_seconds)) * (2 ** max(0, att - 1)))
+                        nxt_ms = (now_dt + timedelta(seconds=delay)).isoformat(timespec="milliseconds")
+                        self.conn.execute(
+                            "UPDATE enrichment_tasks SET bge_done = ?, uie_done = ?, status = 'retry_wait', "
+                            "lease_owner = NULL, lease_until = NULL, next_retry_at = ?, "
+                            "last_reason_code = ?, updated_at = ? "
+                            "WHERE memory_id = ? AND lease_owner = ?",
+                            (new_bge_done, new_uie_done, nxt_ms, err_s, now_ms, memory_id, expected_lease_owner),
+                        )
+                        outcome = "partial_retry" if wrote_any else "retried"
+                        out_reason = err_s
+                else:
+                    # Remaining modality was simply not ready: do NOT consume model retry attempt!
+                    nr_s = str(not_ready_code or "model_not_ready")[:64]
+                    self.conn.execute(
+                        "UPDATE enrichment_tasks SET bge_done = ?, uie_done = ?, "
+                        "attempt_count = CASE WHEN attempt_count > 0 THEN attempt_count - 1 ELSE 0 END, "
+                        "status = 'pending', lease_owner = NULL, lease_until = NULL, next_retry_at = NULL, "
+                        "last_reason_code = ?, updated_at = ? "
+                        "WHERE memory_id = ? AND lease_owner = ?",
+                        (new_bge_done, new_uie_done, nr_s, now_ms, memory_id, expected_lease_owner),
+                    )
+                    outcome = "partial_deferred" if wrote_any else "deferred_not_ready"
+                    out_reason = nr_s
+
+                self.conn.commit()
+                started_tx = False
+                if wrote_any:
+                    self.mark_memories_dirty((str(row["space_id"]),), tc_before=tc_before, memory_ids=(memory_id,))
+                else:
+                    self._note_non_memory_commit(tc_before)
+                return _set_res(outcome, out_reason, wrote_any)
+            except sqlite3.OperationalError as exc:
+                if _is_sqlite_busy_error(exc):
+                    return _abort("deferred_db_busy", "db_busy")
+                return _abort("failed", "db_error")
+            except Exception:
+                _abort("failed", "unexpected_error")
+                raise
 
     def revise_memory(
         self,
@@ -2291,6 +3758,7 @@ class DesktopDB:
                     "UPDATE memories SET valid_to = ?, status = 'superseded' WHERE memory_id = ? AND deleted_at IS NULL",
                     (eff_ts, memory_id),
                 )
+                self._cancel_active_enrichment_tasks_locked("memory_superseded", memory_ids=[memory_id])
                 self.conn.execute(
                     """
                     INSERT INTO memories (
@@ -2676,6 +4144,581 @@ class DesktopDB:
                             pass
                     raise
         return stats
+
+    # --- 2D-R2: Durable lightweight enrichment task queue methods ---
+
+    def get_enrichment_task(self, memory_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            if self._closed:
+                return None
+            r = self.conn.execute("SELECT * FROM enrichment_tasks WHERE memory_id = ?", (memory_id,)).fetchone()
+            if not r:
+                return None
+            d = dict(r)
+            d["require_auto_extract"] = bool(d.get("require_auto_extract", 1))
+            d["need_bge"] = int(d.get("need_bge", 0) or 0)
+            d["need_uie"] = int(d.get("need_uie", 0) or 0)
+            d["bge_done"] = int(d.get("bge_done", 0) or 0)
+            d["uie_done"] = int(d.get("uie_done", 0) or 0)
+            return d
+
+    def get_enrichment_task_stats(self) -> Dict[str, Any]:
+        """Content-free persistent enrichment queue counts and reason codes."""
+        with self._lock:
+            if self._closed:
+                return {"total": 0, "by_status": {}, "pending_due": 0, "active_leases": 0, "expired_leases": 0, "reason_counts": {}}
+            now_ms = now_iso_ms()
+            by_status = {
+                str(r[0]): int(r[1])
+                for r in self.conn.execute("SELECT status, COUNT(*) FROM enrichment_tasks GROUP BY status").fetchall()
+            }
+            pending_due = int(self.conn.execute(
+                "SELECT COUNT(*) FROM enrichment_tasks "
+                "WHERE attempt_count < max_attempts "
+                "AND ((status IN ('pending', 'retry_wait') AND (next_retry_at IS NULL OR next_retry_at <= ?)) "
+                "     OR (status = 'leased' AND (lease_until IS NULL OR lease_until <= ?)))",
+                (now_ms, now_ms),
+            ).fetchone()[0])
+            active_leases = int(self.conn.execute(
+                "SELECT COUNT(*) FROM enrichment_tasks WHERE status = 'leased' AND lease_until IS NOT NULL AND lease_until > ?",
+                (now_ms,),
+            ).fetchone()[0])
+            expired_leases = int(self.conn.execute(
+                "SELECT COUNT(*) FROM enrichment_tasks WHERE status = 'leased' AND (lease_until IS NULL OR lease_until <= ?)",
+                (now_ms,),
+            ).fetchone()[0])
+            reason_counts = {
+                str(r[0]): int(r[1])
+                for r in self.conn.execute(
+                    "SELECT last_reason_code, COUNT(*) FROM enrichment_tasks "
+                    "WHERE last_reason_code IS NOT NULL AND last_reason_code != '' "
+                    "GROUP BY last_reason_code"
+                ).fetchall()
+            }
+            return {
+                "total": sum(by_status.values()),
+                "by_status": by_status,
+                "pending_due": pending_due,
+                "active_leases": active_leases,
+                "expired_leases": expired_leases,
+                "reason_counts": reason_counts,
+            }
+
+    def list_recoverable_enrichment_tasks(self, limit: int = 32, *, include_future_backoff: bool = False) -> List[str]:
+        with self._lock:
+            if self._closed:
+                return []
+            now_ms = now_iso_ms()
+            if include_future_backoff:
+                rows = self.conn.execute(
+                    "SELECT memory_id FROM enrichment_tasks "
+                    "WHERE attempt_count < max_attempts "
+                    "AND (status IN ('pending', 'retry_wait') OR (status = 'leased' AND (lease_until IS NULL OR lease_until <= ?))) "
+                    "ORDER BY created_at ASC LIMIT ?",
+                    (now_ms, int(limit)),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT memory_id FROM enrichment_tasks "
+                    "WHERE attempt_count < max_attempts "
+                    "AND ((status IN ('pending', 'retry_wait') AND (next_retry_at IS NULL OR next_retry_at <= ?)) "
+                    "     OR (status = 'leased' AND (lease_until IS NULL OR lease_until <= ?))) "
+                    "ORDER BY created_at ASC LIMIT ?",
+                    (now_ms, now_ms, int(limit)),
+                ).fetchall()
+            return [str(r[0]) for r in rows]
+
+    def next_enrichment_wake_seconds(
+        self,
+        default_idle: float = 2.0,
+        max_sleep: float = 5.0,
+        *,
+        bge_ready: bool = True,
+        uie_ready: bool = True,
+    ) -> float:
+        """Return seconds until next runnable enrichment task or expired lease without busy polling."""
+        with self._lock:
+            if self._closed:
+                return max_sleep
+            now_dt = datetime.now(TZ8)
+            rows = self.conn.execute(
+                "SELECT status, attempt_count, max_attempts, next_retry_at, lease_until, "
+                "need_bge, need_uie, bge_done, uie_done "
+                "FROM enrichment_tasks WHERE status IN ('pending', 'retry_wait', 'leased')"
+            ).fetchall()
+        if not rows:
+            return default_idle
+        best_sec = max_sleep
+        found_runnable = False
+        for st, att, mx, nxt_s, lease_s, nb, nu, bd, ud in rows:
+            if st == "leased" and int(att or 0) >= int(mx or 3):
+                found_runnable = True
+                target_s = lease_s
+            else:
+                can_bge = bool(nb) and not bool(bd) and bge_ready
+                can_uie = bool(nu) and not bool(ud) and uie_ready
+                already_done = (not bool(nb) or bool(bd)) and (not bool(nu) or bool(ud))
+                if not (can_bge or can_uie or already_done):
+                    continue
+                found_runnable = True
+                if st == "pending":
+                    return 0.05
+                target_s = lease_s if st == "leased" else nxt_s
+            if not target_s:
+                return 0.05
+            try:
+                diff = (datetime.fromisoformat(str(target_s)) - now_dt).total_seconds()
+            except Exception:
+                return 0.05
+            if diff <= 0.0:
+                return 0.05
+            if diff < best_sec:
+                best_sec = diff
+        if not found_runnable:
+            return max(default_idle, min(max_sleep, default_idle))
+        return max(0.05, min(max_sleep, best_sec))
+
+    def claim_enrichment_task(
+        self,
+        memory_id: str,
+        lease_owner: str,
+        *,
+        bge_ready: bool,
+        uie_ready: bool,
+        lease_seconds: float = 30.0,
+        force_immediate: bool = False,
+    ) -> Tuple[str, Optional[str], Optional[Dict[str, Any]]]:
+        """Atomically pre-check permissions/identity/validity, check model readiness, and lease task.
+
+        NEVER reads text for the model before verifying live authorization, original permission
+        epochs, space/session/memory/message/extraction_task identity, and content hashes.
+        Does NOT burn attempt_count when models are not ready or DB is busy.
+        Returns (status_tag, reason_code, claimed_job_dict_or_none).
+        """
+        with self._lock:
+            if self._closed:
+                return ("db_closed", "db_closed", None)
+            if self.conn.in_transaction:
+                return ("deferred_db_busy", "caller_transaction_active", None)
+            started_tx = False
+            try:
+                self.conn.execute("BEGIN IMMEDIATE")
+                started_tx = True
+            except sqlite3.OperationalError as exc:
+                if self.conn.in_transaction:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                if _is_sqlite_busy_error(exc):
+                    return ("deferred_db_busy", "db_busy", None)
+                return ("failed", "db_error", None)
+
+            def _rb(tag: str, reason: Optional[str]) -> Tuple[str, Optional[str], Optional[Dict[str, Any]]]:
+                if started_tx and self.conn.in_transaction:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                return (tag, reason, None)
+
+            try:
+                now_dt = datetime.now(TZ8)
+                now_ms = now_dt.isoformat(timespec="milliseconds")
+                tr = self.conn.execute(
+                    "SELECT * FROM enrichment_tasks WHERE memory_id = ?",
+                    (memory_id,),
+                ).fetchone()
+                if tr is None:
+                    return _rb("missing", "enrichment_task_missing")
+                st = str(tr["status"])
+                if st == "cancelled":
+                    return _rb("rejected", str(tr["last_reason_code"] or "cancelled"))
+                if st in ("completed", "failed"):
+                    return _rb("already_terminal", st)
+
+                att = int(tr["attempt_count"] or 0)
+                mx = int(tr["max_attempts"] or 3)
+                if st == "leased":
+                    lu = tr["lease_until"]
+                    if lu:
+                        try:
+                            if datetime.fromisoformat(str(lu)) > now_dt:
+                                return _rb("lease_conflict", "lease_active")
+                        except Exception:
+                            pass
+                    if att >= mx:
+                        tc_f = self.conn.total_changes
+                        self.conn.execute(
+                            "UPDATE enrichment_tasks SET status = 'failed', lease_owner = NULL, lease_until = NULL, "
+                            "next_retry_at = NULL, last_reason_code = 'lease_expired_max_attempts', updated_at = ? "
+                            "WHERE memory_id = ? AND status = 'leased'",
+                            (now_ms, memory_id),
+                        )
+                        self.conn.commit()
+                        started_tx = False
+                        self._note_non_memory_commit(tc_f)
+                        return ("failed", "lease_expired_max_attempts", None)
+                else:
+                    if att >= mx:
+                        tc_f = self.conn.total_changes
+                        self.conn.execute(
+                            "UPDATE enrichment_tasks SET status = 'failed', lease_owner = NULL, lease_until = NULL, "
+                            "next_retry_at = NULL, last_reason_code = COALESCE(last_reason_code, 'max_attempts_exhausted'), updated_at = ? "
+                            "WHERE memory_id = ?",
+                            (now_ms, memory_id),
+                        )
+                        self.conn.commit()
+                        started_tx = False
+                        self._note_non_memory_commit(tc_f)
+                        return ("failed", "max_attempts_exhausted", None)
+                    if not force_immediate and tr["next_retry_at"]:
+                        try:
+                            if datetime.fromisoformat(str(tr["next_retry_at"])) > now_dt:
+                                return _rb("not_due", "backoff_pending")
+                        except Exception:
+                            pass
+
+                # Fail-closed parse of persisted scope_epochs_json BEFORE reading memory text
+                try:
+                    persisted_se = json.loads(tr["scope_epochs_json"] or "")
+                except Exception:
+                    tc_c = self.conn.total_changes
+                    self.conn.execute(
+                        "UPDATE enrichment_tasks SET status = 'cancelled', lease_owner = NULL, lease_until = NULL, "
+                        "next_retry_at = NULL, last_reason_code = 'corrupt_scope_epochs_json', updated_at = ? "
+                        "WHERE memory_id = ?",
+                        (now_ms, memory_id),
+                    )
+                    self.conn.commit()
+                    started_tx = False
+                    self._note_non_memory_commit(tc_c)
+                    return ("rejected", "corrupt_scope_epochs_json", None)
+
+                space_id = str(tr["space_id"])
+                connection_id = str(tr["connection_id"])
+                session_id = str(tr["session_id"])
+                role = str(tr["role"])
+                req_auto = bool(tr["require_auto_extract"])
+                pe = int(tr["permission_epoch"] or 0)
+                src_msg_id = str(tr["source_message_id"]) if tr["source_message_id"] else None
+                msg_ver = int(tr["msg_version"] or 1)
+                src_agent = str(tr["source_agent"] or "")
+                src_chan = str(tr["source_channel"] or "hook")
+                tk = str(tr["turn_key"]) if tr["turn_key"] is not None else None
+                qh = str(tr["expected_quote_hash"] or "")
+                sh = str(tr["expected_summary_hash"] or "")
+
+                mem_row, reject_reason = self._verify_enrichment_auth_and_identity_locked(
+                    memory_id=memory_id,
+                    space_id=space_id,
+                    connection_id=connection_id,
+                    session_id=session_id,
+                    role=role,
+                    expected_permission_epoch=pe,
+                    expected_scope_epochs=persisted_se,
+                    expected_quote_hash=qh,
+                    expected_summary_hash=sh,
+                    expected_source_message_id=src_msg_id,
+                    expected_msg_version=msg_ver,
+                    expected_source_agent=src_agent or None,
+                    expected_source_channel=src_chan,
+                    expected_turn_key=tk,
+                    require_auto_extract=req_auto,
+                    require_all_scope_keys=True,
+                )
+                if reject_reason is not None or mem_row is None:
+                    reason_s = str(reject_reason or "unauthorized")[:64]
+                    tc_c = self.conn.total_changes
+                    self.conn.execute(
+                        "UPDATE enrichment_tasks SET status = 'cancelled', lease_owner = NULL, lease_until = NULL, "
+                        "next_retry_at = NULL, last_reason_code = ?, updated_at = ? WHERE memory_id = ?",
+                        (reason_s, now_ms, memory_id),
+                    )
+                    self.conn.commit()
+                    started_tx = False
+                    self._note_non_memory_commit(tc_c)
+                    return ("rejected", reason_s, None)
+
+                need_bge = bool(tr["need_bge"]) and not bool(tr["bge_done"])
+                need_uie = bool(tr["need_uie"]) and not bool(tr["uie_done"])
+                cur_st = str(mem_row["curation_status"] or "pending_semantic")
+                eff_need_bge = need_bge and (mem_row["vector_json"] is None)
+                eff_need_uie = need_uie and (cur_st in ("local_auto", "pending_semantic"))
+
+                if not eff_need_bge and not eff_need_uie:
+                    tc_n = self.conn.total_changes
+                    self.conn.execute(
+                        "UPDATE enrichment_tasks SET bge_done = need_bge, uie_done = need_uie, "
+                        "status = 'completed', lease_owner = NULL, lease_until = NULL, next_retry_at = NULL, "
+                        "last_reason_code = 'noop_already_satisfied', updated_at = ? WHERE memory_id = ?",
+                        (now_ms, memory_id),
+                    )
+                    self.conn.commit()
+                    started_tx = False
+                    self._note_non_memory_commit(tc_n)
+                    return ("noop", "noop_already_satisfied", None)
+
+                run_bge = eff_need_bge and bool(bge_ready)
+                run_uie = eff_need_uie and bool(uie_ready)
+                if not run_bge and not run_uie:
+                    nr = "bge_not_ready" if eff_need_bge else "uie_not_ready"
+                    return _rb("deferred_not_ready", nr)
+
+                lease_until = (now_dt + timedelta(seconds=max(0.05, float(lease_seconds)))).isoformat(timespec="milliseconds")
+                tc_l = self.conn.total_changes
+                self.conn.execute(
+                    "UPDATE enrichment_tasks SET status = 'leased', lease_owner = ?, lease_until = ?, "
+                    "attempt_count = attempt_count + 1, updated_at = ? WHERE memory_id = ?",
+                    (lease_owner, lease_until, now_ms, memory_id),
+                )
+                self.conn.commit()
+                started_tx = False
+                self._note_non_memory_commit(tc_l)
+
+                quote_text = str(mem_row["verbatim_quote"] or "")
+                summary_text = str(mem_row["summary"] or "")
+                return (
+                    "claimed",
+                    None,
+                    {
+                        "memory_id": memory_id,
+                        "space_id": space_id,
+                        "connection_id": connection_id,
+                        "session_id": session_id,
+                        "role": role,
+                        "source_agent": src_agent or None,
+                        "source_channel": src_chan,
+                        "source_message_id": src_msg_id,
+                        "msg_version": msg_ver,
+                        "turn_key": tk,
+                        "require_auto_extract": req_auto,
+                        "permission_epoch": pe,
+                        "scope_epochs": dict(persisted_se),
+                        "expected_quote": quote_text,
+                        "expected_summary": summary_text,
+                        "expected_quote_hash": qh,
+                        "expected_summary_hash": sh,
+                        "text": quote_text,
+                        "run_bge": run_bge,
+                        "run_uie": run_uie,
+                        "bge_not_ready": (eff_need_bge and not run_bge),
+                        "uie_not_ready": (eff_need_uie and not run_uie),
+                        "lease_owner": lease_owner,
+                    },
+                )
+            except sqlite3.OperationalError as exc:
+                if _is_sqlite_busy_error(exc):
+                    return _rb("deferred_db_busy", "db_busy")
+                return _rb("failed", "db_error")
+            except Exception:
+                _rb("failed", "unexpected_error")
+                raise
+
+    def release_enrichment_lease_on_stop(self, memory_id: str, lease_owner: str) -> bool:
+        """Cleanly release an owned lease back to pending without burning retry count on stop()."""
+        with self._lock:
+            if self._closed or self.conn.in_transaction:
+                return False
+            try:
+                self.conn.execute("BEGIN IMMEDIATE")
+                tc_before = self.conn.total_changes
+                cur = self.conn.execute(
+                    "UPDATE enrichment_tasks SET status = 'pending', lease_owner = NULL, lease_until = NULL, "
+                    "next_retry_at = NULL, "
+                    "attempt_count = CASE WHEN attempt_count > 0 THEN attempt_count - 1 ELSE 0 END, "
+                    "last_reason_code = 'worker_stopped', updated_at = ? "
+                    "WHERE memory_id = ? AND status = 'leased' AND lease_owner = ?",
+                    (now_iso_ms(), memory_id, lease_owner),
+                )
+                self.conn.commit()
+                self._note_non_memory_commit(tc_before)
+                return int(cur.rowcount or 0) > 0
+            except Exception:
+                if self.conn.in_transaction:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                return False
+
+    def defer_enrichment_lease_db_busy(
+        self,
+        memory_id: str,
+        lease_owner: str,
+        *,
+        backoff_seconds: float = 0.5,
+    ) -> bool:
+        """Return a leased task to retry_wait after db_busy without exhausting model retries."""
+        with self._lock:
+            if self._closed or self.conn.in_transaction:
+                return False
+            try:
+                now_dt = datetime.now(TZ8)
+                now_ms = now_dt.isoformat(timespec="milliseconds")
+                nxt_ms = (now_dt + timedelta(seconds=max(0.0, float(backoff_seconds)))).isoformat(timespec="milliseconds")
+                self.conn.execute("BEGIN IMMEDIATE")
+                tc_before = self.conn.total_changes
+                cur = self.conn.execute(
+                    "UPDATE enrichment_tasks SET status = 'retry_wait', lease_owner = NULL, lease_until = NULL, "
+                    "next_retry_at = ?, "
+                    "attempt_count = CASE WHEN attempt_count > 0 THEN attempt_count - 1 ELSE 0 END, "
+                    "last_reason_code = 'db_busy', updated_at = ? "
+                    "WHERE memory_id = ? AND status = 'leased' AND lease_owner = ?",
+                    (nxt_ms, now_ms, memory_id, lease_owner),
+                )
+                self.conn.commit()
+                self._note_non_memory_commit(tc_before)
+                return int(cur.rowcount or 0) > 0
+            except Exception:
+                if self.conn.in_transaction:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                return False
+
+    def finalize_expired_exhausted_enrichment_leases(self, limit: int = 32) -> Dict[str, int]:
+        """Terminate enrichment tasks stuck in 'leased' past lease_until after reaching max_attempts."""
+        stats = {"scanned": 0, "completed": 0, "failed": 0}
+        with self._lock:
+            if self._closed or self.conn.in_transaction:
+                return stats
+            now_ms = now_iso_ms()
+            rows = self.conn.execute(
+                "SELECT memory_id, lease_owner, need_bge, need_uie, bge_done, uie_done "
+                "FROM enrichment_tasks "
+                "WHERE status = 'leased' AND attempt_count >= max_attempts "
+                "AND (lease_until IS NULL OR lease_until <= ?) "
+                "ORDER BY updated_at ASC LIMIT ?",
+                (now_ms, int(limit)),
+            ).fetchall()
+            for r in rows:
+                stats["scanned"] += 1
+                mid_s = str(r["memory_id"])
+                l_owner = str(r["lease_owner"] or "")
+                try:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                    cur_r = self.conn.execute(
+                        "SELECT status, lease_owner, lease_until, attempt_count, max_attempts, "
+                        "need_bge, need_uie, bge_done, uie_done FROM enrichment_tasks WHERE memory_id = ?",
+                        (mid_s,),
+                    ).fetchone()
+                    if (
+                        cur_r is None
+                        or str(cur_r["status"]) != "leased"
+                        or str(cur_r["lease_owner"] or "") != l_owner
+                        or int(cur_r["attempt_count"] or 0) < int(cur_r["max_attempts"] or 3)
+                    ):
+                        self.conn.rollback()
+                        continue
+                    if cur_r["lease_until"] and str(cur_r["lease_until"]) > now_ms:
+                        self.conn.rollback()
+                        continue
+                    mem_r = self.conn.execute(
+                        "SELECT vector_json, curation_status FROM memories WHERE memory_id = ? AND deleted_at IS NULL AND status NOT IN ('deleted', 'superseded')",
+                        (mid_s,),
+                    ).fetchone()
+                    bge_ok = (not bool(cur_r["need_bge"])) or bool(cur_r["bge_done"]) or (mem_r is not None and mem_r["vector_json"] is not None)
+                    uie_ok = (not bool(cur_r["need_uie"])) or bool(cur_r["uie_done"]) or (mem_r is not None and str(mem_r["curation_status"] or "") not in ("local_auto", "pending_semantic"))
+                    tc_before = self.conn.total_changes
+                    ts_now = now_iso_ms()
+                    if mem_r is not None and bge_ok and uie_ok:
+                        self.conn.execute(
+                            "UPDATE enrichment_tasks SET bge_done = need_bge, uie_done = need_uie, status = 'completed', "
+                            "lease_owner = NULL, lease_until = NULL, next_retry_at = NULL, "
+                            "last_reason_code = 'finalized_existing', updated_at = ? "
+                            "WHERE memory_id = ? AND status = 'leased' AND lease_owner = ?",
+                            (ts_now, mid_s, l_owner),
+                        )
+                        stats["completed"] += 1
+                    else:
+                        self.conn.execute(
+                            "UPDATE enrichment_tasks SET status = 'failed', lease_owner = NULL, lease_until = NULL, "
+                            "next_retry_at = NULL, last_reason_code = 'lease_expired_max_attempts', updated_at = ? "
+                            "WHERE memory_id = ? AND status = 'leased' AND lease_owner = ?",
+                            (ts_now, mid_s, l_owner),
+                        )
+                        stats["failed"] += 1
+                    self.conn.commit()
+                    self._note_non_memory_commit(tc_before)
+                except Exception:
+                    if self.conn.in_transaction:
+                        try:
+                            self.conn.rollback()
+                        except Exception:
+                            pass
+                    break
+        return stats
+
+    def prune_terminal_enrichment_tasks(
+        self,
+        *,
+        max_age_days: int = 7,
+        max_terminal_rows: int = 2000,
+        batch_limit: int = 200,
+    ) -> int:
+        """Bounded cleanup of terminal enrichment_tasks rows (completed/cancelled/failed).
+
+        Never deletes active pending, retry_wait, or leased rows.
+        """
+        with self._lock:
+            if self._closed or self.conn.in_transaction:
+                return 0
+            lim = max(1, int(batch_limit))
+            cutoff = (datetime.now(TZ8) - timedelta(days=max(0, int(max_age_days)))).isoformat(timespec="milliseconds")
+            deleted = 0
+            try:
+                self.conn.execute("BEGIN IMMEDIATE")
+                tc_before = self.conn.total_changes
+                old_ids = [
+                    str(r[0]) for r in self.conn.execute(
+                        "SELECT memory_id FROM enrichment_tasks "
+                        "WHERE status IN ('completed', 'cancelled', 'failed') AND updated_at <= ? "
+                        "ORDER BY updated_at ASC LIMIT ?",
+                        (cutoff, lim),
+                    ).fetchall()
+                ]
+                if old_ids:
+                    ph = ",".join("?" for _ in old_ids)
+                    cur = self.conn.execute(
+                        f"DELETE FROM enrichment_tasks WHERE memory_id IN ({ph}) AND status IN ('completed', 'cancelled', 'failed')",
+                        tuple(old_ids),
+                    )
+                    deleted += int(cur.rowcount or 0)
+                rem_budget = lim - deleted
+                if rem_budget > 0 and max_terminal_rows >= 0:
+                    term_cnt = int(self.conn.execute(
+                        "SELECT COUNT(*) FROM enrichment_tasks WHERE status IN ('completed', 'cancelled', 'failed')"
+                    ).fetchone()[0])
+                    excess = term_cnt - int(max_terminal_rows)
+                    if excess > 0:
+                        drop_n = min(excess, rem_budget)
+                        ex_ids = [
+                            str(r[0]) for r in self.conn.execute(
+                                "SELECT memory_id FROM enrichment_tasks "
+                                "WHERE status IN ('completed', 'cancelled', 'failed') "
+                                "ORDER BY updated_at ASC LIMIT ?",
+                                (drop_n,),
+                            ).fetchall()
+                        ]
+                        if ex_ids:
+                            ph = ",".join("?" for _ in ex_ids)
+                            cur2 = self.conn.execute(
+                                f"DELETE FROM enrichment_tasks WHERE memory_id IN ({ph}) AND status IN ('completed', 'cancelled', 'failed')",
+                                tuple(ex_ids),
+                            )
+                            deleted += int(cur2.rowcount or 0)
+                self.conn.commit()
+                self._note_non_memory_commit(tc_before)
+                return deleted
+            except Exception:
+                if self.conn.in_transaction:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
+                return 0
 
     # --- 2C-B / 2C-D: Conflict tracking & resolution methods ---
 
@@ -3214,14 +5257,18 @@ class DesktopDB:
                     cross_hits = [r for r in eligible_rows if str(r["session_id"] or "") == syn_mcp_sid]
 
             seen_mids = set()
-            out: List[Dict[str, Any]] = []
+            matched_rows: List[sqlite3.Row] = []
             for r in (*same_session_hits, *cross_hits):
                 mid = str(r["memory_id"])
                 if mid in seen_mids:
                     continue
                 seen_mids.add(mid)
-                out.append(self._row_to_memory(self.conn.execute("SELECT * FROM memories WHERE memory_id = ?", (mid,)).fetchone()))
-            return out
+                matched_rows.append(r)
+            return self._batch_hydrate_memories_locked(
+                matched_rows,
+                include_vectors=False,
+                include_deliveries=False,
+            )
 
     def confirm_or_pin_memory(self, memory_id: str, pinned: Optional[bool] = None, confirm: bool = False) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -3233,13 +5280,14 @@ class DesktopDB:
                 self.conn.execute("UPDATE memories SET status = 'active', curation_status = 'user_confirmed' WHERE memory_id = ? AND deleted_at IS NULL", (memory_id,))
             self.conn.commit()
             if row:
-                self.mark_memories_dirty((row["space_id"],), tc_before=tc_before)
+                self.mark_memories_dirty((row["space_id"],), tc_before=tc_before, memory_ids=(memory_id,))
             else:
                 self.mark_memories_dirty()
             return self.get_memory(memory_id)
 
     def _erase_memory(self, memory_id: str, ts: str) -> None:
         self._release_conflicts_for_memory_locked(memory_id, ts, status_label="peer_deleted")
+        self._cancel_active_enrichment_tasks_locked("memory_deleted", memory_ids=[memory_id])
         self.conn.execute("UPDATE memories SET deleted_at = ?, status = 'deleted', summary = '', verbatim_quote = '', keywords_json = '[]', vector_json = NULL, curation_json = NULL WHERE memory_id = ?", (ts, memory_id))
         self.conn.execute("DELETE FROM memory_deliveries WHERE memory_id = ?", (memory_id,))
         self.conn.execute("DELETE FROM curation_sources WHERE memory_id = ?", (memory_id,))
@@ -3397,6 +5445,7 @@ class DesktopDB:
         expected_scope_epochs: Optional[Dict[str, int]] = None,
         candidate_conflict_memory_ids: Optional[Sequence[str]] = None,
         link_evidence_message_id: Optional[str] = None,
+        enrichment_spec: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Atomically re-verify privacy, pause, connection auth/perms, space/session/message
         status & version, optional task lease/permission epoch, and optional target memory
@@ -3472,9 +5521,17 @@ class DesktopDB:
                 if expected_permission_epoch is not None and live_epoch != int(expected_permission_epoch):
                     return _abort("permission_epoch_changed")
 
+                live_scope_epochs = self._get_scope_epochs_locked(
+                    space_id,
+                    session_id,
+                    connection_id,
+                    role,
+                    include_auto_extract=require_auto_extract,
+                )
                 if expected_scope_epochs:
-                    live_scope_epochs = self._get_scope_epochs_locked(space_id, session_id, connection_id, role)
                     for sk, exp_e in expected_scope_epochs.items():
+                        if not require_auto_extract and str(sk).startswith("conn_auto_extract:"):
+                            continue
                         if live_scope_epochs.get(sk, 0) != int(exp_e):
                             return _abort("permission_epoch_changed")
 
@@ -3495,15 +5552,24 @@ class DesktopDB:
                             pass
                     if expected_permission_epoch is not None and int(trow_l["permission_epoch"] or 0) != int(expected_permission_epoch):
                         return _abort("permission_epoch_changed")
-                    if trow_l["scope_epochs_json"]:
+                    if trow_l["scope_epochs_json"] is not None and str(trow_l["scope_epochs_json"]).strip() != "":
                         try:
-                            task_se = json.loads(trow_l["scope_epochs_json"] or "{}")
+                            task_se = json.loads(trow_l["scope_epochs_json"])
                         except Exception:
-                            task_se = {}
+                            return _abort("corrupt_scope_epochs_json")
+                        if not isinstance(task_se, dict):
+                            return _abort("corrupt_scope_epochs_json")
                         if task_se:
-                            live_se = self._get_scope_epochs_locked(space_id, session_id, connection_id, role)
                             for sk, exp_e in task_se.items():
-                                if live_se.get(sk, 0) != int(exp_e):
+                                if not require_auto_extract and str(sk).startswith("conn_auto_extract:"):
+                                    continue
+                                if isinstance(exp_e, bool):
+                                    return _abort("corrupt_scope_epochs_json")
+                                try:
+                                    iv_e = int(exp_e)
+                                except Exception:
+                                    return _abort("corrupt_scope_epochs_json")
+                                if live_scope_epochs.get(sk, 0) != iv_e:
                                     return _abort("permission_epoch_changed")
 
                 crow = self.conn.execute(
@@ -3745,14 +5811,46 @@ class DesktopDB:
                         self._link_conflict_locked(space_id, mid, peer_id, c_reason, prev_status_1=status, prev_status_2=peer_prev_st)
                         conflict_ids_out.append(peer_id)
                     _complete_task_locked(mid, "conflict_created" if conflict_peers else "created", now_iso())
+                    enrichment_task_created = False
+                    if enrichment_spec and (enrichment_spec.get("need_bge") or enrichment_spec.get("need_uie")):
+                        now_ms = now_iso_ms()
+                        self.conn.execute(
+                            """
+                            INSERT OR IGNORE INTO enrichment_tasks (
+                                memory_id, owner_id, space_id, connection_id, session_id, role,
+                                source_agent, source_channel, source_message_id, msg_version, turn_key,
+                                require_auto_extract, expected_quote_hash, expected_summary_hash,
+                                permission_epoch, scope_epochs_json,
+                                need_bge, need_uie, bge_done, uie_done,
+                                status, attempt_count, max_attempts, next_retry_at,
+                                lease_owner, lease_until, last_reason_code, created_at, updated_at
+                            ) VALUES (?, 'local_user', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'pending', 0, ?, NULL, NULL, NULL, NULL, ?, ?)
+                            """,
+                            (
+                                mid, space_id, connection_id, session_id, role,
+                                source_agent, source_channel, source_message_id, int(expected_msg_version), turn_key,
+                                1 if require_auto_extract else 0,
+                                _sha256_text(red_quote), _sha256_text(red_sum),
+                                live_epoch, json.dumps(live_scope_epochs, ensure_ascii=False),
+                                1 if enrichment_spec.get("need_bge") else 0,
+                                1 if enrichment_spec.get("need_uie") else 0,
+                                max(1, int(enrichment_spec.get("max_attempts", 3))),
+                                now_ms, now_ms,
+                            ),
+                        )
+                        enrichment_task_created = True
                     self.conn.commit()
                     started_tx = False
-                    self.mark_memories_dirty((space_id,), tc_before=tc_before)
+                    dirty_ids = [mid, *conflict_ids_out]
+                    self.mark_memories_dirty((space_id,), tc_before=tc_before, memory_ids=dirty_ids)
                     return {
                         "committed": True,
                         "reason": None,
-                        "memory": self.get_memory(mid),
+                        "memory": self.get_memory(mid, include_vectors=False),
                         "conflict_memory_ids": conflict_ids_out,
+                        "permission_epoch": live_epoch,
+                        "scope_epochs": dict(live_scope_epochs),
+                        "enrichment_task_created": enrichment_task_created,
                     }
 
                 if mode == "update_metadata":
@@ -3896,8 +5994,8 @@ class DesktopDB:
                     _complete_task_locked(target_memory_id, "updated", now_iso())
                     self.conn.commit()
                     started_tx = False
-                    self.mark_memories_dirty((space_id,), tc_before=tc_before)
-                    return {"committed": True, "reason": None, "memory": self.get_memory(target_memory_id)}
+                    self.mark_memories_dirty((space_id,), tc_before=tc_before, memory_ids=(target_memory_id,))
+                    return {"committed": True, "reason": None, "memory": self.get_memory(target_memory_id, include_vectors=False)}
 
                 return _abort("invalid_commit_mode")
             except sqlite3.OperationalError as exc:
@@ -4898,7 +6996,7 @@ class DesktopDB:
     def export_snapshot(self, include_messages: bool = True) -> Dict[str, Any]:
         with self._lock:
             mems = []
-            for m in self.list_memories(include_superseded=True):
+            for m in self.list_memories(include_superseded=True, include_vectors=False):
                 m.pop("_vector", None)
                 mems.append(m)
             msgs = [dict(r) for r in self.conn.execute("SELECT * FROM messages WHERE deleted_at IS NULL ORDER BY recorded_at ASC").fetchall()] if include_messages else []
@@ -5182,6 +7280,16 @@ class DesktopDB:
         d["advance_goals"] = bool(d.get("advance_goals", 0))
         d["interval_minutes"] = int(d.get("interval_minutes") or 180)
         d["run_count"] = int(d.get("run_count") or 0)
+        d["mission_id"] = str(d.get("mission_id") or "")
+        d["step_key"] = str(d.get("step_key") or "")
+        d["schedule_kind"] = str(d.get("schedule_kind") or "manual")
+        d["retry_count"] = int(d.get("retry_count") or 0)
+        d["max_retries"] = int(d.get("max_retries") or 6)
+        raw_meta = d.pop("wakeup_meta_json", "{}")
+        try:
+            d["wakeup_meta"] = json.loads(raw_meta) if raw_meta else {}
+        except Exception:
+            d["wakeup_meta"] = {}
         return d
 
     def list_group_schedules(self, group_id: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -5217,17 +7325,25 @@ class DesktopDB:
         enabled: bool = True,
         advance_goals: bool = False,
         next_run_at: str = "",
+        mission_id: str = "",
+        step_key: str = "",
+        schedule_kind: str = "manual",
+        retry_count: int = 0,
+        max_retries: int = 6,
+        wakeup_meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         ts = now_iso()
         sid = new_id("gsched")
+        wmeta_json = json.dumps(wakeup_meta or {}, ensure_ascii=False)
         with self._lock:
             self.conn.execute(
                 """INSERT INTO group_schedules (
                     schedule_id, group_id, title, prompt, target_member_id,
                     schedule_type, daily_time, interval_minutes, enabled, advance_goals,
                     next_run_at, last_run_at, last_status, last_error, run_count,
+                    mission_id, step_key, schedule_kind, retry_count, max_retries, wakeup_meta_json,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 0, ?, ?)""",
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 0, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     sid,
                     group_id,
@@ -5240,6 +7356,12 @@ class DesktopDB:
                     1 if enabled else 0,
                     1 if advance_goals else 0,
                     next_run_at,
+                    (mission_id or "").strip(),
+                    (step_key or "").strip(),
+                    (schedule_kind or "manual").strip(),
+                    int(retry_count),
+                    max(1, int(max_retries or 6)),
+                    wmeta_json,
                     ts,
                     ts,
                 ),
@@ -5266,15 +7388,25 @@ class DesktopDB:
             "last_status",
             "last_error",
             "run_count",
+            "mission_id",
+            "step_key",
+            "schedule_kind",
+            "retry_count",
+            "max_retries",
+            "wakeup_meta",
+            "wakeup_meta_json",
         }
         sets: List[str] = []
         vals: List[Any] = []
         for k, v in patch.items():
             if k not in allowed:
                 continue
-            if k in ("enabled", "advance_goals"):
+            if k == "wakeup_meta":
+                k = "wakeup_meta_json"
+                v = json.dumps(v or {}, ensure_ascii=False)
+            elif k in ("enabled", "advance_goals"):
                 v = 1 if bool(v) else 0
-            elif k in ("interval_minutes", "run_count"):
+            elif k in ("interval_minutes", "run_count", "retry_count", "max_retries"):
                 v = int(v)
             sets.append(f"{k} = ?")
             vals.append(v)
@@ -5297,11 +7429,787 @@ class DesktopDB:
             ).fetchone()
             return self._row_to_group_schedule(r) if r else None
 
+    def upsert_quota_wakeup_schedule(
+        self,
+        *,
+        group_id: str,
+        mission_id: str,
+        step_key: str,
+        title: str,
+        prompt: str,
+        next_run_at: str,
+        daily_time: str = "09:00",
+        target_member_id: str = "",
+        advance_goals: bool = False,
+        retry_count: int = 0,
+        max_retries: int = 6,
+        wakeup_meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Deduplicate quota auto-wakeup strictly by `(group_id, mission_id, step_key)` while preserving retry_count."""
+        ts = now_iso()
+        mid = str(mission_id or "").strip()
+        skey = str(step_key or "").strip() or "default"
+        wmeta_json = json.dumps(wakeup_meta or {}, ensure_ascii=False)
+        rc_val = max(0, int(retry_count or 0))
+        mr_val = max(1, int(max_retries or 6))
+        with self._lock:
+            existing = None
+            if mid:
+                existing = self.conn.execute(
+                    """SELECT * FROM group_schedules
+                       WHERE group_id = ? AND mission_id = ? AND step_key = ? AND schedule_kind = 'quota_wakeup'
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (group_id, mid, skey),
+                ).fetchone()
+            if existing:
+                sid = existing["schedule_id"]
+                eff_rc = max(rc_val, int(existing["retry_count"] or 0))
+                self.conn.execute(
+                    """UPDATE group_schedules
+                       SET title = ?, prompt = ?, target_member_id = ?, schedule_type = 'once',
+                           daily_time = ?, enabled = 1, advance_goals = ?, next_run_at = ?,
+                           last_status = 'waiting_quota', last_error = '', retry_count = ?, max_retries = ?,
+                           wakeup_meta_json = ?, updated_at = ?
+                       WHERE schedule_id = ?""",
+                    (
+                        title.strip() or "额度恢复唤醒",
+                        prompt.strip(),
+                        (target_member_id or "").strip(),
+                        daily_time,
+                        1 if advance_goals else 0,
+                        next_run_at,
+                        eff_rc,
+                        mr_val,
+                        wmeta_json,
+                        ts,
+                        sid,
+                    ),
+                )
+                self.conn.commit()
+                r = self.conn.execute("SELECT * FROM group_schedules WHERE schedule_id = ?", (sid,)).fetchone()
+                return self._row_to_group_schedule(r) if r else {}
+        return self.create_group_schedule(
+            group_id=group_id,
+            title=title,
+            prompt=prompt,
+            schedule_type="once",
+            daily_time=daily_time,
+            interval_minutes=60,
+            target_member_id=target_member_id,
+            enabled=True,
+            advance_goals=advance_goals,
+            next_run_at=next_run_at,
+            mission_id=mid,
+            step_key=skey,
+            schedule_kind="quota_wakeup",
+            retry_count=rc_val,
+            max_retries=mr_val,
+            wakeup_meta=wakeup_meta,
+        )
+
+    def claim_quota_wakeup_schedule(
+        self,
+        *,
+        schedule_id: str,
+        group_id: str,
+        mission_id: str,
+        now_iso_str: str,
+        expected_next_run_at: str = "",
+        increment_retry: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically verify & claim a due quota_wakeup schedule in BEGIN IMMEDIATE.
+
+        Prevents TOCTOU races where schedule is deleted/disabled or mission is cancelled/paused_budget
+        while a slow quota probe is in flight, or two concurrent pollers fire the same schedule twice.
+        """
+        ts = now_iso()
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                srow = self.conn.execute(
+                    "SELECT * FROM group_schedules WHERE schedule_id = ? AND group_id = ?",
+                    (schedule_id, group_id),
+                ).fetchone()
+                if not srow or not int(srow["enabled"] or 0):
+                    self.conn.execute("ROLLBACK")
+                    return None
+                if str(srow["schedule_kind"] or "") != "quota_wakeup":
+                    self.conn.execute("ROLLBACK")
+                    return None
+                if str(srow["mission_id"] or "") != mission_id:
+                    self.conn.execute("ROLLBACK")
+                    return None
+                if expected_next_run_at and str(srow["next_run_at"] or "") != expected_next_run_at:
+                    self.conn.execute("ROLLBACK")
+                    return None
+                mrow = self.conn.execute(
+                    "SELECT status, max_calls, calls_used, wakeup_retries_used, wakeup_max_retries, checkpoint_json "
+                    "FROM group_missions WHERE mission_id = ? AND group_id = ?",
+                    (mission_id, group_id),
+                ).fetchone()
+                if not mrow or str(mrow["status"] or "") != "paused_quota":
+                    self.conn.execute("ROLLBACK")
+                    return None
+                mc = mrow["max_calls"]
+                if mc is not None and int(mrow["calls_used"] or 0) >= int(mc):
+                    self.conn.execute("ROLLBACK")
+                    return None
+
+                cur_rc = max(int(srow["retry_count"] or 0), int(mrow["wakeup_retries_used"] or 0))
+                max_r = max(1, int(srow["max_retries"] or mrow["wakeup_max_retries"] or 6))
+                if cur_rc >= max_r:
+                    self.conn.execute(
+                        "UPDATE group_schedules SET enabled = 0, next_run_at = '', last_status = 'retries_exhausted', updated_at = ? WHERE schedule_id = ?",
+                        (ts, schedule_id),
+                    )
+                    self.conn.execute("COMMIT")
+                    return None
+
+                new_rc = cur_rc + (1 if increment_retry else 0)
+                skey = str(srow["step_key"] or "default")
+                try:
+                    cp = json.loads(mrow["checkpoint_json"] or "{}")
+                    if not isinstance(cp, dict):
+                        cp = {}
+                except Exception:
+                    cp = {}
+                step_retries = dict(cp.get("wakeup_step_retries") or {})
+                step_retries[skey] = max(int(step_retries.get(skey) or 0), new_rc)
+                cp["wakeup_step_retries"] = step_retries
+
+                self.conn.execute(
+                    """UPDATE group_schedules
+                       SET enabled = 0, next_run_at = '', last_run_at = ?, last_status = 'ok', last_error = '',
+                           retry_count = ?, run_count = run_count + 1, updated_at = ?
+                       WHERE schedule_id = ?""",
+                    (now_iso_str, new_rc, ts, schedule_id),
+                )
+                self.conn.execute(
+                    """UPDATE group_missions
+                       SET wakeup_retries_used = ?, checkpoint_json = ?, updated_at = ?
+                       WHERE mission_id = ?""",
+                    (new_rc, json.dumps(cp, ensure_ascii=False), ts, mission_id),
+                )
+                self.conn.execute("COMMIT")
+                s_after = self.conn.execute("SELECT * FROM group_schedules WHERE schedule_id = ?", (schedule_id,)).fetchone()
+                return self._row_to_group_schedule(s_after) if s_after else None
+            except Exception:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+    def activate_queued_mission(self, group_id: str, mission_id: str) -> Optional[Dict[str, Any]]:
+        """Atomically transition a `queued` mission of `group_id` to `running`; returns None if cancelled/invalid."""
+        ts = now_iso()
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.execute(
+                    """UPDATE group_missions
+                       SET status = 'running', updated_at = ?
+                       WHERE mission_id = ? AND group_id = ? AND status = 'queued'""",
+                    (ts, mission_id, group_id),
+                )
+                self.conn.execute("COMMIT")
+                if cur.rowcount == 0:
+                    return None
+                row = self.conn.execute("SELECT * FROM group_missions WHERE mission_id = ?", (mission_id,)).fetchone()
+                return self._row_to_group_mission(row) if row else None
+            except Exception:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+    def cancel_queued_missions_for_group(
+        self,
+        group_id: str,
+        reason: str = "用户已清空待发送队列",
+        exclude_mission_ids: Optional[List[str]] = None,
+    ) -> int:
+        """Atomically cancel all `queued` missions in `group_id` (optionally excluding active in-memory ones)."""
+        ts = now_iso()
+        excl = [str(x) for x in (exclude_mission_ids or []) if str(x)]
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                if excl:
+                    placeholders = ",".join("?" for _ in excl)
+                    cur = self.conn.execute(
+                        f"""UPDATE group_missions
+                            SET status = 'cancelled', pause_kind = 'cancelled', pause_reason = ?,
+                                calls_reserved = 0, updated_at = ?
+                            WHERE group_id = ? AND status = 'queued' AND mission_id NOT IN ({placeholders})""",
+                        (reason, ts, group_id, *excl),
+                    )
+                else:
+                    cur = self.conn.execute(
+                        """UPDATE group_missions
+                           SET status = 'cancelled', pause_kind = 'cancelled', pause_reason = ?,
+                               calls_reserved = 0, updated_at = ?
+                           WHERE group_id = ? AND status = 'queued'""",
+                        (reason, ts, group_id),
+                    )
+                self.conn.execute("COMMIT")
+                return int(cur.rowcount or 0)
+            except Exception:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+    def invalidate_quota_wakeups(
+        self,
+        *,
+        group_id: str = "",
+        mission_id: str = "",
+        reason: str = "invalidated",
+    ) -> int:
+        """Disable pending quota_wakeup schedules for a mission or entire group."""
+        conds = ["schedule_kind = 'quota_wakeup'", "enabled = 1"]
+        params: List[Any] = []
+        if group_id:
+            conds.append("group_id = ?")
+            params.append(group_id)
+        if mission_id:
+            conds.append("mission_id = ?")
+            params.append(mission_id)
+        if not params:
+            return 0
+        ts = now_iso()
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE group_schedules SET enabled = 0, next_run_at = '', last_status = ?, updated_at = ? WHERE {' AND '.join(conds)}",
+                (reason, ts, *params),
+            )
+            self.conn.commit()
+            return int(cur.rowcount or 0)
+
     def delete_group_schedule(self, schedule_id: str) -> bool:
         with self._lock:
             cur = self.conn.execute("DELETE FROM group_schedules WHERE schedule_id = ?", (schedule_id,))
             self.conn.commit()
             return cur.rowcount > 0
+
+    # ---- Multi-Agent Group Persistent Missions (Task Identity, Budget & Checkpoints) ----
+
+    def _row_to_group_mission(self, r: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(r)
+        for jcol, out_key, default_val in (
+            ("attachments_json", "attachments", []),
+            ("difficulty_json", "difficulty", {}),
+            ("budget_spec_json", "budget_spec", {"enabled": False, "max_calls": None, "window_budgets": []}),
+            ("budget_state_json", "budget_state", {"windows": {}, "topup_history": []}),
+            ("checkpoint_json", "checkpoint", {}),
+        ):
+            raw = d.pop(jcol, "")
+            try:
+                parsed = json.loads(raw) if raw else default_val
+                d[out_key] = parsed if isinstance(parsed, type(default_val)) else default_val
+            except Exception:
+                d[out_key] = default_val
+        d["council_rounds"] = int(d.get("council_rounds") or 2)
+        d["max_steps"] = int(d.get("max_steps") or 5)
+        d["budget_minutes"] = int(d.get("budget_minutes") or 40)
+        d["max_calls"] = int(d["max_calls"]) if d.get("max_calls") is not None else None
+        d["calls_used"] = int(d.get("calls_used") or 0)
+        d["calls_reserved"] = int(d.get("calls_reserved") or 0)
+        d["wakeup_retries_used"] = int(d.get("wakeup_retries_used") or 0)
+        d["wakeup_max_retries"] = int(d.get("wakeup_max_retries") or 6)
+        return d
+
+    def create_group_mission(
+        self,
+        *,
+        group_id: str,
+        user_prompt: str,
+        source_message_id: str = "",
+        mode: str = "dev",
+        target_member_id: str = "",
+        attachments: Optional[List[Dict[str, Any]]] = None,
+        council_rounds: int = 2,
+        max_steps: int = 5,
+        budget_minutes: int = 40,
+        effort_mode: str = "follow_group",
+        manual_effort: str = "",
+        difficulty: Optional[Dict[str, Any]] = None,
+        budget_spec: Optional[Dict[str, Any]] = None,
+        budget_state: Optional[Dict[str, Any]] = None,
+        wakeup_max_retries: int = 6,
+        status: str = "running",
+        mission_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        ts = now_iso()
+        mid = (mission_id or "").strip() or new_id("gmis")
+        bspec = budget_spec if isinstance(budget_spec, dict) else {"enabled": False, "max_calls": None, "window_budgets": []}
+        bstate = budget_state if isinstance(budget_state, dict) else {"windows": {}, "topup_history": []}
+        max_calls = bspec.get("max_calls")
+        max_calls_val = int(max_calls) if max_calls is not None else None
+        with self._lock:
+            self.conn.execute(
+                """INSERT INTO group_missions (
+                    mission_id, group_id, source_message_id, mode, target_member_id,
+                    user_prompt, attachments_json, council_rounds, max_steps, budget_minutes,
+                    effort_mode, manual_effort, difficulty_json,
+                    budget_spec_json, budget_state_json, max_calls, calls_used, calls_reserved,
+                    status, pause_kind, pause_reason, checkpoint_json,
+                    wakeup_schedule_id, wakeup_retries_used, wakeup_max_retries,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', '', '{}', '', 0, ?, ?, ?)""",
+                (
+                    mid,
+                    group_id,
+                    (source_message_id or "").strip(),
+                    (mode or "dev").strip(),
+                    (target_member_id or "").strip(),
+                    str(user_prompt or ""),
+                    json.dumps(attachments or [], ensure_ascii=False),
+                    int(council_rounds or 2),
+                    int(max_steps or 5),
+                    int(budget_minutes or 40),
+                    (effort_mode or "follow_group").strip(),
+                    (manual_effort or "").strip(),
+                    json.dumps(difficulty or {}, ensure_ascii=False),
+                    json.dumps(bspec, ensure_ascii=False),
+                    json.dumps(bstate, ensure_ascii=False),
+                    max_calls_val,
+                    status,
+                    max(1, int(wakeup_max_retries or 6)),
+                    ts,
+                    ts,
+                ),
+            )
+            self.conn.commit()
+            r = self.conn.execute("SELECT * FROM group_missions WHERE mission_id = ?", (mid,)).fetchone()
+            return self._row_to_group_mission(r) if r else {}
+
+    def get_group_mission(self, mission_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            r = self.conn.execute(
+                "SELECT * FROM group_missions WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            return self._row_to_group_mission(r) if r else None
+
+    def list_group_missions(self, group_id: str, limit: int = 30) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM group_missions WHERE group_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (group_id, max(1, int(limit))),
+            ).fetchall()
+            return [self._row_to_group_mission(r) for r in rows]
+
+    def list_group_missions_for_detail(self, group_id: str, recent_limit: int = 25) -> List[Dict[str, Any]]:
+        """Return recent missions PLUS ALL actionable pending/paused missions regardless of age.
+
+        Keeps polling lightweight by returning a compact prompt preview instead of unbounded
+        multi-kilobyte prompt/checkpoint payloads (full prompt & checkpoint stay intact in DB).
+        """
+        actionable_statuses = (
+            "running",
+            "queued",
+            "paused_budget",
+            "paused_untrackable",
+            "paused_quota",
+            "paused_ready",
+            "paused_blocked",
+        )
+        placeholders = ",".join("?" for _ in actionable_statuses)
+        with self._lock:
+            recent_rows = self.conn.execute(
+                "SELECT * FROM group_missions WHERE group_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (group_id, max(1, int(recent_limit))),
+            ).fetchall()
+            actionable_rows = self.conn.execute(
+                f"SELECT * FROM group_missions WHERE group_id = ? AND status IN ({placeholders}) "
+                f"ORDER BY updated_at DESC, rowid DESC",
+                (group_id, *actionable_statuses),
+            ).fetchall()
+        merged: List[Dict[str, Any]] = []
+        seen: set[str] = set()
+        for r in (*recent_rows, *actionable_rows):
+            mid = str(r["mission_id"])
+            if mid in seen:
+                continue
+            seen.add(mid)
+            m = self._row_to_group_mission(r)
+            full_p = str(m.get("user_prompt") or "")
+            m["prompt_preview"] = (full_p[:160] + "…") if len(full_p) > 160 else full_p
+            if len(full_p) > 240:
+                m["user_prompt"] = full_p[:240] + "…"
+            # Keep compact checkpoint summary only (no multi-KB subtask/followup dumps on every poll)
+            cp = m.get("checkpoint") or {}
+            m["checkpoint"] = {
+                "kind": cp.get("kind", ""),
+                "stage": cp.get("stage", ""),
+                "round_index": cp.get("round_index"),
+                "pending_followup_count": len(cp.get("pending_followups") or []),
+            }
+            merged.append(m)
+        merged.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+        return merged
+
+    def reconcile_orphaned_queued_missions_on_startup(self) -> int:
+        """Convert DB rows left in `queued` or stale `running` from a prior process exit to `paused_ready`."""
+        ts = now_iso()
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.execute(
+                    """UPDATE group_missions
+                       SET status = 'paused_ready', pause_kind = 'restart_interrupted',
+                           pause_reason = '应用重启导致待发送队列中断，请确认后手动继续或取消。',
+                           calls_reserved = 0, updated_at = ?
+                       WHERE status = 'queued'""",
+                    (ts,),
+                )
+                self.conn.execute("COMMIT")
+                return int(cur.rowcount or 0)
+            except Exception:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+    def update_group_mission(self, mission_id: str, patch: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        allowed_direct = {
+            "source_message_id",
+            "mode",
+            "target_member_id",
+            "user_prompt",
+            "council_rounds",
+            "max_steps",
+            "budget_minutes",
+            "effort_mode",
+            "manual_effort",
+            "max_calls",
+            "calls_used",
+            "calls_reserved",
+            "status",
+            "pause_kind",
+            "pause_reason",
+            "wakeup_schedule_id",
+            "wakeup_retries_used",
+            "wakeup_max_retries",
+        }
+        json_map = {
+            "attachments": "attachments_json",
+            "difficulty": "difficulty_json",
+            "budget_spec": "budget_spec_json",
+            "budget_state": "budget_state_json",
+            "checkpoint": "checkpoint_json",
+        }
+        sets: List[str] = []
+        vals: List[Any] = []
+        for k, v in patch.items():
+            if k in json_map:
+                sets.append(f"{json_map[k]} = ?")
+                vals.append(json.dumps(v, ensure_ascii=False))
+            elif k in allowed_direct:
+                sets.append(f"{k} = ?")
+                vals.append(v)
+        if not sets:
+            return self.get_group_mission(mission_id)
+        sets.append("updated_at = ?")
+        vals.append(now_iso())
+        vals.append(mission_id)
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE group_missions SET {', '.join(sets)} WHERE mission_id = ?",
+                tuple(vals),
+            )
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return None
+            r = self.conn.execute("SELECT * FROM group_missions WHERE mission_id = ?", (mission_id,)).fetchone()
+            return self._row_to_group_mission(r) if r else None
+
+    def reserve_mission_call(self, mission_id: str) -> Dict[str, Any]:
+        """Atomically reserve 1 invocation slot inside BEGIN IMMEDIATE to prevent parallel overspend."""
+        ts = now_iso()
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                r = self.conn.execute(
+                    "SELECT status, max_calls, calls_used, calls_reserved, pause_reason FROM group_missions WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchone()
+                if not r:
+                    self.conn.execute("ROLLBACK")
+                    return {"ok": False, "reason": "mission_not_found", "message": "任务记录不存在。"}
+                status = str(r["status"] or "")
+                max_calls = r["max_calls"]
+                used = int(r["calls_used"] or 0)
+                reserved = int(r["calls_reserved"] or 0)
+                if status in ("paused_budget", "paused_untrackable", "cancelled", "completed"):
+                    self.conn.execute("ROLLBACK")
+                    return {
+                        "ok": False,
+                        "reason": "task_budget_exhausted" if status == "paused_budget" else status,
+                        "message": str(r["pause_reason"] or f"任务当前状态为 {status}，禁止继续发起调用。"),
+                        "calls_used": used,
+                        "calls_reserved": reserved,
+                        "max_calls": max_calls,
+                    }
+                if max_calls is not None and (used + reserved) >= int(max_calls):
+                    msg = f"用户设定的任务调用次数上限已耗尽（已用 {used} / 预留 {reserved} / 上限 {int(max_calls)} 次），已暂停。"
+                    self.conn.execute(
+                        """UPDATE group_missions
+                           SET status = 'paused_budget', pause_kind = 'budget_calls', pause_reason = ?, updated_at = ?
+                           WHERE mission_id = ?""",
+                        (msg, ts, mission_id),
+                    )
+                    self.conn.execute(
+                        """UPDATE group_schedules
+                           SET enabled = 0, next_run_at = '', last_status = 'paused_budget', updated_at = ?
+                           WHERE mission_id = ? AND schedule_kind = 'quota_wakeup' AND enabled = 1""",
+                        (ts, mission_id),
+                    )
+                    self.conn.execute("COMMIT")
+                    return {
+                        "ok": False,
+                        "reason": "task_budget_exhausted",
+                        "message": msg,
+                        "calls_used": used,
+                        "calls_reserved": reserved,
+                        "max_calls": int(max_calls),
+                    }
+                self.conn.execute(
+                    "UPDATE group_missions SET calls_reserved = calls_reserved + 1, updated_at = ? WHERE mission_id = ?",
+                    (ts, mission_id),
+                )
+                self.conn.execute("COMMIT")
+                return {
+                    "ok": True,
+                    "reason": "reserved",
+                    "calls_used": used,
+                    "calls_reserved": reserved + 1,
+                    "max_calls": int(max_calls) if max_calls is not None else None,
+                }
+            except Exception:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+    def settle_mission_call(
+        self,
+        mission_id: str,
+        *,
+        launched: bool,
+        budget_state: Optional[Dict[str, Any]] = None,
+        pause_kind: str = "",
+        pause_reason: str = "",
+        apply_pause: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically settle a reserved invocation slot (`launched=False` refunds; `launched=True` counts).
+
+        When `apply_pause=False`, persists actual `budget_state` & `calls_used` WITHOUT immediately
+        marking the mission `paused_budget` so the orchestrator can mark it `completed` if the call
+        was the final step with no remaining work.
+        """
+        ts = now_iso()
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                r = self.conn.execute(
+                    "SELECT status, calls_used, calls_reserved, max_calls FROM group_missions WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchone()
+                if not r:
+                    self.conn.execute("ROLLBACK")
+                    return None
+                used = int(r["calls_used"] or 0)
+                reserved = max(0, int(r["calls_reserved"] or 0) - 1)
+                if launched:
+                    used += 1
+                sets = ["calls_used = ?", "calls_reserved = ?", "updated_at = ?"]
+                vals: List[Any] = [used, reserved, ts]
+                if budget_state is not None:
+                    sets.append("budget_state_json = ?")
+                    vals.append(json.dumps(budget_state, ensure_ascii=False))
+                if apply_pause and pause_kind in ("paused_budget", "paused_untrackable"):
+                    sets.append("status = ?")
+                    vals.append(pause_kind)
+                    sets.append("pause_kind = ?")
+                    vals.append("budget_window" if pause_kind == "paused_budget" else "untrackable_quota")
+                    sets.append("pause_reason = ?")
+                    vals.append(pause_reason)
+                    self.conn.execute(
+                        """UPDATE group_schedules
+                           SET enabled = 0, next_run_at = '', last_status = ?, updated_at = ?
+                           WHERE mission_id = ? AND schedule_kind = 'quota_wakeup' AND enabled = 1""",
+                        (pause_kind, ts, mission_id),
+                    )
+                vals.append(mission_id)
+                self.conn.execute(
+                    f"UPDATE group_missions SET {', '.join(sets)} WHERE mission_id = ?",
+                    tuple(vals),
+                )
+                self.conn.execute("COMMIT")
+                row = self.conn.execute("SELECT * FROM group_missions WHERE mission_id = ?", (mission_id,)).fetchone()
+                return self._row_to_group_mission(row) if row else None
+            except Exception:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+    def topup_group_mission(
+        self,
+        mission_id: str,
+        *,
+        add_calls: int = 0,
+        add_window_pct: Optional[Dict[str, float]] = None,
+        rebase_windows: bool = False,
+        note: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically add budget calls / percentage points (manual user action) and unlock paused mission."""
+        ts = now_iso()
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                r = self.conn.execute("SELECT * FROM group_missions WHERE mission_id = ?", (mission_id,)).fetchone()
+                if not r:
+                    self.conn.execute("ROLLBACK")
+                    return None
+                m = self._row_to_group_mission(r)
+                if m["status"] in ("cancelled", "completed"):
+                    self.conn.execute("ROLLBACK")
+                    return m
+                bspec = dict(m.get("budget_spec") or {"enabled": False, "max_calls": None, "window_budgets": []})
+                bstate = dict(m.get("budget_state") or {"windows": {}, "topup_history": []})
+                windows = {k: dict(v) for k, v in (bstate.get("windows") or {}).items()}
+                topup_hist = list(bstate.get("topup_history") or [])
+
+                max_calls = m.get("max_calls")
+                ac = max(0, int(add_calls or 0))
+                if ac > 0:
+                    base_calls = int(max_calls) if max_calls is not None else int(m.get("calls_used") or 0)
+                    max_calls = min(10000, base_calls + ac)
+                    bspec["max_calls"] = max_calls
+                    bspec["enabled"] = True
+
+                applied_win: Dict[str, float] = {}
+                if isinstance(add_window_pct, dict):
+                    wb_list = list(bspec.get("window_budgets") or [])
+                    for bkey, raw_add in add_window_pct.items():
+                        try:
+                            delta = float(raw_add)
+                        except Exception:
+                            continue
+                        if delta <= 0:
+                            continue
+                        for wb in wb_list:
+                            if wb.get("budget_key") == bkey:
+                                wb["max_pct_points"] = round(min(1000.0, float(wb.get("max_pct_points") or 0.0) + delta), 3)
+                                applied_win[bkey] = delta
+                        if bkey in windows:
+                            w = windows[bkey]
+                            w["max_pct_points"] = round(min(1000.0, float(w.get("max_pct_points") or 0.0) + delta), 3)
+                            w["status"] = "ok"
+                            w["status_reason"] = ""
+                    bspec["window_budgets"] = wb_list
+                    if applied_win:
+                        bspec["enabled"] = True
+
+                if rebase_windows:
+                    # Preserve previously consumed points in `carried_used_pct_points`, clear baseline so next probe rebases cleanly
+                    for bkey, w in windows.items():
+                        w["carried_used_pct_points"] = float(w.get("used_pct_points") or 0.0)
+                        w["baseline_remaining_pct"] = None
+                        w["baseline_reset_ts"] = None
+                        w["last_remaining_pct"] = None
+                        if float(w.get("used_pct_points") or 0.0) < float(w.get("max_pct_points") or 0.0):
+                            w["status"] = "pending"
+                            w["status_reason"] = ""
+
+                topup_hist.append({
+                    "at": ts,
+                    "add_calls": ac,
+                    "add_window_pct": applied_win,
+                    "rebase_windows": bool(rebase_windows),
+                    "note": str(note or ""),
+                })
+                bstate["windows"] = windows
+                bstate["topup_history"] = topup_hist[-20:]
+
+                # Only unlock if budget actually has headroom now (or rebase requested for untrackable)
+                new_status = m["status"]
+                new_pause_kind = m.get("pause_kind") or ""
+                new_pause_reason = m.get("pause_reason") or ""
+                calls_ok = max_calls is None or int(m.get("calls_used") or 0) < int(max_calls)
+                win_ok = all(
+                    w.get("status") != "exhausted" and float(w.get("used_pct_points") or 0.0) < float(w.get("max_pct_points") or 0.0) - 1e-6
+                    for w in windows.values()
+                )
+                if calls_ok and win_ok and (m["status"] in ("paused_budget", "paused_untrackable")):
+                    new_status = "paused_ready"
+                    new_pause_kind = ""
+                    new_pause_reason = ""
+
+                self.conn.execute(
+                    """UPDATE group_missions
+                       SET budget_spec_json = ?, budget_state_json = ?, max_calls = ?,
+                           status = ?, pause_kind = ?, pause_reason = ?, updated_at = ?
+                       WHERE mission_id = ?""",
+                    (
+                        json.dumps(bspec, ensure_ascii=False),
+                        json.dumps(bstate, ensure_ascii=False),
+                        max_calls,
+                        new_status,
+                        new_pause_kind,
+                        new_pause_reason,
+                        ts,
+                        mission_id,
+                    ),
+                )
+                self.conn.execute("COMMIT")
+                row = self.conn.execute("SELECT * FROM group_missions WHERE mission_id = ?", (mission_id,)).fetchone()
+                return self._row_to_group_mission(row) if row else None
+            except Exception:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+
+    def cancel_group_mission(self, mission_id: str, reason: str = "用户手动取消任务") -> Optional[Dict[str, Any]]:
+        ts = now_iso()
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self.conn.execute(
+                    """UPDATE group_missions
+                       SET status = 'cancelled', pause_kind = 'cancelled', pause_reason = ?,
+                           calls_reserved = 0, updated_at = ?
+                       WHERE mission_id = ?""",
+                    (reason, ts, mission_id),
+                )
+                self.conn.execute(
+                    """UPDATE group_schedules
+                       SET enabled = 0, next_run_at = '', last_status = 'cancelled_mission', updated_at = ?
+                       WHERE mission_id = ? AND schedule_kind = 'quota_wakeup' AND enabled = 1""",
+                    (ts, mission_id),
+                )
+                self.conn.execute("COMMIT")
+                if cur.rowcount == 0:
+                    return None
+                row = self.conn.execute("SELECT * FROM group_missions WHERE mission_id = ?", (mission_id,)).fetchone()
+                return self._row_to_group_mission(row) if row else None
+            except Exception:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
 
     # ---- Multi-Agent Group Persistent Goals ----
 
@@ -5520,11 +8428,22 @@ class _CommittedReadOnlyDBView:
     def __init__(self, db_path: str, conn: sqlite3.Connection) -> None:
         self.db_path = db_path
         self.conn = conn
+        try:
+            self.conn.execute("PRAGMA temp_store = MEMORY;")
+        except Exception:
+            pass
         self._lock = threading.RLock()
+        self._closed = False
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             self.conn.close()
+
+    def is_closed(self) -> bool:
+        return bool(self._closed)
 
     def is_in_transaction(self, *, deadline: Optional[float] = None) -> bool:
         return False

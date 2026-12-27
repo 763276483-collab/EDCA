@@ -109,7 +109,7 @@ class HistoricalReCurator:
         if st.get("private_mode"):
             raise ValueError("私密模式下无法启动历史记忆整理。")
         bsize = max(1, min(100, int(batch_size or 20)))
-        all_mems = self.db.list_memories(space_id=space_id, tab="all", include_superseded=False)
+        all_mems = self.db.list_memories(space_id=space_id, tab="all", include_superseded=False, include_vectors=False, include_deliveries=False)
         selected: List[str] = []
         for m in all_mems:
             if filter_status in ("dirty_keywords", "low_quality"):
@@ -179,7 +179,7 @@ class HistoricalReCurator:
         batch_ids = ids[offset:offset + bsize]
         batch_index = (offset // bsize) + 1 if bsize > 0 else 1
 
-        all_active = self.db.list_memories(space_id=job["space_id"], tab="all", include_superseded=False)
+        all_active = self.db.list_memories(space_id=job["space_id"], tab="all", include_superseded=False, include_vectors=False, include_deliveries=False)
         items: List[Dict[str, Any]] = []
         for mid in batch_ids:
             m = self.db.get_memory(mid)
@@ -238,7 +238,7 @@ class HistoricalReCurator:
         if not isinstance(proposals, list) or not proposals:
             raise ValueError("proposals 必须是非空数组。")
 
-        all_active = self.db.list_memories(space_id=job["space_id"], tab="all", include_superseded=False)
+        all_active = self.db.list_memories(space_id=job["space_id"], tab="all", include_superseded=False, include_vectors=False, include_deliveries=False)
         previews: List[Dict[str, Any]] = []
         for raw in proposals:
             if not isinstance(raw, dict) or not raw.get("memory_id"):
