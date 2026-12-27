@@ -1,0 +1,471 @@
+import { useEffect, useLayoutEffect, useRef, useState, RefObject } from "react";
+import { createPortal } from "react-dom";
+import {
+  Highlighter,
+  MessageSquarePlus,
+  PenLine,
+  StickyNote,
+  Trash2,
+  X,
+} from "lucide-react";
+import { Book, Mark, uid } from "./data";
+import "./marks.css";
+
+type Box = { left: number; top: number; width: number; height: number };
+type Spot = { mark: Mark; boxes: Box[] };
+type Popup = { kind: "list" } | { kind: "pick" | "edit"; mark: Mark; box: Box };
+type Props = {
+  book: Book;
+  reader: RefObject<HTMLDivElement>;
+  persist: (marks: Mark[]) => Promise<void> | undefined;
+  jump: (page: number) => void;
+  quote: (text: string, focus?: boolean) => void;
+};
+const colors = ["gold", "mint", "pink"] as const;
+const names = ["黄色", "绿色", "粉色"];
+const clamp = (x: number, a: number, b: number) => Math.max(a, Math.min(b, x));
+const content = (el: HTMLElement) =>
+  el.querySelector<HTMLElement>("article,.studyText");
+
+// Store offsets in the rendered text, not pixel coordinates or the first matching phrase.
+function selection(root: HTMLElement, el: HTMLElement, page: number) {
+  const sel = window.getSelection();
+  if (!sel?.rangeCount || sel.isCollapsed) return;
+  const r = sel.getRangeAt(0);
+  if (!root.contains(r.startContainer) || !root.contains(r.endContainer))
+    return;
+  const raw = r.toString();
+  if (!raw.trim()) return;
+  const prefix = document.createRange();
+  prefix.selectNodeContents(root);
+  prefix.setEnd(r.startContainer, r.startOffset);
+  const start = prefix.toString().length + raw.length - raw.trimStart().length;
+  const rects = Array.from(r.getClientRects()).filter(
+    (x) => x.width && x.height,
+  );
+  const bounds = el.getBoundingClientRect();
+  const anchor = rects
+    .filter((x) => x.bottom > bounds.top && x.top < bounds.bottom)
+    .pop();
+  if (!anchor) return;
+  const mark: Mark = {
+    id: uid(),
+    page,
+    start,
+    text: raw.trim(),
+    body: "",
+    color: "gold",
+  };
+  return { mark, box: relative(anchor, el), selected: sel.toString().trim() };
+}
+function relative(r: DOMRect, el: HTMLElement): Box {
+  const base = el.getBoundingClientRect();
+  return {
+    left: r.left - base.left + el.scrollLeft,
+    top: r.top - base.top + el.scrollTop,
+    width: r.width,
+    height: r.height,
+  };
+}
+function locate(el: HTMLElement, root: HTMLElement, marks: Mark[]): Spot[] {
+  if (!marks.length) return [];
+  const nodes: { node: Text; start: number; end: number }[] = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let length = 0;
+  while (walker.nextNode()) {
+    const node = walker.currentNode as Text;
+    nodes.push({ node, start: length, end: length + node.length });
+    length += node.length;
+  }
+  const full = root.textContent || "";
+  return marks.map((mark) => {
+    const boxes: Box[] = [];
+    let start = mark.start;
+    if (!full.startsWith(mark.text, start)) {
+      // A rendering change may shift a unique passage. Never guess between duplicates.
+      start = full.indexOf(mark.text);
+      if (start < 0 || start !== full.lastIndexOf(mark.text))
+        return { mark, boxes };
+    }
+    const end = start + mark.text.length;
+    for (const n of nodes) {
+      if (n.start >= end) break;
+      if (n.end <= start || !n.node.length) continue;
+      const r = document.createRange();
+      r.setStart(n.node, Math.max(0, start - n.start));
+      r.setEnd(n.node, Math.min(n.node.length, end - n.start));
+      for (const rect of Array.from(r.getClientRects())) {
+        if (rect.width > 0 && rect.height > 0) boxes.push(relative(rect, el));
+      }
+    }
+    return { mark, boxes };
+  });
+}
+export function Marks({ book, reader, persist, jump, quote }: Props) {
+  const marks = book.marks || [];
+  const [spots, setSpots] = useState<Spot[]>([]);
+  const [popup, set] = useState<Popup | null>(null);
+  const [target, go] = useState("");
+  const [saving, status] = useState("");
+  const [confirm, askDelete] = useState(false);
+  const panel = useRef<HTMLDivElement>(null),
+    trigger = useRef<HTMLButtonElement>(null);
+  const revision = useRef(0);
+  function show(next: Popup | null) {
+    revision.current++;
+    askDelete(false);
+    status("");
+    set(next);
+  }
+  const onPage = marks.filter((m) => m.page === book.page);
+  const version = onPage.map((m) => m.id + m.color).join(",");
+  useLayoutEffect(() => {
+    const el = reader.current;
+    if (!el) return;
+    function measure() {
+      if (!el) return;
+      const root = content(el);
+      setSpots(root ? locate(el, root, onPage) : []);
+    }
+    measure();
+    const size = new ResizeObserver(measure);
+    size.observe(el);
+    const doc = el.querySelector<HTMLElement>("article,.studyPaper");
+    if (doc) size.observe(doc);
+    const observer = new MutationObserver(measure);
+    if (doc)
+      observer.observe(doc, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+    return () => {
+      observer.disconnect();
+      size.disconnect();
+    };
+  }, [book.id, book.page, version]);
+  useLayoutEffect(() => {
+    show(null);
+  }, [book.id, book.page]);
+  useLayoutEffect(() => {
+    const hit = spots.find((x) => x.mark.id === target);
+    const el = reader.current;
+    if (!hit || !el) return;
+    const box = hit.boxes[0];
+    if (!box && !content(el)?.textContent) return;
+    go("");
+    if (box) el.scrollTop = Math.max(0, box.top - el.clientHeight * 0.32);
+    show({
+      kind: "edit",
+      mark: marks.find((m) => m.id === hit.mark.id) || hit.mark,
+      box: box || { left: 0, top: el.scrollTop + 20, width: 0, height: 0 },
+    });
+  }, [target, spots]);
+  useEffect(() => {
+    const el = reader.current;
+    if (!el) return;
+    function at(e: MouseEvent) {
+      const bounds = el!.getBoundingClientRect();
+      const x = e.clientX - bounds.left + el!.scrollLeft,
+        y = e.clientY - bounds.top + el!.scrollTop;
+      for (const s of [...spots].reverse()) {
+        const box = s.boxes.find(
+          (r) =>
+            x >= r.left &&
+            x <= r.left + r.width &&
+            y >= r.top &&
+            y <= r.top + r.height,
+        );
+        if (box) return { box, mark: s.mark };
+      }
+    }
+    function up(e: MouseEvent) {
+      if (
+        e.button !== 0 ||
+        (e.target as HTMLElement).closest("button,a,input,textarea")
+      )
+        return;
+      const root = content(el!);
+      if (!root) return;
+      const picked = selection(root, el!, book.page);
+      if (picked) {
+        quote(picked.selected);
+        show({ kind: "pick", mark: picked.mark, box: picked.box });
+        return;
+      }
+      const match = at(e);
+      if (match)
+        show({
+          kind: "edit",
+          box: match.box,
+          mark: marks.find((m) => m.id === match.mark.id) || match.mark,
+        });
+    }
+    function move(e: MouseEvent) {
+      el!.classList.toggle("overMark", !!at(e));
+    }
+    el.addEventListener("mouseup", up);
+    el.addEventListener("mousemove", move);
+    return () => {
+      el.removeEventListener("mouseup", up);
+      el.removeEventListener("mousemove", move);
+    };
+  }, [spots, book.page, book.marks, quote]);
+  function save(m: Mark, remove = false) {
+    const list = remove
+      ? marks.filter((v) => v.id !== m.id)
+      : marks.some((v) => v.id === m.id)
+        ? marks.map((v) => (v.id === m.id ? m : v))
+        : [...marks, m];
+    const seq = ++revision.current;
+    status("保存中…");
+    persist(list)
+      ?.then(() => {
+        if (seq === revision.current) status("已保存到本机");
+      })
+      .catch(() => {
+        if (seq === revision.current) status("保存失败");
+      });
+  }
+  function edit(m: Mark) {
+    if (!popup || popup.kind === "list") return;
+    set({ ...popup, kind: "edit", mark: m });
+    save(m);
+  }
+  function markPicked(write: boolean) {
+    if (popup?.kind !== "pick") return;
+    const { mark, box } = popup;
+    const same = marks.find(
+      (x) =>
+        x.start === mark.start && x.page === mark.page && x.text === mark.text,
+    );
+    window.getSelection()?.removeAllRanges();
+    quote("");
+    show(write ? { kind: "edit", mark: same || mark, box } : null);
+    if (!same) save(mark);
+  }
+  useLayoutEffect(() => {
+    const el = reader.current,
+      card = panel.current;
+    if (!popup || !el || !card) return;
+    function place() {
+      const base = el!.getBoundingClientRect();
+      const w = card!.offsetWidth,
+        h = card!.offsetHeight;
+      const box =
+        popup!.kind === "list"
+          ? { left: el!.scrollLeft, top: el!.scrollTop, width: 0, height: 0 }
+          : popup!.box;
+      const left = base.left + box.left - el!.scrollLeft,
+        top = base.top + box.top - el!.scrollTop;
+      const right = left + box.width,
+        below = top + box.height;
+      let x = left,
+        y = below + 9;
+      if (popup!.kind === "list") {
+        x = base.right - w - 12;
+        y = base.bottom - h - 8;
+      } else if (popup!.kind === "edit" && right + w + 18 < window.innerWidth) {
+        x = right + 12;
+        y = top - 16;
+      } else if (popup!.kind === "edit" && left - w > 14) {
+        x = left - w - 12;
+        y = top - 16;
+      } else if (y + h > window.innerHeight - 10) y = top - h - 9;
+      card!.style.left = clamp(x, 8, window.innerWidth - w - 8) + "px";
+      card!.style.top = clamp(y, 8, window.innerHeight - h - 8) + "px";
+    }
+    function dismiss(e: PointerEvent) {
+      const node = e.target as Node;
+      if (!card!.contains(node) && !trigger.current?.contains(node)) show(null);
+    }
+    function key(e: KeyboardEvent) {
+      if (e.key === "Escape" && !e.isComposing) show(null);
+    }
+    function scroll() {
+      if (popup?.kind === "pick") {
+        show(null);
+        return;
+      }
+      place();
+    }
+    place();
+    const size = new ResizeObserver(place);
+    size.observe(card);
+    document.addEventListener("pointerdown", dismiss, true);
+    document.addEventListener("keydown", key);
+    window.addEventListener("resize", place);
+    el.addEventListener("scroll", scroll);
+    return () => {
+      size.disconnect();
+      document.removeEventListener("pointerdown", dismiss, true);
+      document.removeEventListener("keydown", key);
+      window.removeEventListener("resize", place);
+      el.removeEventListener("scroll", scroll);
+    };
+  }, [popup]);
+  const el = reader.current;
+  const active = popup?.kind === "edit" ? popup.mark : null;
+  return (
+    <>
+      <button
+        ref={trigger}
+        title="查看这份资料的所有标记"
+        onClick={() => show(popup?.kind === "list" ? null : { kind: "list" })}
+      >
+        <StickyNote size={14} />
+        批注与高亮 {marks.length}
+      </button>
+      {el &&
+        createPortal(
+          <div className="markLayer" aria-hidden="true">
+            {spots.map((s) =>
+              s.boxes.map((box, i) => (
+                <i
+                  key={s.mark.id + i}
+                  className={
+                    "ink " +
+                    s.mark.color +
+                    (marks.find((m) => m.id === s.mark.id)?.body
+                      ? " written"
+                      : "")
+                  }
+                  style={box}
+                />
+              )),
+            )}
+          </div>,
+          el,
+        )}
+      {popup &&
+        createPortal(
+          <div
+            ref={panel}
+            role="dialog"
+            aria-label={
+              active
+                ? "原文批注"
+                : popup.kind === "pick"
+                  ? "选文操作"
+                  : "批注与高亮"
+            }
+            className={"studyMark " + popup.kind}
+          >
+            {popup.kind === "pick" && (
+              <>
+                <button onClick={() => markPicked(false)}>
+                  <Highlighter size={15} />
+                  高亮
+                </button>
+                <button onClick={() => markPicked(true)}>
+                  <PenLine size={15} />
+                  写批注
+                </button>
+                <button
+                  onClick={() => {
+                    quote(popup.mark.text, true);
+                    show(null);
+                  }}
+                >
+                  <MessageSquarePlus size={15} />
+                  提问
+                </button>
+              </>
+            )}
+            {active && (
+              <>
+                <div className="markHead">
+                  <b>批注</b>
+                  <span>第 {active.page} 页</span>
+                  {colors.map((color, i) => (
+                    <button
+                      key={color}
+                      aria-label={names[i]}
+                      aria-pressed={active.color === color}
+                      className={"swatch " + color}
+                      onClick={() => edit({ ...active, color })}
+                    />
+                  ))}
+                  <button aria-label="收起批注" onClick={() => show(null)}>
+                    <X size={16} />
+                  </button>
+                </div>
+                <blockquote className={active.color}>{active.text}</blockquote>
+                <textarea
+                  key={active.id}
+                  autoFocus
+                  aria-label="批注内容"
+                  placeholder="写下你的理解、疑问或提醒…"
+                  value={active.body}
+                  onChange={(e) => edit({ ...active, body: e.target.value })}
+                />
+                <div className="markHead">
+                  {confirm ? (
+                    <>
+                      <button
+                        className="remove"
+                        onClick={() => {
+                          save(active, true);
+                          show(null);
+                        }}
+                      >
+                        确认删除标记
+                      </button>
+                      <button onClick={() => askDelete(false)}>取消</button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        aria-label="删除标记"
+                        onClick={() => askDelete(true)}
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                      <span aria-live="polite">
+                        {saving || "仅本机 · 自动保存"}
+                      </span>
+                      <button className="done" onClick={() => show(null)}>
+                        完成
+                      </button>
+                    </>
+                  )}
+                </div>
+              </>
+            )}
+            {popup.kind === "list" && (
+              <>
+                <div className="markHead">
+                  <b>批注与高亮</b>
+                  <span>{marks.length} 处</span>
+                  <button aria-label="关闭标记列表" onClick={() => show(null)}>
+                    <X size={16} />
+                  </button>
+                </div>
+                {!marks.length && <p>选中原文，点击「高亮」或「写批注」。</p>}
+                {marks
+                  .slice()
+                  .sort((a, b) => a.page - b.page || a.start - b.start)
+                  .map((m) => (
+                    <button
+                      key={m.id}
+                      className={"markEntry " + m.color}
+                      onClick={() => {
+                        show(null);
+                        go(m.id);
+                        if (m.page !== book.page) jump(m.page);
+                      }}
+                    >
+                      <small>
+                        第 {m.page} 页 · {m.text.slice(0, 44)}
+                      </small>
+                      {m.body.slice(0, 88) || "仅高亮"}
+                    </button>
+                  ))}
+              </>
+            )}
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+}

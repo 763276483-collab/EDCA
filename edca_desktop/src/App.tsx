@@ -31,6 +31,8 @@ const FusionModal = lazy(() => import("./components/FusionModal").then((m) => ({
 const FusionWorkbenchPage = lazy(() => import("./pages/FusionWorkbenchPage").then((m) => ({ default: m.FusionWorkbenchPage })));
 const ConnectionsPage = lazy(() => import("./pages/ConnectionsPage").then((m) => ({ default: m.ConnectionsPage })));
 const DeviceLinkPage = lazy(() => import("./pages/DeviceLinkPage").then((m) => ({ default: m.DeviceLinkPage })));
+const ToolLibrary = lazy(() => import("./pages/ToolLibrary"));
+const ToolsPage = lazy(() => import("./pages/ToolsPage"));
 const GroupChatPage = lazy(() => import("./pages/GroupChatPage").then((m) => ({ default: m.GroupChatPage })));
 const ExperienceCenter = lazy(() => import("./pages/ExperienceCenter").then(m=>({default:m.ExperienceCenter})));
 
@@ -50,6 +52,7 @@ const LazyFallback: React.FC = () => (
 const TOP_NAV = [
   ["starfield", "记忆星空"],
   ["groups", "群聊协作"],
+  ["tools", "工具库"],
   ["experience", "经验中心"],
   ["usage", "用量统计"],
   ["device-link", "设备互联"],
@@ -79,7 +82,8 @@ const SETTINGS_TOOL_META: Record<SettingsToolKey, { title: string; hint: string 
 };
 
 export const App: React.FC = () => {
-  const [nav, setNav] = useState<NavKey>("starfield");
+  const [studyOpen, setStudyOpen] = useState(false);
+  const [nav, setNav] = useState<NavKey>(window.location.hash === "#tools" ? "tools" : "starfield");
   const [settingsTool, setSettingsTool] = useState<SettingsToolKey | null>(null);
   const [initialSession, setInitialSession] = useState<string | undefined>(undefined);
 
@@ -428,6 +432,7 @@ export const App: React.FC = () => {
               key={key}
               className={`obs-nav-link ${nav === key ? "active" : ""}`}
               onClick={() => {
+                setStudyOpen(false);
                 setNav(key);
                 if (key === "settings") setSettingsTool(null);
                 setDeleteTarget(null);
@@ -1074,6 +1079,9 @@ export const App: React.FC = () => {
         {nav !== "starfield" && (
           <Suspense fallback={<LazyFallback />}>
             {/* VIEW 2: Multi-Agent Group Chat */}
+            {nav === "tools" && (studyOpen
+              ? <ToolsPage onBack={() => setStudyOpen(false)} />
+              : <ToolLibrary onStudy={() => setStudyOpen(true)} />)}
             {nav === "groups" && <GroupChatPage spaces={spaces} />}
 
             {/* VIEW 2.2: Standalone Cross-Project Experience Distillation */}

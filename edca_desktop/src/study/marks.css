@@ -1,0 +1,153 @@
+.study .stRead {
+  position: relative;
+}
+.stRead.overMark,
+.stRead.overMark :is(span, article, div, p) {
+  cursor: pointer;
+}
+.markLayer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  user-select: none;
+  z-index: 1;
+}
+.markLayer .ink {
+  position: absolute;
+  background: color-mix(in srgb, var(--mark) 33%, transparent);
+  border-radius: 3px;
+}
+.markLayer .ink.written {
+  box-shadow: inset 0 -2px 0 var(--mark);
+}
+:is(.markLayer, .studyMark) .gold {
+  --mark: #efb02b;
+}
+:is(.markLayer, .studyMark) .mint {
+  --mark: #16c694;
+}
+:is(.markLayer, .studyMark) .pink {
+  --mark: #ec6997;
+}
+.studyMark {
+  position: fixed;
+  z-index: 1050;
+  top: 0;
+  left: 0;
+  padding: 13px;
+  width: min(310px, 95vw);
+  border-radius: 15px;
+  color: var(--ink-primary);
+  background: var(--bg-elevated);
+  box-shadow:
+    0 12px 40px #0004,
+    0 1px 6px #0002;
+  border: 1px solid var(--border-hairline);
+  font-size: 14px;
+  line-height: 1.55;
+  max-height: 80vh;
+  overflow: auto;
+}
+.studyMark.pick,
+.studyMark .markHead,
+.studyMark button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.studyMark.pick {
+  width: max-content;
+  padding: 5px;
+  gap: 2px;
+  border-radius: 12px;
+}
+.studyMark button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 13px;
+}
+.studyMark button:hover {
+  background: var(--bg-selected);
+  color: var(--accent);
+}
+.studyMark .markHead span {
+  color: var(--ink-secondary);
+  flex: 1;
+  font-size: 12px;
+}
+.studyMark .markHead .swatch {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--mark);
+  padding: 0;
+  margin: 0 2px;
+}
+.studyMark .swatch[aria-pressed="true"] {
+  outline: 1px solid currentColor;
+  outline-offset: 2px;
+}
+.studyMark blockquote {
+  border-left: 3px solid var(--mark);
+  padding-left: 9px;
+  margin: 10px 0;
+  max-height: 60px;
+  overflow: auto;
+  font-size: 13px;
+  white-space: pre-wrap;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.studyMark textarea {
+  width: 100%;
+  min-height: 116px;
+  max-height: 40vh;
+  resize: vertical;
+  background: var(--bg-app);
+  color: inherit;
+  border: 1px solid var(--border-hairline);
+  font: inherit;
+  line-height: 1.65;
+  outline: 0;
+  border-radius: 9px;
+  padding: 10px;
+  margin-bottom: 6px;
+}
+.studyMark textarea:focus {
+  border-color: var(--accent);
+}
+.studyMark button.done {
+  color: var(--bg-app);
+  font-weight: 600;
+  background: var(--accent);
+  padding: 5px 14px;
+}
+.studyMark .remove {
+  color: var(--status-err);
+}
+.studyMark .markEntry {
+  display: block;
+  text-align: left;
+  width: 100%;
+  margin: 10px 0 0;
+  border-left: 3px solid var(--mark);
+  border-radius: 3px;
+  overflow-wrap: anywhere;
+}
+.studyMark .markEntry small {
+  display: block;
+  color: var(--ink-secondary);
+  margin-bottom: 3px;
+}
+.studyMark.list {
+  max-height: min(50vh, 460px);
+}
+.studyReader > .stRow:last-child {
+  flex-wrap: wrap;
+}

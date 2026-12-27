@@ -94,6 +94,8 @@ class EDCACoreApp:
         self.curator = Curator(self)
         self.recurator = HistoricalReCurator(self)
         self.group_chat = GroupChatService(self)
+        from .study_chat import StudyChat
+        self.study_chat = StudyChat(self.group_chat)
         from .mobile_chat import MobileChat
         self.mobile_chat = MobileChat(self)
         self.experience = ExperienceService(self)
@@ -423,6 +425,7 @@ class EDCACoreApp:
             self.memory_sync.stop()
         self.device_link.close()
         self.mobile_chat.cleanup(closing=True)
+        self.study_chat.shutdown()
         self.curator.clear()
         try:
             self.group_chat.shutdown()
@@ -725,6 +728,10 @@ class EDCACoreApp:
         url_encoded: bool = False,
         mobile_peer=None,
     ) -> Any:
+        if path.startswith("/api/study/"):
+            if mobile_peer is not None:
+                return 403, {"error": "仅限桌面端"}
+            return self.study_chat.handle(method, path, body, query)
         if path.startswith("/api/mobile/v1/groups/"):
             return self.mobile_chat.handle(method, path, body, mobile_peer)
         if path.startswith("/api/device-link/"):
@@ -2029,7 +2036,7 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
                 return
             try:
                 clen = int(self.headers.get("Content-Length", "0"))
-                if parsed.path.startswith("/api/mobile/") and not 0 <= clen <= 131072:
+                if parsed.path.startswith(("/api/mobile/", "/api/study/")) and not 0 <= clen <= 131072:
                     self._send_json(413, {"error": "invalid_request_size"})
                     return
                 if parsed.path.startswith("/api/curation/") and clen > 3000000:

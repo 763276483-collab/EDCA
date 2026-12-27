@@ -458,7 +458,12 @@ async function req<T>(method: string, path: string, body?: unknown, signal?: Abo
   return (await res.json()) as T;
 }
 
+export type StudyTurn = {state: "running" | "complete" | "failed" | "cancelled"; text: string; error: string};
 export const edcaApi = {
+  studyAgents: () => req<{agents: {agent_type: string; display_name: string}[]}>("GET", "/api/study/agents"),
+  studyModels: (agent: string) => req<GroupModelsResponse>("GET", "/api/study/models?agent_type=" + encodeURIComponent(agent)),
+  studyTurn: (key: string, method: "GET" | "POST" | "DELETE", body?: {agent:string;model:string;prompt:string}) =>
+    req<StudyTurn>(method, "/api/study/turns/" + encodeURIComponent(key), body),
   getMemoryGraph: (params: { space?: string; q?: string } = {}, signal?: AbortSignal) => {
     const qs = new URLSearchParams();
     if (params.space) qs.set("space", params.space);

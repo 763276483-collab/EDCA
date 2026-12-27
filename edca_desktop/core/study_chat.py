@@ -1,0 +1,154 @@
+"""Direct study turns. No group membership, group persistence or shared CLI sessions."""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from .group_chat import (
+    GroupChatService, SUPPORTED_GROUP_AGENTS, _codex_turn, _create_dsh_headless_patch,
+    _headless_env, _hidden_win_kwargs, _resolve_dsh_command, build_group_agent_argv,
+    extract_session_and_text_from_jsonl, kill_process_tree,
+)
+from .privacy import redact_sensitive_text
+
+
+@dataclass
+class Turn:
+    state: str = "running"
+    text: str = ""
+    error: str = ""
+    ended: float = 0
+    proc: object = None
+
+
+class StudyChat:
+    """Short-lived result cache lets the UI reconnect after navigation."""
+
+    def __init__(self, agents):
+        self.agents = agents
+        self.lock = threading.RLock()
+        self.turns = {}
+
+    def handle(self, method, path, body, query):
+        if path == "/api/study/agents" and method == "GET":
+            return 200, {"agents": [
+                {"agent_type": key, "display_name": meta["display_name"]}
+                for key, meta in SUPPORTED_GROUP_AGENTS.items()
+                if self.agents._resolve_agent_info_fast(key).get("installed")
+            ]}
+        if path == "/api/study/models" and method == "GET":
+            agent = query.get("agent_type", [""])[0]
+            if agent not in SUPPORTED_GROUP_AGENTS:
+                return 400, {"error": "未知 Agent"}
+            return 200, self.agents.list_agent_models(agent)
+        m = re.fullmatch(r"/api/study/turns/([a-f0-9-]{36})", path)
+        if not m or method not in ("GET", "POST", "DELETE"):
+            return 404, {"error": "未知学习请求"}
+        key = m.group(1)
+        with self.lock:
+            now = time.monotonic()
+            self.turns = {k: t for k, t in self.turns.items()
+                          if not t.ended or now - t.ended < 1800}
+            t = self.turns.get(key)
+            if not t:
+                if method != "POST":
+                    return 404, {"error": "请求已过期，可重新提问"}
+                if not isinstance(body, dict):
+                    return 400, {"error": "请求格式错误"}
+                agent, model, prompt = (body.get(k, "") for k in ("agent", "model", "prompt"))
+                if (not all(isinstance(x, str) for x in (agent, model, prompt))
+                        or agent not in SUPPORTED_GROUP_AGENTS
+                        or not re.fullmatch(r"(?:[a-zA-Z0-9_][a-zA-Z0-9_./:+@ -]{0,159})?", model)
+                        or not prompt.strip() or len(prompt) > 14000 or "\0" in prompt):
+                    return 400, {"error": "请检查 Agent、模型和提问长度"}
+                if sum(x.state == "running" for x in self.turns.values()) >= 4:
+                    return 429, {"error": "已有四个学习请求正在运行，请稍后再试"}
+                if len(self.turns) >= 100:
+                    del self.turns[next(k for k, x in self.turns.items() if x.ended)]
+                t = self.turns[key] = Turn()
+                threading.Thread(target=self._run, args=(t, agent, model, prompt),
+                                 daemon=True, name="study-turn").start()
+            if method == "DELETE":
+                self._cancel(t)
+            return 200, {"state": t.state, "text": t.text, "error": t.error}
+
+    def _cancel(self, t):
+        if t.state == "running":
+            t.state, t.error, t.ended = "cancelled", "已停止回答", time.monotonic()
+            if t.proc is not None and t.proc.poll() is None:
+                kill_process_tree(t.proc.pid)
+
+    def shutdown(self):
+        with self.lock:
+            for t in self.turns.values():
+                self._cancel(t)
+
+    def _run(self, t, agent, model, prompt):
+        text, error = "", ""
+        try:
+            with tempfile.TemporaryDirectory(prefix="edca-study-") as cwd:
+                text, error = self._invoke(t, agent, model, redact_sensitive_text(prompt)[0], cwd)
+        except subprocess.TimeoutExpired:
+            error = "等待 Agent 超时，请缩短问题后重试"
+        except Exception as exc:
+            error = f"调用失败（{type(exc).__name__}），请检查本机 Agent 登录状态"
+        finally:
+            with self.lock:
+                t.proc = None
+                if t.state == "running":
+                    t.state = "failed" if error else "complete"
+                    t.text, t.error, t.ended = text, error, time.monotonic()
+
+    def _invoke(self, t, agent, model, prompt, cwd):
+        info = self.agents._resolve_agent_info_fast(agent)
+        patch = extra = None
+        if agent == "dsh":
+            _, extra = _resolve_dsh_command(info)
+            patch = _create_dsh_headless_patch(model)
+        try:
+            argv, data, err = build_group_agent_argv(
+                agent, info, prompt, cwd, access_mode="read_only",
+                model_override=model, dsh_patch_path=patch,
+            )
+            if not argv:
+                return "", err or "未找到 Agent"
+            if agent == "codex":
+                argv[argv.index("exec")+1:argv.index("exec")+1] = ["--ephemeral", "--ignore-user-config"]
+            elif agent == "antigravity":
+                # The collaboration setting authorizes MCP. Study turns have no such grant.
+                if "--settings" in argv:
+                    i = argv.index("--settings")
+                    del argv[i:i+2]
+                argv[1:1] = ["--no-server", "--mode", "plan", "--disable-slash-commands"]
+            env = {k: v for k, v in _headless_env(extra).items()
+                   if not k.upper().startswith(("EDCA_", "CODEX_THREAD_"))}
+            with self.lock:
+                if t.state != "running":
+                    return "", "已停止回答"
+                proc = t.proc = subprocess.Popen(
+                    argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, env=env, **_hidden_win_kwargs())
+            try:
+                if agent == "codex":
+                    out, _, rc = _codex_turn(proc, data or b"", 300)
+                else:
+                    out, _ = proc.communicate(input=data or b"", timeout=300)
+                    rc = proc.returncode
+            except Exception:
+                if proc.poll() is None:
+                    kill_process_tree(proc.pid)
+                raise
+            raw = out.decode("utf-8", errors="replace")
+            _, answer = extract_session_and_text_from_jsonl(agent, raw)
+            if rc or GroupChatService._extract_json_error(raw, answer) or not answer.strip():
+                return "", "Agent 未能回答，请检查登录、模型和可用额度后重试"
+            return answer, ""
+        finally:
+            if patch:
+                Path(patch).unlink(missing_ok=True)
