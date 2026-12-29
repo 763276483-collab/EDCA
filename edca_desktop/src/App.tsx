@@ -146,6 +146,85 @@ export const App: React.FC = () => {
   const [newMemCategory, setNewMemCategory] = useState("其他事实");
   const [newMemTags, setNewMemTags] = useState("");
 
+  // Skydive top-bar 1-click toggle state
+  const [skydiveActive, setSkydiveActive] = useState(false);
+  const [skydiveHotkey, setSkydiveHotkey] = useState("F8");
+  const [skydiveModelLabel, setSkydiveModelLabel] = useState("本地规则（离线）");
+  const [skydiveBusy, setSkydiveBusy] = useState(false);
+  const [skydiveBanner, setSkydiveBanner] = useState<string>("");
+
+  const refreshSkydive = useCallback(async () => {
+    try {
+      const st = await edcaApi.getDesktopAssistantStatus();
+      setSkydiveActive(Boolean(st?.skydive?.active));
+      setSkydiveHotkey(st?.ptt_hotkey || "F8");
+      setSkydiveModelLabel(st?.model?.display_label || st?.skydive?.model?.display_label || "本地规则（离线）");
+    } catch {
+      // keep previous UI state on transient error
+    }
+  }, []);
+
+  const handleToggleSkydive = async () => {
+    if (skydiveBusy) return;
+    setSkydiveBusy(true);
+    const next = !skydiveActive;
+    try {
+      const res = await edcaApi.skydiveToggle(next);
+      const isNowOn = Boolean(res?.active ?? next);
+      setSkydiveActive(isNowOn);
+      if (res?.assistant_status?.ptt_hotkey) {
+        setSkydiveHotkey(res.assistant_status.ptt_hotkey);
+      }
+      const mLabel = res?.assistant_status?.model?.display_label || skydiveModelLabel || "本地规则（离线）";
+      if (res?.assistant_status?.model?.display_label) {
+        setSkydiveModelLabel(res.assistant_status.model.display_label);
+      }
+      window.dispatchEvent(new CustomEvent("edca:skydive-change"));
+      if (isNowOn) {
+        const hk = res?.assistant_status?.ptt_hotkey || skydiveHotkey || "F8";
+        setSkydiveBanner(
+          res?.hotkey_conflict
+            ? `Skydive 已开启，但热键 ${hk} 冲突，请点右侧「热键与设置」更换。`
+            : `Skydive 已开启 · 当前模型：${mLabel} · 按住 ${hk} 说话、松开执行，Ctrl+Alt+Esc 随时中断。`
+        );
+      } else {
+        setSkydiveBanner("");
+      }
+    } catch {
+      setSkydiveBanner("Skydive 状态切换失败，请检查本机后台。");
+      void refreshSkydive();
+    } finally {
+      setSkydiveBusy(false);
+    }
+  };
+
+  const handleQuickStopSkydive = async () => {
+    if (skydiveBusy) return;
+    setSkydiveBusy(true);
+    try {
+      await edcaApi.skydiveStop("topbar_stop", false);
+      setSkydiveBanner("已立即停止当前 Skydive 动作队列（不自动恢复）。");
+    } finally {
+      setSkydiveBusy(false);
+    }
+  };
+
+  const handlePreviewSkydiveTyping = async () => {
+    try {
+      await edcaApi.skydivePreviewEffect();
+    } catch {
+      setSkydiveBanner("屏幕打字预览启动失败，请确认 Skydive 已开启。");
+    }
+  };
+
+  const handleOpenSkydiveInputBar = async () => {
+    try {
+      await edcaApi.skydiveInputBar({ visible: true, focus: true });
+    } catch {
+      setSkydiveBanner("悬浮打字条打开失败，请确认 Skydive 已开启。");
+    }
+  };
+
   const applyTheme = useCallback((t: string) => {
     const resolved = t === "light" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", resolved);
@@ -182,7 +261,8 @@ export const App: React.FC = () => {
     const [h, st] = await Promise.all([edcaApi.health(), edcaApi.getSettings()]);
     setHealth(h);
     applyTheme(st.settings?.theme || "dark");
-  }, [applyTheme]);
+    void refreshSkydive();
+  }, [applyTheme, refreshSkydive]);
 
   const refreshAll = useCallback(async () => {
     await Promise.all([refreshStatus(), refreshGraph()]);
@@ -204,10 +284,28 @@ export const App: React.FC = () => {
   useEffect(() => { void connect(); }, [connect]);
 
   useEffect(() => {
+    const onSync = () => { void refreshSkydive(); };
+    window.addEventListener("edca:skydive-change", onSync);
+    return () => window.removeEventListener("edca:skydive-change", onSync);
+  }, [refreshSkydive]);
+
+  useEffect(() => {
     const w = window as unknown as {
-      __EDCA_TRAY_ACTION__?: (mode: "15m" | "manual" | "private" | "resume") => void;
+      __EDCA_TRAY_ACTION__?: (mode: "15m" | "manual" | "private" | "resume" | "desktop_longlong") => void;
     };
     w.__EDCA_TRAY_ACTION__ = (mode) => {
+      if (mode === "desktop_longlong") {
+        setNav("settings");
+        setSettingsTool(null);
+        setTimeout(() => {
+          document.getElementById("skydive-settings")?.scrollIntoView({ block: "nearest" });
+        }, 60);
+        void edcaApi.skydiveToggle(true).then(() => {
+          void refreshSkydive();
+          window.dispatchEvent(new CustomEvent("edca:skydive-change"));
+        }).catch(() => {});
+        return;
+      }
       edcaApi
         .setPause(mode)
         .then(() => refreshAll())
@@ -447,6 +545,37 @@ export const App: React.FC = () => {
         </nav>
 
         <div className="obs-topbar-action" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div className={`obs-skydive-pill ${skydiveActive ? "active" : ""}`}>
+            <button
+              type="button"
+              className="obs-skydive-toggle"
+              aria-label="Skydive 语音操控开关"
+              aria-pressed={skydiveActive}
+              disabled={skydiveBusy}
+              title={
+                skydiveActive
+                  ? `Skydive 运行中 · 模型：${skydiveModelLabel}（按住 ${skydiveHotkey} 说话，点击关闭）`
+                  : `一键开启 Skydive 屏幕语音操控 · 当前模型：${skydiveModelLabel}`
+              }
+              onClick={() => void handleToggleSkydive()}
+            >
+              <span className="obs-skydive-orb" />
+              <span>Skydive</span>
+              {skydiveActive && <span className="obs-skydive-kbd">{skydiveHotkey}</span>}
+              <span className="obs-skydive-switch" aria-hidden="true" />
+            </button>
+            {skydiveActive && (
+              <button
+                type="button"
+                className="obs-skydive-stop"
+                disabled={skydiveBusy}
+                title="立即停止当前动作 (Ctrl+Alt+Esc)"
+                onClick={() => void handleQuickStopSkydive()}
+              >
+                停止
+              </button>
+            )}
+          </div>
           {health?.device_role === "client" ? (
             <button
               type="button"
@@ -480,6 +609,53 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
+      {skydiveBanner && (
+        <div className="obs-skydive-banner" role="status">
+          <span>{skydiveBanner}</span>
+          <div className="obs-skydive-banner-actions">
+            {skydiveActive && (
+              <>
+                <button type="button" className="obs-skydive-banner-btn" onClick={() => void handleOpenSkydiveInputBar()}>
+                  打开悬浮打字条
+                </button>
+                <button type="button" className="obs-skydive-banner-btn" onClick={() => void handlePreviewSkydiveTyping()}>
+                  体验屏幕打字
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="obs-skydive-banner-btn"
+              onClick={() => {
+                setNav("settings");
+                setSettingsTool(null);
+                setTimeout(() => document.getElementById("skydive-model-config")?.scrollIntoView({ behavior: "smooth" }), 80);
+              }}
+            >
+              切换模型（{skydiveModelLabel}）
+            </button>
+            <button
+              type="button"
+              className="obs-skydive-banner-btn"
+              onClick={() => {
+                setNav("settings");
+                setSettingsTool(null);
+                setTimeout(() => document.getElementById("skydive-settings")?.scrollIntoView({ behavior: "smooth" }), 80);
+              }}
+            >
+              热键与设置
+            </button>
+            <button
+              type="button"
+              className="obs-skydive-banner-btn"
+              aria-label="关闭提示"
+              onClick={() => setSkydiveBanner("")}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
       {health&&<BriefNotice show={nav!=="experience"} open={()=>setNav("experience")}/>}
 
       <div className="obs-workspace">

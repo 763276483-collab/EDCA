@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -71,6 +72,52 @@ SOURCE_LABELS: Dict[str, str] = {
 
 PARSER_REVISION = "1"
 AUTO_RESCAN_INTERVAL_SEC = 30.0
+
+# Trailing thinking / reasoning effort suffixes to fold into the base model family.
+# Keeps model tier names like "qwen-max" or "deepseek-flash" intact while stripping
+# unambiguous effort suffixes (including optional "-tiered-" prefix or parenthesized effort).
+_PAREN_EFFORT_RE = re.compile(
+    r"\s*[\(\[（【]\s*(?:(?:tiered|thinking)[\s\-_:]*)?(minimal|low|medium|high|xhigh|max|thinking)\s*[\)\]）】]\s*$",
+    re.IGNORECASE,
+)
+_SUFFIX_EFFORT_RE = re.compile(
+    r"[-_:/\s]+(?:(tiered|thinking)[-_:/\s]+)?(minimal|low|medium|high|xhigh|thinking)$",
+    re.IGNORECASE,
+)
+_QUALIFIED_MAX_EFFORT_RE = re.compile(
+    r"[-_:/\s]+(tiered|thinking)[-_:/\s]+(max)$",
+    re.IGNORECASE,
+)
+
+
+def normalize_model_family(raw_model: str) -> Tuple[str, Optional[str]]:
+    """Return (base_model_name, effort_label) by folding trailing thinking-effort suffixes."""
+    s = (raw_model or "").strip()
+    if not s:
+        return ("未知模型", None)
+
+    m = _PAREN_EFFORT_RE.search(s)
+    if m:
+        base = s[: m.start()].strip(" -_:/")
+        if len(base) >= 2:
+            return (base, m.group(1).lower())
+
+    m = _QUALIFIED_MAX_EFFORT_RE.search(s)
+    if m:
+        base = s[: m.start()].strip(" -_:/")
+        if len(base) >= 2:
+            return (base, f"{m.group(1).lower()}-{m.group(2).lower()}")
+
+    m = _SUFFIX_EFFORT_RE.search(s)
+    if m:
+        base = s[: m.start()].strip(" -_:/")
+        if len(base) >= 2:
+            qual = (m.group(1) or "").lower()
+            eff = m.group(2).lower()
+            label = f"{qual}-{eff}" if qual else eff
+            return (base, label)
+
+    return (s, None)
 
 
 def _digest(value: str) -> str:
@@ -825,42 +872,92 @@ class UsageLedgerService:
                     "priced_tokens_ratio": round(priced_tok / total_tok, 4) if total_tok > 0 else 0.0,
                 }
 
-                # Model distribution (grouped by source + model so identical names stay clear)
-                models = [
-                    {
-                        "model": str(r["model"]),
-                        "source": str(r["source"]),
-                        "source_label": SOURCE_LABELS.get(str(r["source"]), str(r["source"])),
-                        "tokens": int(r["tokens"] or 0),
-                        "input_tokens": int(r["input_tokens"] or 0),
-                        "output_tokens": int(r["output_tokens"] or 0),
-                        "cached_tokens": int(r["cached_tokens"] or 0),
-                        "reasoning_tokens": int(r["reasoning_tokens"] or 0),
-                        "events": int(r["events"] or 0),
-                        "cost_usd": round(float(r["cost_usd"] or 0.0), 4),
-                        "cost_cny": round(float(r["cost_cny"] or 0.0), 4),
-                    }
-                    for r in conn.execute(
-                        f"""
-                        SELECT
-                            source,
-                            model,
-                            SUM(total_tokens) AS tokens,
-                            SUM(input_tokens) AS input_tokens,
-                            SUM(output_tokens) AS output_tokens,
-                            SUM(cached_input_tokens) AS cached_tokens,
-                            SUM(reasoning_output_tokens) AS reasoning_tokens,
-                            COUNT(*) AS events,
-                            COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
-                            COALESCE(SUM(cost_cny), 0.0) AS cost_cny
-                        FROM usage_events
-                        WHERE {where_sql}
-                        GROUP BY source, model
-                        ORDER BY tokens DESC
-                        """,
-                        params,
-                    ).fetchall()
-                ]
+                # Model distribution (grouped by source + normalized base model family so
+                # thinking-effort variants like *-low/medium/high/xhigh/tiered-high and
+                # casing variants like MiniMax-M4 / Minimax-M4 merge cleanly).
+                raw_model_rows = conn.execute(
+                    f"""
+                    SELECT
+                        source,
+                        model,
+                        SUM(total_tokens) AS tokens,
+                        SUM(input_tokens) AS input_tokens,
+                        SUM(output_tokens) AS output_tokens,
+                        SUM(cached_input_tokens) AS cached_tokens,
+                        SUM(reasoning_output_tokens) AS reasoning_tokens,
+                        COUNT(*) AS events,
+                        COALESCE(SUM(cost_usd), 0.0) AS cost_usd,
+                        COALESCE(SUM(cost_cny), 0.0) AS cost_cny
+                    FROM usage_events
+                    WHERE {where_sql}
+                    GROUP BY source, model
+                    ORDER BY tokens DESC
+                    """,
+                    params,
+                ).fetchall()
+
+                merged_models: Dict[Tuple[str, str], Dict[str, Any]] = {}
+                for r in raw_model_rows:
+                    r_src = str(r["source"])
+                    raw_name = str(r["model"])
+                    base_name, effort = normalize_model_family(raw_name)
+                    m_key = (r_src, base_name.lower())
+                    r_tok = int(r["tokens"] or 0)
+                    r_inp = int(r["input_tokens"] or 0)
+                    r_out = int(r["output_tokens"] or 0)
+                    r_cached = int(r["cached_tokens"] or 0)
+                    r_reas = int(r["reasoning_tokens"] or 0)
+                    r_ev = int(r["events"] or 0)
+                    r_usd = float(r["cost_usd"] or 0.0)
+                    r_cny = float(r["cost_cny"] or 0.0)
+
+                    bucket = merged_models.get(m_key)
+                    if bucket is None:
+                        bucket = {
+                            "model": base_name,
+                            "_top_variant_tokens": r_tok,
+                            "source": r_src,
+                            "source_label": SOURCE_LABELS.get(r_src, r_src),
+                            "tokens": 0,
+                            "input_tokens": 0,
+                            "output_tokens": 0,
+                            "cached_tokens": 0,
+                            "reasoning_tokens": 0,
+                            "events": 0,
+                            "cost_usd": 0.0,
+                            "cost_cny": 0.0,
+                            "variants": [],
+                        }
+                        merged_models[m_key] = bucket
+                    elif r_tok > bucket["_top_variant_tokens"]:
+                        bucket["model"] = base_name
+                        bucket["_top_variant_tokens"] = r_tok
+
+                    bucket["tokens"] += r_tok
+                    bucket["input_tokens"] += r_inp
+                    bucket["output_tokens"] += r_out
+                    bucket["cached_tokens"] += r_cached
+                    bucket["reasoning_tokens"] += r_reas
+                    bucket["events"] += r_ev
+                    bucket["cost_usd"] += r_usd
+                    bucket["cost_cny"] += r_cny
+                    bucket["variants"].append(
+                        {
+                            "raw_model": raw_name,
+                            "effort": effort,
+                            "tokens": r_tok,
+                            "events": r_ev,
+                        }
+                    )
+
+                models: List[Dict[str, Any]] = []
+                for bucket in merged_models.values():
+                    bucket.pop("_top_variant_tokens", None)
+                    bucket["cost_usd"] = round(float(bucket["cost_usd"]), 4)
+                    bucket["cost_cny"] = round(float(bucket["cost_cny"]), 4)
+                    bucket["variants"].sort(key=lambda v: (-int(v["tokens"]), str(v["raw_model"])))
+                    models.append(bucket)
+                models.sort(key=lambda x: (-int(x["tokens"]), str(x["model"]).lower()))
 
                 # Per-source summary for the selected year (always computed across all 3)
                 src_map: Dict[str, Dict[str, Any]] = {}

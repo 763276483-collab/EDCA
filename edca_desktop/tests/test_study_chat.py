@@ -72,3 +72,36 @@ class StudyChatTests(unittest.TestCase):
         self.assertNotIn("--session-id", argv)
         self.assertIn("headless", argv)
         self.assertNotIn(b"sample-value", proc.communicate.call_args.kwargs["input"])
+
+    def test_mobile_study_authorization_and_isolation(self):
+        from core.link_gateway import Gateway
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        def dispatch(method, path, query, body, mobile_peer=None):
+            return self.service.handle(method, path, body, query, peer=mobile_peer)
+        with TemporaryDirectory() as root, patch.object(self.service, "_invoke", return_value=("sample", "")):
+            gw = Gateway(Path(root), dispatch)
+            gw.grants = {"a":["chat"], "b":["chat"], "c":["memory"]}
+            request = dict(path=self.path, method="POST", body={"agent":"codex","prompt":"hello"})
+            self.assertEqual(gw.route("c", request)[0], 403)
+            self.assertEqual(gw.route("a", dict(request,body={"agent":"dsh","prompt":"test"}))[0], 400)
+            self.assertEqual(gw.route("a", request)[0], 200)
+            for _ in range(100):
+                code, result = gw.route("a", dict(path=self.path, method="GET"))
+                if result.get("state") != "running":
+                    break
+                time.sleep(.01)
+            self.assertEqual(result.get("text"), "sample")
+            for method in ["DELETE", "GET"]:
+                self.assertEqual(gw.route("b",dict(path=self.path,method=method))[0],404)
+                self.assertEqual(self.service.handle(method,self.path,{}, {})[0],404)
+
+    def test_reply_published_before_cleanup(self):
+        from core.study_chat import Turn
+        turn = Turn()
+        def check_cleanup(path, proc):
+            import shutil
+            self.assertEqual((turn.state, turn.text, turn.error), ("complete", "ready", ""))
+            shutil.rmtree(path)
+        with patch.object(self.service, "_invoke", return_value=("ready","")), patch("core.study_chat._cleanup", side_effect=check_cleanup):
+            self.service._run(turn, "codex", "", "example")

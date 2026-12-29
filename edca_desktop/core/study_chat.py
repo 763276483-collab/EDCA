@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -27,6 +28,22 @@ class Turn:
     proc: object = None
 
 
+def _cleanup(cwd, proc):
+    # Codex can hold its cwd open while flushing telemetry after turn.completed.
+    if proc is not None:
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc.pid)
+    for delay in (0, .25, 1, 3):
+        time.sleep(delay)
+        try:
+            shutil.rmtree(cwd)
+            return
+        except OSError:
+            pass
+
+
 class StudyChat:
     """Short-lived result cache lets the UI reconnect after navigation."""
 
@@ -35,7 +52,7 @@ class StudyChat:
         self.lock = threading.RLock()
         self.turns = {}
 
-    def handle(self, method, path, body, query):
+    def handle(self, method, path, body, query, peer=None):
         if path == "/api/study/agents" and method == "GET":
             return 200, {"agents": [
                 {"agent_type": key, "display_name": meta["display_name"]}
@@ -50,7 +67,10 @@ class StudyChat:
         m = re.fullmatch(r"/api/study/turns/([a-f0-9-]{36})", path)
         if not m or method not in ("GET", "POST", "DELETE"):
             return 404, {"error": "未知学习请求"}
-        key = m.group(1)
+        key = (peer, m.group(1))
+        if peer is not None and method == "POST" and (
+                not isinstance(body, dict) or body.get("agent") != "codex" or body.get("model")):
+            return 400, {"error": "手机学习仅支持默认 Codex"}
         with self.lock:
             now = time.monotonic()
             self.turns = {k: t for k, t in self.turns.items()
@@ -91,19 +111,23 @@ class StudyChat:
 
     def _run(self, t, agent, model, prompt):
         text, error = "", ""
+        cwd = None
         try:
-            with tempfile.TemporaryDirectory(prefix="edca-study-") as cwd:
-                text, error = self._invoke(t, agent, model, redact_sensitive_text(prompt)[0], cwd)
+            cwd = tempfile.mkdtemp(prefix="edca-study-")
+            text, error = self._invoke(t, agent, model, redact_sensitive_text(prompt)[0], cwd)
         except subprocess.TimeoutExpired:
             error = "等待 Agent 超时，请缩短问题后重试"
         except Exception as exc:
             error = f"调用失败（{type(exc).__name__}），请检查本机 Agent 登录状态"
         finally:
             with self.lock:
-                t.proc = None
+                proc, t.proc = t.proc, None
                 if t.state == "running":
                     t.state = "failed" if error else "complete"
                     t.text, t.error, t.ended = text, error, time.monotonic()
+
+            if cwd:
+                _cleanup(cwd, proc)
 
     def _invoke(self, t, agent, model, prompt, cwd):
         info = self.agents._resolve_agent_info_fast(agent)
@@ -120,6 +144,8 @@ class StudyChat:
                 return "", err or "未找到 Agent"
             if agent == "codex":
                 argv[argv.index("exec")+1:argv.index("exec")+1] = ["--ephemeral", "--ignore-user-config"]
+                if not any(arg.startswith("model_reasoning_effort=") for arg in argv):
+                    argv[-1:-1] = ["-c", "model_reasoning_effort=low"]
             elif agent == "antigravity":
                 # The collaboration setting authorizes MCP. Study turns have no such grant.
                 if "--settings" in argv:
@@ -136,7 +162,7 @@ class StudyChat:
                     stderr=subprocess.PIPE, env=env, **_hidden_win_kwargs())
             try:
                 if agent == "codex":
-                    out, _, rc = _codex_turn(proc, data or b"", 300)
+                    out, diagnostic, rc = _codex_turn(proc, data or b"", 120)
                 else:
                     out, _ = proc.communicate(input=data or b"", timeout=300)
                     rc = proc.returncode
@@ -147,6 +173,14 @@ class StudyChat:
             raw = out.decode("utf-8", errors="replace")
             _, answer = extract_session_and_text_from_jsonl(agent, raw)
             if rc or GroupChatService._extract_json_error(raw, answer) or not answer.strip():
+                if agent == "codex":
+                    cause = (raw + diagnostic.decode("utf-8", "replace")).lower()
+                    if any(s in cause for s in ("401", "unauthorized", "login required")):
+                        return "", "请在电脑端重新登录 Codex"
+                    if any(s in cause for s in ("429", "usage limit", "rate limit")):
+                        return "", "Codex 额度或频率受限，请稍后重试"
+                    if any(s in cause for s in ("connection", "timed out", "stream disconnected")):
+                        return "", "Codex 网络连接中断，请检查电脑网络后重试"
                 return "", "Agent 未能回答，请检查登录、模型和可用额度后重试"
             return answer, ""
         finally:

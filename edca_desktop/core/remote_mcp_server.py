@@ -432,7 +432,40 @@ class RemoteMCPManager:
                             return
 
                         local_client = LocalDaemonClient(data_dir=manager.data_dir, timeout_sec=15.0)
-                        resp = handle_jsonrpc_message(msg, cid, "chatgpt_web", local_client)
+                        remote_da_enabled = bool(st.get("desktop_assistant_enabled") and st.get("desktop_assistant_remote_enabled"))
+                        remote_da_propose = bool(remote_da_enabled and st.get("desktop_assistant_remote_propose_enabled"))
+                        resp = None
+                        if isinstance(msg, dict) and remote_da_enabled:
+                            method_name = msg.get("method")
+                            params_obj = msg.get("params") or {}
+                            if method_name == "tools/call" and isinstance(params_obj, dict):
+                                req_tool = str(params_obj.get("name") or "")
+                                if req_tool in ("desktop_status", "overlay_message", "desktop_stop", "desktop_propose", "desktop_observe", "desktop_point", "desktop_result"):
+                                    da_res = local_client.call(
+                                        "POST",
+                                        "/api/desktop-assistant/remote-tool",
+                                        {"name": req_tool, "arguments": params_obj.get("arguments") or {}},
+                                    )
+                                    is_err = bool(da_res.get("error") or da_res.get("ok") is False)
+                                    resp = {
+                                        "jsonrpc": "2.0",
+                                        "id": msg.get("id"),
+                                        "result": {
+                                            "content": [{"type": "text", "text": json.dumps(da_res, ensure_ascii=False)}],
+                                            "isError": is_err,
+                                        },
+                                    }
+                        if resp is None:
+                            resp = handle_jsonrpc_message(msg, cid, "chatgpt_web", local_client)
+                        if resp is not None and remote_da_enabled and isinstance(msg, dict) and msg.get("method") == "tools/list":
+                            from .desktop_assistant.tools import get_remote_desktop_tools_schema
+                            extra_tools = get_remote_desktop_tools_schema(allow_propose=remote_da_propose)
+                            tools_list = resp.get("result", {}).get("tools")
+                            if isinstance(tools_list, list):
+                                existing_names = {t.get("name") for t in tools_list if isinstance(t, dict)}
+                                for et in extra_tools:
+                                    if et.get("name") not in existing_names:
+                                        tools_list.append(et)
                         if resp is None:
                             # JSON-RPC notification (e.g., notifications/initialized)
                             self._send_bytes(202, b"", "application/json")

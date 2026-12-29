@@ -1,0 +1,313 @@
+"""User-scoped Windows Named Pipe & stdio client for edca-skydive-executor.exe.
+
+Manages the isolated Rust execution process:
+- Spawns edca-skydive-executor.exe on demand with a per-session random user-scoped pipe name.
+- Every request carries session_id, action_id, window_hwnd, frame_id, and expires_at_ms TTL.
+- Streams asynchronous HostEvents (F8 push-to-talk, EmergencyStop, UserTakeover, CardAction, BallAction).
+- Guarantees clean process termination and resource release on stop/close/disconnect.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from .models import anon_id
+
+IS_WINDOWS = sys.platform == "win32"
+
+
+def find_executor_binary() -> Optional[Path]:
+    root = Path(__file__).resolve().parent.parent.parent
+    candidates = [
+        root / "skydive_executor" / "bin" / "edca-skydive-executor.exe",
+        root / "skydive_executor" / "target" / "release" / "edca-skydive-executor.exe",
+        root / "skydive_executor" / "target" / "debug" / "edca-skydive-executor.exe",
+        root / "edca-skydive-executor.exe",
+    ]
+    cargo_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if cargo_target:
+        candidates.insert(1, Path(cargo_target) / "release" / "edca-skydive-executor.exe")
+        candidates.insert(2, Path(cargo_target) / "debug" / "edca-skydive-executor.exe")
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def _now_unix_ms() -> int:
+    return int(time.time() * 1000)
+
+
+class SkydiveExecutorClient:
+    """IPC supervisor for the trimmed SayHand Rust executor process."""
+
+    def __init__(
+        self,
+        *,
+        binary_path: Optional[Path] = None,
+        sim_mode: bool = False,
+        use_named_pipe: bool = True,
+        on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> None:
+        self._binary_path = Path(binary_path) if binary_path else find_executor_binary()
+        self._sim_mode = bool(sim_mode)
+        self._use_named_pipe = bool(use_named_pipe and IS_WINDOWS)
+        self._on_event = on_event
+        self._lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._pipe_name: Optional[str] = None
+        self._pipe_file: Any = None
+        self._event_thread: Optional[threading.Thread] = None
+        self._ready_event = threading.Event()
+        self._ready_payload: Dict[str, Any] = {}
+        self._running = False
+        self._last_error: str = ""
+        self._frame_id: int = 0
+
+    @property
+    def running(self) -> bool:
+        with self._lock:
+            return self._running and self._proc is not None and self._proc.poll() is None
+
+    @property
+    def pipe_name(self) -> Optional[str]:
+        return self._pipe_name
+
+    @property
+    def binary_available(self) -> bool:
+        return self._binary_path is not None and self._binary_path.is_file()
+
+    @property
+    def ready_info(self) -> Dict[str, Any]:
+        with self._lock:
+            return dict(self._ready_payload)
+
+    def start(self, timeout_sec: float = 5.0) -> Dict[str, Any]:
+        with self._lock:
+            if self.running:
+                return {"ok": True, "reused": True, **self._ready_payload}
+            if not self.binary_available:
+                self._last_error = "executor_binary_not_found"
+                return {"ok": False, "error": self._last_error}
+
+            self._ready_event.clear()
+            self._ready_payload = {}
+            self._last_error = ""
+
+            cmd = [str(self._binary_path)]
+            if self._sim_mode:
+                cmd.append("--sim")
+
+            if self._use_named_pipe:
+                self._pipe_name = rf"\\.\pipe\edca_skydive_{os.getpid()}_{secrets.token_hex(6)}"
+                cmd.extend(["--pipe", self._pipe_name])
+            else:
+                self._pipe_name = None
+                cmd.append("--stdio")
+
+            creationflags = 0x08000000 if IS_WINDOWS else 0  # CREATE_NO_WINDOW
+            try:
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    creationflags=creationflags,
+                )
+            except Exception as exc:
+                self._last_error = f"spawn_failed:{type(exc).__name__}"
+                return {"ok": False, "error": self._last_error}
+
+            self._running = True
+            # In --pipe mode, Rust writes HostEvents to stdout; in --stdio mode, HostEvents go to stderr.
+            event_stream = self._proc.stdout if self._use_named_pipe else self._proc.stderr
+            self._event_thread = threading.Thread(
+                target=self._read_events_loop,
+                args=(event_stream,),
+                daemon=True,
+                name="edca-skydive-events",
+            )
+            self._event_thread.start()
+
+        # Connect named pipe (retry briefly until Rust CreateNamedPipeW is listening)
+        if self._use_named_pipe and self._pipe_name:
+            deadline = time.monotonic() + timeout_sec
+            connected = False
+            while time.monotonic() < deadline:
+                if self._proc and self._proc.poll() is not None:
+                    break
+                try:
+                    self._pipe_file = open(self._pipe_name, "r+b", buffering=0)
+                    connected = True
+                    break
+                except OSError:
+                    time.sleep(0.025)
+            if not connected:
+                self.close()
+                self._last_error = "named_pipe_connect_timeout"
+                return {"ok": False, "error": self._last_error}
+
+        if not self._ready_event.wait(timeout=timeout_sec):
+            # Fallback ping verify if Ready event arrived before wait
+            ping = self.send_command("init", {"type": "ping"}, ttl_ms=3000)
+            if not ping.get("ok"):
+                self.close()
+                self._last_error = "executor_ready_timeout"
+                return {"ok": False, "error": self._last_error}
+
+        return {"ok": True, "pipe_name": self._pipe_name, "sim_mode": self._sim_mode, **self.ready_info}
+
+    def _read_events_loop(self, stream: Any) -> None:
+        if stream is None:
+            return
+        try:
+            for raw_line in iter(stream.readline, b""):
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                if ev.get("event") == "ready":
+                    with self._lock:
+                        self._ready_payload = ev
+                    self._ready_event.set()
+                if self._on_event is not None:
+                    try:
+                        self._on_event(ev)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def send_command(
+        self,
+        session_id: str,
+        command: Dict[str, Any],
+        *,
+        window_hwnd: int = 0,
+        frame_id: Optional[int] = None,
+        ttl_ms: int = 8000,
+        action_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if not self.running:
+            return {"ok": False, "error_code": "executor_not_running"}
+
+        aid = action_id or anon_id("act")
+        exp = _now_unix_ms() + max(500, int(ttl_ms)) if ttl_ms > 0 else 0
+        req = {
+            "session_id": str(session_id or ""),
+            "action_id": aid,
+            "window_hwnd": int(window_hwnd or 0),
+            "frame_id": int(self._frame_id if frame_id is None else frame_id),
+            "expires_at_ms": exp,
+            "command": command,
+        }
+        payload = (json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8")
+
+        with self._io_lock:
+            try:
+                if self._use_named_pipe:
+                    if self._pipe_file is None:
+                        return {"ok": False, "error_code": "pipe_not_connected"}
+                    self._pipe_file.write(payload)
+                    self._pipe_file.flush()
+                    resp_line = self._readline_unbuffered(self._pipe_file)
+                else:
+                    assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+                    self._proc.stdin.write(payload)
+                    self._proc.stdin.flush()
+                    resp_line = self._proc.stdout.readline()
+            except Exception as exc:
+                return {"ok": False, "error_code": f"ipc_io_error:{type(exc).__name__}"}
+
+        if not resp_line:
+            return {"ok": False, "error_code": "ipc_disconnected"}
+        try:
+            resp = json.loads(resp_line.decode("utf-8", errors="replace"))
+        except Exception:
+            return {"ok": False, "error_code": "ipc_invalid_json"}
+        if isinstance(resp, dict) and isinstance(resp.get("frame_id"), int):
+            self._frame_id = max(self._frame_id, int(resp["frame_id"]))
+        return resp if isinstance(resp, dict) else {"ok": False, "error_code": "ipc_bad_response"}
+
+    @staticmethod
+    def _readline_unbuffered(f: Any) -> bytes:
+        chunks: List[bytes] = []
+        while True:
+            b = f.read(1)
+            if not b:
+                break
+            chunks.append(b)
+            if b == b"\n":
+                break
+        return b"".join(chunks)
+
+    def close(self) -> None:
+        proc = None
+        pipe_file = None
+        with self._lock:
+            was_running = self._running
+            self._running = False
+            proc = self._proc
+            self._proc = None
+            pipe_file = self._pipe_file
+            self._pipe_file = None
+            self._pipe_name = None
+
+        if was_running and proc is not None and proc.poll() is None:
+            try:
+                # Best-effort graceful shutdown envelope
+                msg = (json.dumps({
+                    "session_id": "",
+                    "action_id": anon_id("bye"),
+                    "window_hwnd": 0,
+                    "frame_id": 0,
+                    "expires_at_ms": 0,
+                    "command": {"type": "shutdown"},
+                }) + "\n").encode("utf-8")
+                if pipe_file is not None:
+                    pipe_file.write(msg)
+                    pipe_file.flush()
+                elif proc.stdin is not None:
+                    proc.stdin.write(msg)
+                    proc.stdin.flush()
+            except Exception:
+                pass
+
+        if pipe_file is not None:
+            try:
+                pipe_file.close()
+            except Exception:
+                pass
+
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass

@@ -151,3 +151,63 @@
 .studyReader > .stRow:last-child {
   flex-wrap: wrap;
 }
+
+.markLayer .ink.hasAnswer {
+  border-bottom: 2px dotted #13b8c9;
+  background: rgba(20, 183, 196, 0.2);
+}
+.studyMark .tagField {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  background: var(--bg-app);
+  color: inherit;
+  font: inherit;
+  border: 1px solid var(--border-hairline);
+  border-radius: 9px;
+  padding: 9px;
+  margin: 6px 0;
+}
+.studyMark .tagForm {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.studyMark .tagForm button {
+  white-space: nowrap;
+  color: var(--accent);
+}
+.studyMark .markAnswers {
+  max-height: 32dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.studyMark .markAnswers b,
+.studyMark .markEntry span {
+  color: var(--accent);
+}
+.studyMark .markAnswers p {
+  margin: 5px 0 12px;
+}
+.studyMark.edit {
+  max-height: 85dvh;
+}
+.studyMark .markHead button {
+  white-space: nowrap;
+}
+
+.study ::selection,
+.studyMark ::selection {
+  color: white !important;
+  background: #145bd6 !important;
+  text-shadow: none !important;
+}
+.study .studyText ::selection,
+.study .studyText::selection {
+  color: transparent !important;
+  background: rgba(16, 104, 255, 0.32) !important;
+}

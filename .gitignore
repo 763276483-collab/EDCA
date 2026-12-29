@@ -30,3 +30,26 @@ edca_desktop/models/voice/**/*.onnx
 backups/
 edca_mobile/
 edca_desktop/net_engine/windows/dist/edca-tsnet.exe
+
+# Local experiments, UI scratch work, caches and generated binaries
+.uiwork/
+edca_2e_lab/
+edca_desktop_2d_mobile_lab/
+edca_desktop_p1_fix/
+edca_desktop_p2a_fix/
+edca_desktop_p2b_lab/
+edca_desktop_p2c_lab/
+edca_desktop_p2c_ui_lab/
+edca_desktop_p2d_lab/
+edca_desktop_r6_staging/
+edca_desktop_r6_trial/
+edca_group_latency_base/
+edca_group_latency_ui/
+edca_mobile_2d_lab/
+edca_desktop/.vite-cache/
+edca_desktop/Microsoft/
+edca_desktop/EDCA.exe
+edca_desktop/skydive_executor/bin/
+edca_desktop/skydive_executor/target/
+edca_desktop/learn/artifacts/
+edca_desktop/third_party/harness2/

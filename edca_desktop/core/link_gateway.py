@@ -204,6 +204,9 @@ class Gateway:
                 return self.dispatch(method, path, {}, {"mode": "memory_only"})
             return self.dispatch(method, path, parse_qs(url.query, max_num_fields=12), body)
         if "chat" in scopes:
+            if peer and method in ("GET", "POST", "DELETE") and re.fullmatch(
+                    r"/api/study/turns/[a-f0-9-]{36}", path):
+                return self.dispatch(method, path, {}, body, mobile_peer=peer)
             if ("memory" in scopes and method == "POST" and
                     re.fullmatch(r"/api/groups/grp_[\w-]+/summarize-handoff", path)):
                 return self.dispatch(method, path, {}, {k: v for k,v in body.items() if k in ("member_id","new_lead_member_id")})

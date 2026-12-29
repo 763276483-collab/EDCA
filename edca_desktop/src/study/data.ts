@@ -1,6 +1,8 @@
 import { edcaApi } from "../api/edcaClient";
 
 export type Note = {
+  anchor?: Mark;
+  started?: number;
   id: string;
   source?: string;
   excerpts?: boolean;
@@ -19,6 +21,7 @@ export type Note = {
   autoSave?: boolean;
 };
 export type Mark = {
+  label?: string;
   id: string;
   page: number;
   start: number;

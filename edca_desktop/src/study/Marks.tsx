@@ -16,10 +16,11 @@ type Spot = { mark: Mark; boxes: Box[] };
 type Popup = { kind: "list" } | { kind: "pick" | "edit"; mark: Mark; box: Box };
 type Props = {
   book: Book;
+  quote: (mark: Mark) => void;
+  answers: { id: string; q: string; a: string; anchor?: Mark }[];
   reader: RefObject<HTMLDivElement>;
   persist: (marks: Mark[]) => Promise<void> | undefined;
   jump: (page: number) => void;
-  quote: (text: string, focus?: boolean) => void;
 };
 const colors = ["gold", "mint", "pink"] as const;
 const names = ["黄色", "绿色", "粉色"];
@@ -80,6 +81,7 @@ function locate(el: HTMLElement, root: HTMLElement, marks: Mark[]): Spot[] {
   const full = root.textContent || "";
   return marks.map((mark) => {
     const boxes: Box[] = [];
+    if (!mark.text) return { mark, boxes };
     let start = mark.start;
     if (!full.startsWith(mark.text, start)) {
       // A rendering change may shift a unique passage. Never guess between duplicates.
@@ -101,8 +103,31 @@ function locate(el: HTMLElement, root: HTMLElement, marks: Mark[]): Spot[] {
     return { mark, boxes };
   });
 }
-export function Marks({ book, reader, persist, jump, quote }: Props) {
-  const marks = book.marks || [];
+export function Marks({ book, reader, persist, jump, quote, answers }: Props) {
+  const marks = [...(book.marks || [])];
+  const same = (a: Mark, b: Mark) =>
+    a.page === b.page && a.start === b.start && a.text === b.text;
+  const replies = (m: Mark) =>
+    answers.filter((n) => n.a && n.anchor && same(n.anchor, m));
+  for (const n of answers)
+    if (n.a && n.anchor && !marks.some((m) => same(m, n.anchor!)))
+      marks.push({ ...n.anchor, color: "mint", body: "", label: undefined });
+  const [filter, filterBy] = useState("");
+  const [pageName, namePage] = useState("");
+  const stored = book.marks || [];
+  const pageMark = stored.find((m) => !m.text && m.page === book.page);
+  function ask(m: Mark) {
+    window.getSelection()?.removeAllRanges();
+    show(null);
+    quote({
+      id: m.id,
+      page: m.page,
+      start: m.start,
+      text: m.text,
+      color: "mint",
+      body: "",
+    });
+  }
   const [spots, setSpots] = useState<Spot[]>([]);
   const [popup, set] = useState<Popup | null>(null);
   const [target, go] = useState("");
@@ -138,6 +163,8 @@ export function Marks({ book, reader, persist, jump, quote }: Props) {
         childList: true,
         subtree: true,
         characterData: true,
+        attributes: true,
+        attributeFilter: ["style"],
       });
     return () => {
       observer.disconnect();
@@ -152,7 +179,15 @@ export function Marks({ book, reader, persist, jump, quote }: Props) {
     const el = reader.current;
     if (!hit || !el) return;
     const box = hit.boxes[0];
+    if (!hit.mark.text) {
+      el.scrollTop = 0;
+      el.scrollLeft = 0;
+      go("");
+      return;
+    }
     if (!box && !content(el)?.textContent) return;
+    if (box && el.scrollWidth > el.clientWidth)
+      el.scrollLeft = Math.max(0, box.left - 32);
     go("");
     if (box) el.scrollTop = Math.max(0, box.top - el.clientHeight * 0.32);
     show({
@@ -189,7 +224,6 @@ export function Marks({ book, reader, persist, jump, quote }: Props) {
       if (!root) return;
       const picked = selection(root, el!, book.page);
       if (picked) {
-        quote(picked.selected);
         show({ kind: "pick", mark: picked.mark, box: picked.box });
         return;
       }
@@ -204,19 +238,98 @@ export function Marks({ book, reader, persist, jump, quote }: Props) {
     function move(e: MouseEvent) {
       el!.classList.toggle("overMark", !!at(e));
     }
+    // Android selection handles update the range without firing mouseup.
+    function changed() {
+      const root = content(el!);
+      if (!root) return;
+      const picked = selection(root, el!, book.page);
+      if (picked) show({ kind: "pick", mark: picked.mark, box: picked.box });
+    }
+    // Some WebViews don't create a native selection after a stationary long press.
+    let hold: { x: number; y: number; time: number } | undefined;
+    function start(e: TouchEvent) {
+      const p = e.touches[0];
+      hold =
+        e.touches.length === 1
+          ? { x: p.clientX, y: p.clientY, time: performance.now() }
+          : undefined;
+    }
+    function cancel() {
+      hold = undefined;
+    }
+    function drag(e: TouchEvent) {
+      if (!hold) return;
+      const p = e.touches[0];
+      if (
+        e.touches.length !== 1 ||
+        Math.hypot(p.clientX - hold.x, p.clientY - hold.y) > 9
+      )
+        cancel();
+    }
+    function finish(e: TouchEvent) {
+      const p = hold;
+      cancel();
+      if (!p || performance.now() - p.time < 420) return;
+      const root = content(el!),
+        sel = window.getSelection();
+      if (!root || !sel || selection(root, el!, book.page)) return;
+      const r = document.caretRangeFromPoint?.(p.x, p.y);
+      if (
+        !r ||
+        r.startContainer.nodeType !== Node.TEXT_NODE ||
+        !root.contains(r.startContainer)
+      )
+        return;
+      const value = r.startContainer.textContent || "";
+      const matches = Array.from(
+        value.matchAll(/[a-z0-9]+(?:[-'’][a-z0-9]+)*|[^\s]/giu),
+      );
+      const word =
+        matches.find(
+          (x) =>
+            x.index! <= r.startOffset && r.startOffset < x.index! + x[0].length,
+        ) || matches.find((x) => x.index! + x[0].length === r.startOffset);
+      if (!word) return;
+      r.setStart(r.startContainer, word.index!);
+      r.setEnd(r.startContainer, word.index! + word[0].length);
+      if (
+        !Array.from(r.getClientRects()).some(
+          (b) =>
+            p.x > b.left - 6 &&
+            p.x < b.right + 6 &&
+            p.y > b.top - 8 &&
+            p.y < b.bottom + 8,
+        )
+      )
+        return;
+      if (e.cancelable) e.preventDefault();
+      sel.removeAllRanges();
+      sel.addRange(r);
+      changed();
+    }
+    el.addEventListener("touchstart", start, { passive: true });
+    el.addEventListener("touchmove", drag, { passive: true });
+    el.addEventListener("touchcancel", cancel);
+    el.addEventListener("touchend", finish, { passive: false });
+    document.addEventListener("selectionchange", changed);
     el.addEventListener("mouseup", up);
     el.addEventListener("mousemove", move);
     return () => {
+      el.removeEventListener("touchstart", start);
+      el.removeEventListener("touchmove", drag);
+      el.removeEventListener("touchcancel", cancel);
+      el.removeEventListener("touchend", finish);
+      document.removeEventListener("selectionchange", changed);
       el.removeEventListener("mouseup", up);
       el.removeEventListener("mousemove", move);
     };
-  }, [spots, book.page, book.marks, quote]);
+  }, [spots, book.page, book.marks]);
   function save(m: Mark, remove = false) {
     const list = remove
-      ? marks.filter((v) => v.id !== m.id)
-      : marks.some((v) => v.id === m.id)
-        ? marks.map((v) => (v.id === m.id ? m : v))
-        : [...marks, m];
+      ? stored.filter((v) => v.id !== m.id)
+      : stored.some((v) => v.id === m.id)
+        ? stored.map((v) => (v.id === m.id ? m : v))
+        : [...stored, m];
     const seq = ++revision.current;
     status("保存中…");
     persist(list)
@@ -240,7 +353,6 @@ export function Marks({ book, reader, persist, jump, quote }: Props) {
         x.start === mark.start && x.page === mark.page && x.text === mark.text,
     );
     window.getSelection()?.removeAllRanges();
-    quote("");
     show(write ? { kind: "edit", mark: same || mark, box } : null);
     if (!same) save(mark);
   }
@@ -273,20 +385,26 @@ export function Marks({ book, reader, persist, jump, quote }: Props) {
         y = top - 16;
       } else if (y + h > window.innerHeight - 10) y = top - h - 9;
       card!.style.left = clamp(x, 8, window.innerWidth - w - 8) + "px";
-      card!.style.top = clamp(y, 8, window.innerHeight - h - 8) + "px";
+      const viewport = window.visualViewport;
+      const offset = viewport?.offsetTop || 0;
+      card!.style.top =
+        clamp(
+          y,
+          offset + 8,
+          offset + (viewport?.height || window.innerHeight) - h - 8,
+        ) + "px";
     }
     function dismiss(e: PointerEvent) {
       const node = e.target as Node;
       if (!card!.contains(node) && !trigger.current?.contains(node)) show(null);
     }
     function key(e: KeyboardEvent) {
-      if (e.key === "Escape" && !e.isComposing) show(null);
+      if (e.key === "Escape" && !e.isComposing) {
+        window.getSelection()?.removeAllRanges();
+        show(null);
+      }
     }
     function scroll() {
-      if (popup?.kind === "pick") {
-        show(null);
-        return;
-      }
       place();
     }
     place();
@@ -294,12 +412,16 @@ export function Marks({ book, reader, persist, jump, quote }: Props) {
     size.observe(card);
     document.addEventListener("pointerdown", dismiss, true);
     document.addEventListener("keydown", key);
+    window.visualViewport?.addEventListener("resize", place);
+    window.visualViewport?.addEventListener("scroll", place);
     window.addEventListener("resize", place);
     el.addEventListener("scroll", scroll);
     return () => {
       size.disconnect();
       document.removeEventListener("pointerdown", dismiss, true);
       document.removeEventListener("keydown", key);
+      window.visualViewport?.removeEventListener("resize", place);
+      window.visualViewport?.removeEventListener("scroll", place);
       window.removeEventListener("resize", place);
       el.removeEventListener("scroll", scroll);
     };
@@ -311,10 +433,14 @@ export function Marks({ book, reader, persist, jump, quote }: Props) {
       <button
         ref={trigger}
         title="查看这份资料的所有标记"
-        onClick={() => show(popup?.kind === "list" ? null : { kind: "list" })}
+        onClick={() => {
+          filterBy("");
+          namePage(pageMark?.label || "");
+          show(popup?.kind === "list" ? null : { kind: "list" });
+        }}
       >
         <StickyNote size={14} />
-        批注与高亮 {marks.length}
+        标签与批注 {marks.length}
       </button>
       {el &&
         createPortal(
@@ -326,6 +452,7 @@ export function Marks({ book, reader, persist, jump, quote }: Props) {
                   className={
                     "ink " +
                     s.mark.color +
+                    (replies(s.mark).length ? " hasAnswer" : "") +
                     (marks.find((m) => m.id === s.mark.id)?.body
                       ? " written"
                       : "")
@@ -355,20 +482,14 @@ export function Marks({ book, reader, persist, jump, quote }: Props) {
               <>
                 <button onClick={() => markPicked(false)}>
                   <Highlighter size={15} />
-                  高亮
+                  标注
                 </button>
                 <button onClick={() => markPicked(true)}>
                   <PenLine size={15} />
                   写批注
                 </button>
-                <button
-                  onClick={() => {
-                    quote(popup.mark.text, true);
-                    show(null);
-                  }}
-                >
-                  <MessageSquarePlus size={15} />
-                  提问
+                <button onClick={() => ask(popup.mark)}>
+                  <MessageSquarePlus size={15} />问 AI
                 </button>
               </>
             )}
@@ -391,9 +512,27 @@ export function Marks({ book, reader, persist, jump, quote }: Props) {
                   </button>
                 </div>
                 <blockquote className={active.color}>{active.text}</blockquote>
+                {replies(active).length > 0 && (
+                  <div className="markAnswers">
+                    {replies(active).map((n) => (
+                      <div key={n.id}>
+                        <b>{n.q}</b>
+                        <p>{n.a}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <input
+                  className="tagField"
+                  aria-label="段落标签"
+                  placeholder="段落标签（可选）"
+                  maxLength={60}
+                  value={active.label || ""}
+                  onChange={(e) => edit({ ...active, label: e.target.value })}
+                />
                 <textarea
                   key={active.id}
-                  autoFocus
+                  autoFocus={!active.body && !replies(active).length}
                   aria-label="批注内容"
                   placeholder="写下你的理解、疑问或提醒…"
                   value={active.body}
@@ -415,12 +554,15 @@ export function Marks({ book, reader, persist, jump, quote }: Props) {
                     </>
                   ) : (
                     <>
-                      <button
-                        aria-label="删除标记"
-                        onClick={() => askDelete(true)}
-                      >
-                        <Trash2 size={15} />
-                      </button>
+                      <button onClick={() => ask(active)}>问 AI</button>
+                      {stored.some((m) => m.id === active.id) && (
+                        <button
+                          aria-label="删除标记"
+                          onClick={() => askDelete(true)}
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      )}
                       <span aria-live="polite">
                         {saving || "仅本机 · 自动保存"}
                       </span>
@@ -435,15 +577,75 @@ export function Marks({ book, reader, persist, jump, quote }: Props) {
             {popup.kind === "list" && (
               <>
                 <div className="markHead">
-                  <b>批注与高亮</b>
+                  <b>标签与批注</b>
                   <span>{marks.length} 处</span>
                   <button aria-label="关闭标记列表" onClick={() => show(null)}>
                     <X size={16} />
                   </button>
                 </div>
-                {!marks.length && <p>选中原文，点击「高亮」或「写批注」。</p>}
+                <form
+                  className="tagForm"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const label = pageName.trim() || "第 " + book.page + " 页";
+                    save({
+                      id: pageMark?.id || uid(),
+                      page: book.page,
+                      start: -1,
+                      text: "",
+                      body: "",
+                      label,
+                      color: "pink",
+                    });
+                    namePage(label);
+                    filterBy("");
+                  }}
+                >
+                  <input
+                    className="tagField"
+                    placeholder={"第 " + book.page + " 页标签"}
+                    aria-label="页标签"
+                    value={pageName}
+                    maxLength={60}
+                    onChange={(e) => namePage(e.target.value)}
+                  />
+                  <button>{pageMark ? "改名" : "收藏本页"}</button>
+                  {pageMark && (
+                    <button
+                      type="button"
+                      aria-label="删除页标签"
+                      onClick={() => {
+                        save(pageMark, true);
+                        namePage("");
+                      }}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  )}
+                </form>
+                <small aria-live="polite">{saving}</small>
+                <input
+                  className="tagField"
+                  type="search"
+                  placeholder="搜索标签、批注和问答"
+                  value={filter}
+                  onChange={(e) => filterBy(e.target.value)}
+                />
+                {!marks.length && (
+                  <p>选文后写批注可命名段落。问答会自动标到原句。</p>
+                )}
                 {marks
-                  .slice()
+                  .filter((m) =>
+                    [
+                      m.label,
+                      m.text,
+                      m.body,
+                      ...replies(m).flatMap((n) => [n.q, n.a]),
+                    ]
+                      .join(" ")
+                      .toLowerCase()
+                      .includes(filter.trim().toLowerCase()),
+                  )
                   .sort((a, b) => a.page - b.page || a.start - b.start)
                   .map((m) => (
                     <button
@@ -458,7 +660,16 @@ export function Marks({ book, reader, persist, jump, quote }: Props) {
                       <small>
                         第 {m.page} 页 · {m.text.slice(0, 44)}
                       </small>
-                      {m.body.slice(0, 88) || "仅高亮"}
+                      {m.label && <b>{m.label} · </b>}
+                      {m.body.slice(0, 88) ||
+                        (!m.text ? "整页" : replies(m).length ? "" : "仅标注")}
+                      {replies(m).length > 0 && (
+                        <span>
+                          {" "}
+                          AI · {replies(m)[0].q.slice(0, 55)} (
+                          {replies(m).length})
+                        </span>
+                      )}
                     </button>
                   ))}
               </>

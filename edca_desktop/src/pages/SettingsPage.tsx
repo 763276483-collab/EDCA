@@ -77,6 +77,315 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   };
 
+  const [assistant, setAssistant] = useState<{
+    enabled: boolean;
+    remote_enabled: boolean;
+    engine?: "legacy_note" | "skydive_voice";
+    ptt_hotkey?: string;
+    continuous_voice?: boolean;
+    external_vision?: boolean;
+    continuous_watch?: boolean;
+    allowed_apps?: string[];
+    skydive?: {
+      active: boolean;
+      executor_running: boolean;
+      executor_binary_available?: boolean;
+      hotkey_conflict?: boolean;
+      allowed_apps?: string[];
+      bar_visible?: boolean;
+      last_diagnosis?: {
+        error_code: string;
+        user_message: string;
+        resolution?: {
+          id: string;
+          kind: string;
+          label: string;
+          app_name?: string;
+        } | null;
+      } | null;
+      voice?: { asr?: { available: boolean; reason?: string } };
+      metrics?: Record<string, { count: number; median_ms: number | null; p95_ms: number | null }>;
+    };
+  } | null>(null);
+  const [assistantNotice, setAssistantNotice] = useState("");
+  const [assistantBusy, setAssistantBusy] = useState(false);
+  const [showLegacyFallback, setShowLegacyFallback] = useState(false);
+  const [newAllowedApp, setNewAllowedApp] = useState("");
+
+  // Skydive connected model selector state
+  const [modelCatalog, setModelCatalog] = useState<any>(null);
+  const [modelProvider, setModelProvider] = useState("local_rules");
+  const [modelName, setModelName] = useState("");
+  const [modelEffort, setModelEffort] = useState("");
+  const [modelServiceTier, setModelServiceTier] = useState("");
+  const [modelBaseUrl, setModelBaseUrl] = useState("");
+  const [visionModel, setVisionModel] = useState("");
+  const [modelApiKey, setModelApiKey] = useState("");
+  const [modelBusy, setModelBusy] = useState(false);
+  const [modelMsg, setModelMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const loadSkydiveModel = (refresh = false) =>
+    edcaApi
+      .skydiveGetModel(refresh)
+      .then((cat) => {
+        setModelCatalog(cat);
+        const cur = cat?.current;
+        if (cur) {
+          setModelProvider(cur.provider || "local_rules");
+          setModelName(cur.model || "");
+          setModelEffort(cur.effort || "");
+          setModelServiceTier(cur.service_tier || "");
+          setModelBaseUrl(cur.base_url || "");
+          setVisionModel(cur.vision_model || "");
+        }
+      })
+      .catch(() => {});
+
+  const loadAssistant = () =>
+    edcaApi.getDesktopAssistantStatus().then(setAssistant).catch(() => {
+      setAssistantNotice("无法读取 Skydive 状态，请检查 EDCA 后台。");
+    });
+
+  useEffect(() => {
+    void loadAssistant();
+    void loadSkydiveModel(false);
+    const onSync = () => {
+      void loadAssistant();
+      void loadSkydiveModel(false);
+    };
+    window.addEventListener("edca:skydive-change", onSync);
+    return () => window.removeEventListener("edca:skydive-change", onSync);
+  }, []);
+
+  const selectedProviderMeta =
+    (modelCatalog?.providers || []).find((p: any) => p.id === modelProvider) || null;
+
+  const handleProviderChange = (nextProv: string) => {
+    setModelProvider(nextProv);
+    setModelApiKey("");
+    setModelMsg(null);
+    const meta = (modelCatalog?.providers || []).find((p: any) => p.id === nextProv);
+    if (nextProv === "local_rules") {
+      setModelName("");
+      setModelEffort("");
+      setModelServiceTier("");
+      setModelBaseUrl("");
+      setVisionModel("");
+    } else if (meta) {
+      const defModel = meta.default_model || meta.models?.[0]?.id || "";
+      setModelName(defModel);
+      const embMatch = nextProv === "antigravity"
+        ? defModel.match(/-(none|minimal|low|medium|high|xhigh|max)$/i)
+        : null;
+      setModelEffort(embMatch ? embMatch[1].toLowerCase() : (nextProv === "codex" ? "low" : ""));
+      setModelServiceTier(nextProv === "codex" ? "default" : "");
+      setModelBaseUrl(meta.default_base_url || "");
+      if (nextProv !== "openai_compatible") setVisionModel("");
+    }
+  };
+
+  const handleModelNameChange = (nextModel: string) => {
+    setModelName(nextModel);
+    if (modelProvider === "antigravity") {
+      const m = nextModel.match(/-(none|minimal|low|medium|high|xhigh|max)$/i);
+      setModelEffort(m ? m[1].toLowerCase() : "");
+    }
+  };
+
+  const handleEffortChange = (nextEffort: string) => {
+    setModelEffort(nextEffort);
+    if (modelProvider === "antigravity" && nextEffort && modelName) {
+      const m = modelName.match(/^(.+)-(none|minimal|low|medium|high|xhigh|max)$/i);
+      if (m) {
+        const candidate = `${m[1]}-${nextEffort}`;
+        const list = (selectedProviderMeta?.models || []) as Array<{ id: string }>;
+        if (list.some((x) => x.id === candidate)) {
+          setModelName(candidate);
+        }
+      }
+    }
+  };
+
+  const handleSaveSkydiveModel = async (opts?: { clearKey?: boolean }) => {
+    if (modelBusy) return;
+    setModelBusy(true);
+    setModelMsg(null);
+    try {
+      const payload: Record<string, unknown> = {
+        provider: modelProvider,
+        model: modelName.trim(),
+        effort: modelEffort.trim(),
+        service_tier: modelProvider === "codex" ? (modelServiceTier.trim() || "default") : "",
+        base_url: modelBaseUrl.trim(),
+        vision_model: visionModel.trim(),
+      };
+      if (opts?.clearKey) {
+        payload.clear_api_key = true;
+      } else if (modelApiKey.trim()) {
+        payload.api_key = modelApiKey.trim();
+      }
+      const res = await edcaApi.skydiveSaveModel(payload as any);
+      setModelCatalog(res);
+      setModelApiKey("");
+      if (res?.current) {
+        setModelProvider(res.current.provider || "local_rules");
+        setModelName(res.current.model || "");
+        setModelEffort(res.current.effort || "");
+        setModelServiceTier(res.current.service_tier || "");
+        setModelBaseUrl(res.current.base_url || "");
+        setVisionModel(res.current.vision_model || "");
+      }
+      await loadAssistant();
+      window.dispatchEvent(new CustomEvent("edca:skydive-change"));
+      setModelMsg({
+        ok: true,
+        text: opts?.clearKey
+          ? "已清除保存的 API Key 并更新配置。"
+          : `已保存并实时生效：${res?.current?.display_label || modelProvider}`,
+      });
+    } catch (err: any) {
+      setModelMsg({ ok: false, text: err?.message || "保存模型配置失败，请检查地址与参数。" });
+    } finally {
+      setModelBusy(false);
+    }
+  };
+
+  const handleTestSkydiveModel = async () => {
+    if (modelBusy) return;
+    setModelBusy(true);
+    setModelMsg(null);
+    try {
+      const res = await edcaApi.skydiveTestModel({
+        provider: modelProvider,
+        model: modelName.trim(),
+        effort: modelEffort.trim(),
+        service_tier: modelProvider === "codex" ? (modelServiceTier.trim() || "default") : "",
+        base_url: modelBaseUrl.trim(),
+        vision_model: visionModel.trim(),
+        api_key: modelApiKey.trim() || undefined,
+      });
+      if (res?.ok) {
+        const tierInfo = res?.verified_service_tier
+          ? ` · 实测档位：${res.verified_service_tier}`
+          : "";
+        const modelInfo = res?.model ? ` · 模型：${res.model}` : "";
+        setModelMsg({
+          ok: true,
+          text: `连通正常（${res.latency_ms ?? 0} ms${modelInfo}${tierInfo}）· 回复：${res.reply_preview || "OK"}`,
+        });
+      } else {
+        setModelMsg({ ok: false, text: `连通失败：${res?.error || "未知错误"}` });
+      }
+    } catch (err: any) {
+      setModelMsg({ ok: false, text: `测试异常：${err?.message || "请检查网络或后台状态"}` });
+    } finally {
+      setModelBusy(false);
+    }
+  };
+
+  const changeAssistant = async (
+    action:
+      | "skydive_toggle"
+      | "skydive_preview"
+      | "skydive_input_bar"
+      | "skydive_stop"
+      | "skydive_add_app"
+      | "skydive_remove_app"
+      | "legacy_open"
+      | "remote_enabled"
+      | "ptt_hotkey"
+      | "continuous_voice"
+      | "external_vision"
+      | "continuous_watch",
+    value: unknown = true
+  ) => {
+    if (assistantBusy) return;
+    setAssistantBusy(true);
+    setAssistantNotice("");
+    try {
+      if (action === "skydive_toggle") {
+        const nextOn = Boolean(value);
+        const r = await edcaApi.skydiveToggle(nextOn);
+        await loadAssistant();
+        window.dispatchEvent(new CustomEvent("edca:skydive-change"));
+        setAssistantNotice(
+          !nextOn
+            ? "已关闭 Skydive 并释放热键、麦克风与屏幕悬浮球。"
+            : r?.hotkey_conflict
+            ? "Skydive 已开启，但当前按键热键有冲突，请在下方切换热键。"
+            : "Skydive 已开启 · 顶部小球已就绪，点击小球或下方按钮可打开底部悬浮打字条，按住热键说话，Ctrl+Alt+Esc 随时中断。"
+        );
+      } else if (action === "skydive_input_bar") {
+        await edcaApi.skydiveInputBar({ visible: Boolean(value), focus: Boolean(value) });
+        await loadAssistant();
+        window.dispatchEvent(new CustomEvent("edca:skydive-change"));
+        setAssistantNotice(
+          Boolean(value)
+            ? "已打开屏幕底部悬浮打字条（Enter 发送，Shift+Enter 换行，Esc 收起，与语音共用同一执行链路）。"
+            : "已收起底部悬浮打字条。"
+        );
+      } else if (action === "skydive_preview") {
+        await edcaApi.skydivePreviewEffect();
+        await loadAssistant();
+        window.dispatchEvent(new CustomEvent("edca:skydive-change"));
+        setAssistantNotice("已在屏幕展示 Skydive 逐字打字、虚拟目标指针与独立回复卡片效果（零键鼠动作）。");
+      } else if (action === "skydive_stop") {
+        await edcaApi.skydiveStop("settings_stop", false);
+        await loadAssistant();
+        setAssistantNotice("已立即停止当前动作队列（不会自动恢复）。");
+      } else if (action === "skydive_add_app") {
+        const clean = String(value || "").trim().toLowerCase();
+        if (!clean) {
+          setAssistantNotice("请输入应用进程名（例如 msedge.exe 或 notepad.exe）。");
+        } else {
+          const r = await edcaApi.skydiveAuthorizeApp(clean);
+          if (r?.ok) {
+            setNewAllowedApp("");
+            await loadAssistant();
+            setAssistantNotice(`已授权应用：${clean}`);
+          } else {
+            setAssistantNotice(`无法授权 ${clean}：${r?.error || "该应用属于永久禁止操控的敏感/终端程序"}`);
+          }
+        }
+      } else if (action === "skydive_remove_app") {
+        const targetApp = String(value || "").trim().toLowerCase();
+        const currentApps = assistant?.allowed_apps || assistant?.skydive?.allowed_apps || [];
+        const nextApps = currentApps.filter((a) => a.toLowerCase() !== targetApp);
+        const result = await edcaApi.patchDesktopAssistantConfig({ desktop_assistant_allowed_apps: nextApps });
+        setAssistant(result.status);
+        if (result?.status?.skydive?.active) {
+          await edcaApi.skydiveStart();
+          await loadAssistant();
+        }
+        setAssistantNotice(`已移除授权应用：${targetApp}`);
+      } else if (action === "legacy_open") {
+        await edcaApi.patchDesktopAssistantConfig({
+          desktop_assistant_enabled: true,
+          desktop_assistant_engine: "legacy_note",
+        });
+        await edcaApi.showDesktopAssistant();
+        await loadAssistant();
+        window.dispatchEvent(new CustomEvent("edca:skydive-change"));
+        setAssistantNotice("已回退并打开旧版测试便笺悬浮窗（Skydive 独立进程已关闭）。");
+      } else {
+        const result = await edcaApi.patchDesktopAssistantConfig({ ["desktop_assistant_" + action]: value });
+        setAssistant(result.status);
+        // Live-rebind hotkey/modes seamlessly if Skydive is currently running
+        if (result?.status?.skydive?.active && ["ptt_hotkey", "continuous_voice", "external_vision", "continuous_watch"].includes(action)) {
+          await edcaApi.skydiveStart();
+          await loadAssistant();
+          setAssistantNotice("配置已实时生效并重新绑定到当前 Skydive 会话。");
+        }
+        window.dispatchEvent(new CustomEvent("edca:skydive-change"));
+      }
+    } catch {
+      setAssistantNotice("操作未完成，请重试或检查本机后台。");
+      void loadAssistant();
+    } finally {
+      setAssistantBusy(false);
+    }
+  };
+
   if (!st) {
     return (
       <div className="edca-main settings-loading">
@@ -98,6 +407,494 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
       <div className="timeline-scroll">
         <div className="settings-wrap">
+          <section id="skydive-settings" className="settings-section-card">
+            <div className="settings-section-head">
+              <div>
+                <h3 className="settings-section-title">Skydive · 语音与屏幕操控</h3>
+                <p className="settings-section-desc">
+                  基于 SayHand 裁剪执行层：开启后在屏幕顶部显示悬浮球，支持屏幕逐字发光打字、箭头指示与本机语音操控（也可在最顶部导航栏一键开关）。
+                </p>
+              </div>
+              {assistant && (
+                <ToggleSwitch
+                  checked={Boolean(assistant.skydive?.active)}
+                  ariaLabel="Skydive"
+                  onChange={(v) => void changeAssistant("skydive_toggle", v)}
+                />
+              )}
+            </div>
+            {assistant && <>
+              {(assistant.continuous_watch || assistant.skydive?.last_diagnosis) && (
+                <div className="skydive-diag-banner" role="alert">
+                  <div>
+                    <div className="skydive-diag-title">
+                      {assistant.skydive?.last_diagnosis?.user_message || "连续看屏实验限制已开启（当前禁止点击与输入）"}
+                    </div>
+                    <div className="skydive-diag-detail">
+                      {assistant.skydive?.last_diagnosis?.error_code
+                        ? `状态码：${assistant.skydive.last_diagnosis.error_code}`
+                        : "当前开启了「连续看屏（仅指示和移动）」，系统会自动拦截所有点击、打字和滚轮操作。如需正常键鼠控制，请关闭该开关。"}
+                    </div>
+                  </div>
+                  <div className="skydive-diag-actions">
+                    {(assistant.continuous_watch ||
+                      assistant.skydive?.last_diagnosis?.resolution?.id === "disable_continuous_watch") && (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={assistantBusy}
+                        onClick={() => void changeAssistant("continuous_watch", false)}
+                      >
+                        切回键鼠控制
+                      </button>
+                    )}
+                    {assistant.skydive?.last_diagnosis?.resolution?.kind === "authorize_app" &&
+                      assistant.skydive?.last_diagnosis?.resolution?.app_name && (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        disabled={assistantBusy}
+                        onClick={() =>
+                          void changeAssistant(
+                            "skydive_add_app",
+                            assistant.skydive?.last_diagnosis?.resolution?.app_name || ""
+                          )
+                        }
+                      >
+                        {assistant.skydive?.last_diagnosis?.resolution?.label || "授权该窗口"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">悬浮打字条与屏幕提示</div>
+                  <div className="settings-row-sub">
+                    {assistant.skydive?.active
+                      ? "切到已授权的窗口，按住语音热键说「向下滚一屏」，也可以点悬浮球打字。"
+                      : "开启顶部栏或此处开关即可直接弹出屏幕悬浮球，也可直接打开底部悬浮打字条或预览屏幕回复卡片。"}
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                  <button type="button" className="btn btn-primary" disabled={assistantBusy}
+                    onClick={() => void changeAssistant("skydive_input_bar", true)}>
+                    打开悬浮打字条
+                  </button>
+                  <button type="button" className="btn" disabled={assistantBusy}
+                    onClick={() => void changeAssistant("skydive_preview")}>
+                    体验回复卡片
+                  </button>
+                  {assistant.skydive?.active && (
+                    <button type="button" className="btn" disabled={assistantBusy}
+                      onClick={() => void changeAssistant("skydive_stop")}>立即停止</button>
+                  )}
+                </div>
+              </div>
+
+              {/* Skydive 接入模型配置面板 */}
+              <div id="skydive-model-config" className="skydive-model-panel">
+                <div className="skydive-model-head">
+                  <div>
+                    <div className="settings-row-title">接入模型配置</div>
+                    <div className="settings-row-sub">
+                      本地键鼠指令优先走离线规则（零延迟）；自然语言提问与屏幕回复可接入任意模型，API 密钥仅存本机 Windows 凭据管理器。
+                    </div>
+                  </div>
+                  <div className="skydive-model-badges">
+                    <span className="settings-tool-tag accent">
+                      当前模型：{modelCatalog?.current?.display_label || "本地规则（离线）"}
+                    </span>
+                    <span className={modelCatalog?.current?.asr?.available ? "chip chip-ok" : "chip chip-warn"}>
+                      语音识别：{modelCatalog?.current?.asr?.model_name || "Paraformer ASR"}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="skydive-model-grid">
+                  <div className="skydive-model-field">
+                    <label className="skydive-model-label" htmlFor="skydive-provider-select">
+                      模型提供方
+                    </label>
+                    <select
+                      id="skydive-provider-select"
+                      className="skydive-model-select"
+                      value={modelProvider}
+                      disabled={modelBusy}
+                      onChange={(e) => handleProviderChange(e.target.value)}
+                    >
+                      {(modelCatalog?.providers || [
+                        { id: "local_rules", label: "仅本地规则（纯离线）", available: true },
+                        { id: "codex", label: "Codex CLI（本机已登录）", available: true },
+                        { id: "antigravity", label: "Antigravity CLI（本机 agy）", available: true },
+                        { id: "dsh", label: "DeepSeek Harness（本机 dsh）", available: true },
+                        { id: "minimax", label: "MiniMax 对话 API", available: true },
+                        { id: "openai_compatible", label: "自定义 OpenAI 兼容 API", available: true },
+                      ]).map((p: any) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}{p.available === false ? "（未检测到）" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {modelProvider !== "local_rules" && (
+                    <div className="skydive-model-field">
+                      <label className="skydive-model-label" htmlFor="skydive-model-select">
+                        模型名称（可下拉选择或手动填写）
+                      </label>
+                      {selectedProviderMeta?.models?.length > 0 && modelProvider !== "openai_compatible" ? (
+                        <select
+                          id="skydive-model-select"
+                          className="skydive-model-select"
+                          value={modelName}
+                          disabled={modelBusy}
+                          onChange={(e) => handleModelNameChange(e.target.value)}
+                        >
+                          <option value="">沿用该提供方默认模型</option>
+                          {modelName && !selectedProviderMeta.models.some((m: any) => m.id === modelName) && (
+                            <option value={modelName}>{modelName}（当前配置）</option>
+                          )}
+                          {selectedProviderMeta.models.map((m: any) => (
+                            <option key={m.id} value={m.id}>
+                              {m.label || m.id}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          id="skydive-model-select"
+                          className="skydive-model-input"
+                          value={modelName}
+                          disabled={modelBusy}
+                          onChange={(e) => handleModelNameChange(e.target.value)}
+                          placeholder="例如 deepseek-chat / gpt-4o-mini / qwen2.5:7b"
+                        />
+                      )}
+                    </div>
+                  )}
+
+                  {(modelProvider === "codex" || modelProvider === "antigravity") &&
+                    selectedProviderMeta?.supports_reasoning_effort && (
+                      <div className="skydive-model-field">
+                        <label className="skydive-model-label" htmlFor="skydive-effort-select">
+                          思考强度（Reasoning Effort）
+                        </label>
+                        <select
+                          id="skydive-effort-select"
+                          className="skydive-model-select"
+                          value={modelEffort}
+                          disabled={modelBusy}
+                          onChange={(e) => handleEffortChange(e.target.value)}
+                        >
+                          {(selectedProviderMeta.effort_options || [
+                            { id: "", label: "沿用默认推理强度" },
+                            { id: "low", label: "轻度 (low)" },
+                            { id: "medium", label: "中度 (medium)" },
+                            { id: "high", label: "深度 (high)" },
+                            { id: "xhigh", label: "极深 (xhigh)" },
+                          ]).map((opt: any) => (
+                            <option key={opt.id || "_default"} value={opt.id}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                  {modelProvider === "codex" && (
+                    <div className="skydive-model-field">
+                      <label className="skydive-model-label" htmlFor="skydive-tier-select">
+                        速度档位（Service Tier · 与模型独立）
+                      </label>
+                      <select
+                        id="skydive-tier-select"
+                        className="skydive-model-select"
+                        value={modelServiceTier || "default"}
+                        disabled={modelBusy}
+                        onChange={(e) => setModelServiceTier(e.target.value)}
+                      >
+                        <option value="default">标准速度 (default)</option>
+                        <option value="fast">快速档位 (fast / priority)</option>
+                      </select>
+                      <span className="skydive-field-hint">
+                        模型与速度档位独立生效：选择 gpt-6.1-terra 不会自动开启 Fast，需在此显式切换。
+                      </span>
+                    </div>
+                  )}
+
+                  {modelProvider === "openai_compatible" && (modelCatalog?.presets || []).length > 0 && (
+                    <div className="skydive-model-field full">
+                      <span className="skydive-model-label">快捷预设</span>
+                      <div className="skydive-preset-row">
+                        {(modelCatalog.presets as any[]).map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className="skydive-preset-chip"
+                            disabled={modelBusy}
+                            onClick={() => {
+                              setModelBaseUrl(preset.base_url || "");
+                              setModelName(preset.model || "");
+                              setVisionModel(preset.vision_model || "");
+                              setModelMsg(null);
+                            }}
+                          >
+                            {preset.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {(modelProvider === "openai_compatible" || modelProvider === "minimax") && (
+                    <>
+                      <div className="skydive-model-field">
+                        <label className="skydive-model-label" htmlFor="skydive-base-url">
+                          API Base URL
+                        </label>
+                        <input
+                          id="skydive-base-url"
+                          className="skydive-model-input"
+                          value={modelBaseUrl}
+                          disabled={modelBusy}
+                          onChange={(e) => setModelBaseUrl(e.target.value)}
+                          placeholder={
+                            modelProvider === "minimax"
+                              ? "https://api.minimax.cn/v1"
+                              : "https://api.deepseek.com/v1"
+                          }
+                        />
+                      </div>
+
+                      <div className="skydive-model-field">
+                        <label className="skydive-model-label" htmlFor="skydive-api-key">
+                          API Key（
+                          {selectedProviderMeta?.api_key_configured
+                            ? selectedProviderMeta?.api_key_source === "voice_minimax_shared"
+                              ? `已自动复用语音页密钥 ${selectedProviderMeta.api_key_hint}`
+                              : `已安全保存 ${selectedProviderMeta.api_key_hint}`
+                            : "仅存 Windows 凭据管理器，本机 Ollama 可留空"}
+                          ）
+                        </label>
+                        <input
+                          id="skydive-api-key"
+                          type="password"
+                          autoComplete="off"
+                          className="skydive-model-input"
+                          value={modelApiKey}
+                          disabled={modelBusy}
+                          onChange={(e) => setModelApiKey(e.target.value)}
+                          placeholder={
+                            selectedProviderMeta?.api_key_configured
+                              ? "已配置密钥（留空则保持不变，输入新密钥可覆盖）"
+                              : "sk-...（不会写入数据库或日志）"
+                          }
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  {modelProvider === "openai_compatible" && (
+                    <div className="skydive-model-field full">
+                      <label className="skydive-model-label" htmlFor="skydive-vision-model">
+                        按需视觉定位模型（可选，留空则沿用上方模型；仅在开启「按需外部视觉定位」时使用）
+                      </label>
+                      <input
+                        id="skydive-vision-model"
+                        className="skydive-model-input"
+                        value={visionModel}
+                        disabled={modelBusy}
+                        onChange={(e) => setVisionModel(e.target.value)}
+                        placeholder="例如 gpt-4o-mini / qwen-vl-max / qwen2.5vl:7b"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {selectedProviderMeta?.description && (
+                  <div className="settings-row-sub">
+                    {selectedProviderMeta.description}
+                    {selectedProviderMeta.status_note ? `（${selectedProviderMeta.status_note}）` : ""}
+                  </div>
+                )}
+                {modelCatalog?.current?.vision_note && (
+                  <div className="settings-row-sub">
+                    视觉与流式能力：{modelCatalog.current.vision_note}
+                    {modelCatalog.current.verified_service_tier
+                      ? `（上次核验档位：${modelCatalog.current.verified_service_tier}）`
+                      : ""}
+                  </div>
+                )}
+
+                <div className="skydive-model-actions">
+                  <div className="skydive-model-btns">
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={modelBusy}
+                      onClick={() => void handleSaveSkydiveModel()}
+                    >
+                      保存接入模型
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={modelBusy}
+                      onClick={() => void handleTestSkydiveModel()}
+                    >
+                      测试连通性
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={modelBusy}
+                      onClick={() => void loadSkydiveModel(true)}
+                    >
+                      刷新模型列表
+                    </button>
+                    {(modelProvider === "openai_compatible" || modelProvider === "minimax") &&
+                      selectedProviderMeta?.api_key_configured &&
+                      selectedProviderMeta?.api_key_source === "skydive_credman" && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={modelBusy}
+                          onClick={() => void handleSaveSkydiveModel({ clearKey: true })}
+                        >
+                          清除密钥
+                        </button>
+                      )}
+                  </div>
+                  {modelMsg && (
+                    <span className={modelMsg.ok ? "skydive-test-ok" : "skydive-test-err"} role="status">
+                      {modelMsg.text}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="settings-row skydive-apps-row">
+                <div style={{ flex: 1 }}>
+                  <div className="settings-row-title">允许操控的应用白名单</div>
+                  <div className="settings-row-sub">
+                    仅白名单内且非敏感窗口允许键鼠操作；管理员权限窗口、终端/命令行、密码管理器、支付与验证码页面永久禁止操控。
+                  </div>
+                  <div className="skydive-apps-chips">
+                    {(assistant.allowed_apps || assistant.skydive?.allowed_apps || []).map((app) => (
+                      <span key={app} className="skydive-app-chip">
+                        <span>{app}</span>
+                        <button
+                          type="button"
+                          className="skydive-app-remove"
+                          aria-label={`移除 ${app}`}
+                          disabled={assistantBusy}
+                          onClick={() => void changeAssistant("skydive_remove_app", app)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div className="skydive-apps-add">
+                  <input
+                    className="skydive-model-input"
+                    style={{ width: 170, height: 34 }}
+                    value={newAllowedApp}
+                    disabled={assistantBusy}
+                    placeholder="如 msedge.exe"
+                    onChange={(e) => setNewAllowedApp(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && newAllowedApp.trim()) {
+                        void changeAssistant("skydive_add_app", newAllowedApp);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={assistantBusy || !newAllowedApp.trim()}
+                    onClick={() => void changeAssistant("skydive_add_app", newAllowedApp)}
+                  >
+                    添加授权
+                  </button>
+                </div>
+              </div>
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">按住说话热键（冲突可改）</div>
+                  <div className="settings-row-sub">默认 F8，松开即刻响应；紧急停止始终保留 Ctrl+Alt+Esc 与悬浮球停止键。</div>
+                </div>
+                <select
+                  className="settings-select"
+                  aria-label="Skydive 按住说话热键"
+                  value={assistant.ptt_hotkey || "F8"}
+                  disabled={assistantBusy}
+                  onChange={(e) => void changeAssistant("ptt_hotkey", e.target.value)}
+                >
+                  <option value="F8">F8（默认）</option>
+                  <option value="F9">F9</option>
+                  <option value="F10">F10</option>
+                  <option value="right_ctrl">右 Ctrl</option>
+                  <option value="ctrl+alt">Ctrl+Alt</option>
+                </select>
+              </div>
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">连续说话模式（M2）</div>
+                  <div className="settings-row-sub">打开一次后连续语音收音，流式中间结果仅在屏幕预览，稳定后才落字。</div>
+                </div>
+                <ToggleSwitch checked={Boolean(assistant.continuous_voice)} ariaLabel="Skydive 连续说话"
+                  onChange={(v) => void changeAssistant("continuous_voice", v)} />
+              </div>
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">按需外部视觉定位（默认关闭）</div>
+                  <div className="settings-row-sub">仅在本地控件树无法定位时按授权截取局部画面；严禁附带 EDCA 记忆或凭据。</div>
+                </div>
+                <ToggleSwitch checked={Boolean(assistant.external_vision)} ariaLabel="Skydive 外部视觉"
+                  onChange={(v) => void changeAssistant("external_vision", v)} />
+              </div>
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">连续看屏（仅指示和移动）</div>
+                  <div className="settings-row-sub">开启后只能指示和移动鼠标。要点击、滚动或打字，请关闭此项。</div>
+                </div>
+                <ToggleSwitch checked={Boolean(assistant.continuous_watch)} ariaLabel="Skydive 连续看屏"
+                  onChange={(v) => void changeAssistant("continuous_watch", v)} />
+              </div>
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">允许 ChatGPT 通过远程 MCP 发送提示</div>
+                  <div className="settings-row-sub">已连接的客户端可查询状态、发送文字提示和停止任务，不会共享屏幕或窗口内容。</div>
+                </div>
+                <ToggleSwitch checked={Boolean(assistant.remote_enabled)} ariaLabel="Skydive 远程 MCP"
+                  onChange={(v) => void changeAssistant("remote_enabled", v)} />
+              </div>
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">兼容回退（旧版测试便笺原型）</div>
+                  <div className="settings-row-sub">
+                    {showLegacyFallback
+                      ? "仅用于回退调试旧版空白便笺；切换时会关闭 Skydive 独立进程，无需迁移记忆库。"
+                      : "已收纳为回退选项，日常直接使用 Skydive 即可。"}
+                  </div>
+                </div>
+                {showLegacyFallback ? (
+                  <button type="button" className="btn" disabled={assistantBusy}
+                    onClick={() => void changeAssistant("legacy_open")}>
+                    打开旧版测试便笺
+                  </button>
+                ) : (
+                  <button type="button" className="btn" onClick={() => setShowLegacyFallback(true)}>
+                    展开回退
+                  </button>
+                )}
+              </div>
+            </>}
+            {assistantNotice && <div role="status" className="settings-row-sub">{assistantNotice}</div>}
+          </section>
           {/* Section 1: Advanced Memory Maintenance Tools */}
           <section className="settings-section-card">
             <div className="settings-section-head">

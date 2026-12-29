@@ -1,0 +1,601 @@
+//! Global low-level keyboard & mouse guard (Push-to-Talk F8, Ctrl+Alt+Esc stop,
+//! overlay click-through hit zones, and instant user-takeover abort).
+//! Derived from SayHand commit 7e628357a21cf06a6713ba03131ba428dfce9b7b (MIT).
+use crate::chord::Chord;
+use crate::displays::RectPx;
+use crate::input::{tell_user_keys, EDCA_EXTRA_INFO, USERS_EXTRA_INFO};
+use crate::keys::{modifier, Combo, Hold, ALT, CTRL, ESC, MOUSE4, MOUSE5, RIGHT_ALT, SHIFT};
+use crate::pointer_lease::{Lease, Verdict};
+use anyhow::{anyhow, Result};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const REPEATS: Duration = Duration::from_millis(1500);
+const VOLUME: std::ops::RangeInclusive<u16> = 0xAD..=0xB7;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Touch {
+    Key,
+    Button,
+    Wheel,
+    MouseDrag,
+}
+
+impl Touch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Key => "key",
+            Self::Button => "button",
+            Self::Wheel => "wheel",
+            Self::MouseDrag => "mouse_drag",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HitAction {
+    Stop,
+    ToggleMic,
+    OpenInputBar,
+    HideBall,
+    QuickFix(String),
+    CardPin(String),
+    CardCopy(String),
+    CardClose(String),
+    CardConfirm(String),
+    CardReject(String),
+}
+
+/// Shared registry of our own interactive floating UI window HWNDs (input bar / reply card).
+/// User clicks/typing inside our own floating UI do NOT trigger false `UserTakeover`.
+#[derive(Clone, Default)]
+pub struct OwnWindows(Arc<Mutex<Vec<u64>>>);
+
+impl OwnWindows {
+    pub fn set_all(&self, hwnds: Vec<u64>) {
+        *self.0.lock().unwrap() = hwnds.into_iter().filter(|&h| h != 0).collect();
+    }
+
+    pub fn contains_hwnd(&self, hwnd: u64) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        self.0.lock().unwrap().contains(&hwnd)
+    }
+
+    pub fn is_foreground_own(&self) -> bool {
+        let fg = unsafe { GetForegroundWindow().0 as u64 };
+        self.contains_hwnd(fg)
+    }
+
+    pub fn is_point_own(&self, x: i32, y: i32) -> bool {
+        let w = unsafe { WindowFromPoint(POINT { x, y }) };
+        let root = unsafe { GetAncestor(w, GA_ROOT) };
+        self.contains_hwnd(w.0 as u64) || self.contains_hwnd(root.0 as u64)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct HitZones(Arc<Mutex<Vec<(HitAction, RectPx)>>>);
+
+impl HitZones {
+    pub fn set_all(&self, zones: Vec<(HitAction, RectPx)>) {
+        *self.0.lock().unwrap() = zones;
+    }
+
+    pub fn at(&self, x: i32, y: i32) -> Option<HitAction> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, r)| r.contains(x, y))
+            .map(|(a, _)| a.clone())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuardEv {
+    Takeover(Touch),
+    Stop,
+    Talk(bool),
+    NoTalk,
+    Hit(HitAction),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseEv {
+    Move(i32, i32),
+    Button(u8, bool),
+    Wheel,
+}
+
+/// Pure testable hook decision state machine.
+pub struct GuardCore {
+    stop_combo: Combo,
+    lease: Arc<Lease>,
+    zones: HitZones,
+    last_esc: Option<Instant>,
+    swallowed: Option<u16>,
+    talk: Option<u16>,
+    talking: Option<Instant>,
+    chord: Option<Chord>,
+    ours: u8,
+    hidden_buttons: u8,
+    last_cursor: Option<(i32, i32)>,
+}
+
+impl GuardCore {
+    pub fn new(stop_combo: Combo, talk: Option<Hold>, lease: Arc<Lease>, zones: HitZones) -> Self {
+        let (talk_key, chord) = match talk {
+            Some(Hold::Key(k)) => (Some(k), None),
+            Some(Hold::Mods(m)) => (None, Some(Chord::new(m))),
+            None => (None, None),
+        };
+        Self {
+            stop_combo,
+            lease,
+            zones,
+            last_esc: None,
+            swallowed: None,
+            talk: talk_key,
+            talking: None,
+            chord,
+            ours: 0,
+            hidden_buttons: 0,
+            last_cursor: None,
+        }
+    }
+
+    fn half_of_altgr(&self, vk: u16, scan: u32) -> bool {
+        self.talk == Some(RIGHT_ALT) && vk == 0xA2 && scan == 0x21D
+    }
+
+    pub fn press(
+        &mut self,
+        (vk, scan): (u16, u32),
+        down: bool,
+        injected: bool,
+        held: u8,
+        now: Instant,
+    ) -> (Vec<GuardEv>, bool, Vec<(u16, bool)>) {
+        if !injected && self.half_of_altgr(vk, scan) {
+            return (vec![], true, vec![]);
+        }
+        let alone = vk == ESC || VOLUME.contains(&vk);
+        let (mut step, mut held) = (crate::chord::Step::default(), held);
+        if !injected {
+            if let Some(c) = &mut self.chord {
+                if modifier(vk) != 0 {
+                    let s = c.modifier(vk, scan, down, held, now);
+                    return (s.evs, s.hide, s.tell);
+                }
+                if down && !alone {
+                    step = c.other(vk, now);
+                    if !step.tell.is_empty() {
+                        held |= c.known();
+                    }
+                }
+            }
+        }
+        let (ev, hide) = self.key(vk, down, injected, held, now);
+        if hide {
+            step.tell.pop();
+        }
+        step.evs.extend(ev);
+        (step.evs, hide || step.hide, step.tell)
+    }
+
+    pub fn key(
+        &mut self,
+        vk: u16,
+        down: bool,
+        injected: bool,
+        held: u8,
+        now: Instant,
+    ) -> (Option<GuardEv>, bool) {
+        if injected {
+            self.ours = if down {
+                self.ours | modifier(vk)
+            } else {
+                self.ours & !modifier(vk)
+            };
+            return (None, false);
+        }
+        if modifier(vk) != 0 && self.talk != Some(vk) {
+            return (None, false);
+        }
+        self.ours &= held;
+        // Push-to-talk key (e.g., F8)
+        if self.talk == Some(vk) {
+            if !down && self.talking.take().is_some() {
+                return (Some(GuardEv::Talk(false)), true);
+            }
+            if down && (self.talking.is_some() || (held & !self.ours) == 0 || self.lease.keys_held()) {
+                let repeat = self.talking.replace(now).is_some_and(|t| now - t < REPEATS);
+                return ((!repeat).then_some(GuardEv::Talk(true)), true);
+            }
+        }
+        if !down {
+            let hide = self.swallowed == Some(vk);
+            if hide {
+                self.swallowed = None;
+            }
+            return (None, hide);
+        }
+        // Always-preserved Ctrl+Alt+Esc emergency stop
+        if self.stop_combo.mods == held && self.stop_combo.main() == Some(vk) {
+            let repeat = self.swallowed == Some(vk);
+            self.swallowed = Some(vk);
+            self.lease.revoke();
+            return ((!repeat).then_some(GuardEv::Stop), true);
+        }
+        if self.swallowed == Some(vk) {
+            return (None, true);
+        }
+        let hide = self.lease.keys_held();
+        if hide {
+            self.swallowed = Some(vk);
+        }
+        if vk == ESC {
+            let twice = self
+                .last_esc
+                .is_some_and(|t| now - t <= Duration::from_secs(1));
+            self.last_esc = (!twice).then_some(now);
+            if twice {
+                self.lease.revoke();
+                return (Some(GuardEv::Stop), hide);
+            }
+        }
+        if VOLUME.contains(&vk) {
+            return (None, hide);
+        }
+        self.lease.revoke();
+        (Some(GuardEv::Takeover(Touch::Key)), hide)
+    }
+
+    pub fn mouse(
+        &mut self,
+        m: MouseEv,
+        at: (i32, i32),
+        injected: bool,
+        now: Instant,
+    ) -> (Option<GuardEv>, Verdict) {
+        if injected {
+            self.last_cursor = Some(at);
+            return (None, Verdict::default());
+        }
+        if let MouseEv::Button(b @ 3.., down) = m {
+            let want = if b == 3 { MOUSE4 } else { MOUSE5 };
+            if self.talk == Some(want) {
+                let was = if down {
+                    self.talking.replace(now)
+                } else {
+                    self.talking.take()
+                };
+                return (
+                    (down || was.is_some()).then_some(GuardEv::Talk(down)),
+                    Verdict {
+                        hide: down || was.is_some(),
+                        warp: None,
+                        revoked_control: false,
+                    },
+                );
+            }
+        }
+        match m {
+            MouseEv::Move(dx, dy) => {
+                self.last_cursor = Some(at);
+                let v = self.lease.on_move((dx, dy), now);
+                if v.revoked_control {
+                    return (Some(GuardEv::Takeover(Touch::MouseDrag)), v);
+                }
+                (None, v)
+            }
+            MouseEv::Button(b, false) => {
+                let hide = (self.hidden_buttons & (1 << b)) != 0;
+                self.hidden_buttons &= !(1 << b);
+                (
+                    None,
+                    Verdict {
+                        hide,
+                        warp: None,
+                        revoked_control: false,
+                    },
+                )
+            }
+            MouseEv::Button(b, true) => {
+                let hand = self.lease.home().unwrap_or(at);
+                if b == 0 {
+                    if let Some(hit) = self.zones.at(hand.0, hand.1) {
+                        self.hidden_buttons |= 1;
+                        if matches!(hit, HitAction::Stop) {
+                            self.lease.revoke();
+                        }
+                        return (
+                            Some(GuardEv::Hit(hit)),
+                            Verdict {
+                                hide: true,
+                                warp: None,
+                                revoked_control: false,
+                            },
+                        );
+                    }
+                }
+                let v = self.lease.on_press(now);
+                (Some(GuardEv::Takeover(Touch::Button)), v)
+            }
+            MouseEv::Wheel => {
+                let v = self.lease.on_press(now);
+                (Some(GuardEv::Takeover(Touch::Wheel)), v)
+            }
+        }
+    }
+}
+
+fn held_mods() -> u8 {
+    [CTRL, ALT, SHIFT, 0x5B, 0x5C]
+        .into_iter()
+        .filter(|&k| unsafe { GetAsyncKeyState(k as i32) } < 0)
+        .fold(0, |m, k| m | modifier(k))
+}
+
+type SinkFn = Box<dyn Fn(GuardEv)>;
+
+thread_local! {
+    static HOOK_STATE: RefCell<Option<(GuardCore, OwnWindows, Arc<AtomicU64>, SinkFn)>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn key_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
+        let injected = (k.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0)) != 0;
+        let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let user_forwarded = injected && k.dwExtraInfo == USERS_EXTRA_INFO;
+        let self_injected = injected && k.dwExtraInfo == EDCA_EXTRA_INFO;
+        if !user_forwarded {
+            let (hide, tell) = HOOK_STATE.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some((core, own_wins, stop_gen, sink)) = borrow.as_mut() else {
+                    return (false, vec![]);
+                };
+                let mods = held_mods();
+                // While user is actively typing in our own floating input bar or copying from our reply card,
+                // preserve emergency stop (Ctrl+Alt+Esc) and PTT, but do NOT trigger false UserTakeover!
+                let in_own = !injected && own_wins.is_foreground_own();
+                if in_own {
+                    let is_stop_combo = down && core.stop_combo.mods == mods && core.stop_combo.main() == Some(k.vkCode as u16);
+                    let is_ptt = core.talk == Some(k.vkCode as u16);
+                    if !is_stop_combo && !is_ptt {
+                        return (false, vec![]);
+                    }
+                }
+                let (evs, hide, tell) = core.press(
+                    (k.vkCode as u16, k.scanCode),
+                    down,
+                    injected || self_injected,
+                    mods,
+                    Instant::now(),
+                );
+                for ev in evs {
+                    if matches!(ev, GuardEv::Stop | GuardEv::Takeover(_)) {
+                        stop_gen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    sink(ev);
+                }
+                (hide, tell)
+            });
+            if !tell.is_empty() {
+                let _ = tell_user_keys(&tell);
+            }
+            if hide {
+                return LRESULT(1);
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, w, l) }
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let m = unsafe { &*(l.0 as *const MSLLHOOKSTRUCT) };
+        let injected = (m.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0
+            || m.dwExtraInfo == EDCA_EXTRA_INFO;
+        let msg = w.0 as u32;
+        let ev = match msg {
+            WM_MOUSEMOVE => Some(MouseEv::Move(0, 0)),
+            WM_LBUTTONDOWN => Some(MouseEv::Button(0, true)),
+            WM_LBUTTONUP => Some(MouseEv::Button(0, false)),
+            WM_RBUTTONDOWN => Some(MouseEv::Button(1, true)),
+            WM_RBUTTONUP => Some(MouseEv::Button(1, false)),
+            WM_MBUTTONDOWN => Some(MouseEv::Button(2, true)),
+            WM_MBUTTONUP => Some(MouseEv::Button(2, false)),
+            WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                let xb = (m.mouseData >> 16) as u16;
+                let btn = if xb == 1 { 3 } else { 4 };
+                Some(MouseEv::Button(btn, msg == WM_XBUTTONDOWN))
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Some(MouseEv::Wheel),
+            _ => None,
+        };
+        if let Some(mev) = ev {
+            let hide = HOOK_STATE.with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let Some((core, own_wins, stop_gen, sink)) = borrow.as_mut() else {
+                    return false;
+                };
+                let at = (m.pt.x, m.pt.y);
+                // Let normal mouse clicks/drags/scrolls inside our own floating input bar & reply card work natively!
+                if !injected && own_wins.is_point_own(at.0, at.1) {
+                    core.last_cursor = Some(at);
+                    return false;
+                }
+                let adjusted = match mev {
+                    MouseEv::Move(_, _) => {
+                        let prev = core.last_cursor.unwrap_or(at);
+                        MouseEv::Move(at.0 - prev.0, at.1 - prev.1)
+                    }
+                    other => other,
+                };
+                let (gev, verdict) = core.mouse(adjusted, at, injected, Instant::now());
+                if let Some(ev) = gev {
+                    if matches!(
+                        ev,
+                        GuardEv::Stop | GuardEv::Takeover(_) | GuardEv::Hit(HitAction::Stop)
+                    ) {
+                        stop_gen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    sink(ev);
+                }
+                verdict.hide
+            });
+            if hide {
+                return LRESULT(1);
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, w, l) }
+}
+
+pub struct HookGuard {
+    thread_id: u32,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HookGuard {
+    pub fn start(
+        stop_combo: Combo,
+        talk: Option<Hold>,
+        lease: Arc<Lease>,
+        zones: HitZones,
+        own_wins: OwnWindows,
+        stop_gen: Arc<AtomicU64>,
+        on_event: impl Fn(GuardEv) + Send + 'static,
+    ) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<Result<u32>>();
+        let handle = std::thread::spawn(move || {
+            let tid = unsafe { GetCurrentThreadId() };
+            let core = GuardCore::new(stop_combo, talk, lease, zones);
+            HOOK_STATE.with(|c| {
+                *c.borrow_mut() = Some((core, own_wins, stop_gen, Box::new(on_event)));
+            });
+            let module = unsafe { GetModuleHandleW(None).ok() };
+            let kh = unsafe {
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), module.map(Into::into), 0)
+            };
+            let mh = unsafe {
+                SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module.map(Into::into), 0)
+            };
+            match (kh, mh) {
+                (Ok(kh), Ok(mh)) => {
+                    let _ = tx.send(Ok(tid));
+                    let mut msg = MSG::default();
+                    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                        let _ = unsafe { TranslateMessage(&msg) };
+                        unsafe { DispatchMessageW(&msg) };
+                    }
+                    let _ = unsafe { UnhookWindowsHookEx(mh) };
+                    let _ = unsafe { UnhookWindowsHookEx(kh) };
+                }
+                (kh_res, mh_res) => {
+                    if let Ok(kh) = kh_res {
+                        let _ = unsafe { UnhookWindowsHookEx(kh) };
+                    }
+                    if let Ok(mh) = mh_res {
+                        let _ = unsafe { UnhookWindowsHookEx(mh) };
+                    }
+                    let _ = tx.send(Err(anyhow!("failed to install low-level hooks")));
+                }
+            }
+            HOOK_STATE.with(|c| {
+                *c.borrow_mut() = None;
+            });
+        });
+        let tid = rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| anyhow!("hook thread startup timeout"))??;
+        Ok(Self {
+            thread_id: tid,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        if self.thread_id != 0 {
+            let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::F8;
+
+    #[test]
+    fn f8_ptt_ctrl_alt_esc_stop_and_hit_zones_work() {
+        let lease = Arc::new(Lease::default());
+        let zones = HitZones::default();
+        zones.set_all(vec![
+            (
+                HitAction::Stop,
+                RectPx {
+                    left: 900,
+                    top: 10,
+                    right: 980,
+                    bottom: 44,
+                },
+            ),
+            (
+                HitAction::CardCopy("c1".into()),
+                RectPx {
+                    left: 300,
+                    top: 300,
+                    right: 360,
+                    bottom: 330,
+                },
+            ),
+        ]);
+        let stop = Combo::parse("Ctrl+Alt+Esc").unwrap();
+        let mut core = GuardCore::new(stop, Some(Hold::Key(F8)), lease.clone(), zones);
+        let now = Instant::now();
+
+        // Press & release F8
+        let (evs, hide, _) = core.press((F8, 0), true, false, 0, now);
+        assert_eq!(evs, vec![GuardEv::Talk(true)]);
+        assert!(hide);
+        let (evs, hide, _) = core.press((F8, 0), false, false, 0, now + Duration::from_millis(200));
+        assert_eq!(evs, vec![GuardEv::Talk(false)]);
+        assert!(hide);
+
+        // Ctrl+Alt+Esc always triggers Stop
+        let (evs, hide, _) = core.press((ESC, 0), true, false, 3, now + Duration::from_millis(300));
+        assert_eq!(evs, vec![GuardEv::Stop]);
+        assert!(hide);
+
+        // Clicking stop button intercepts click without takeover
+        let (ev, v) = core.mouse(MouseEv::Button(0, true), (920, 20), false, now);
+        assert_eq!(ev, Some(GuardEv::Hit(HitAction::Stop)));
+        assert!(v.hide);
+
+        // Clicking copy on reply card intercepts click without stealing focus
+        let (ev, v) = core.mouse(MouseEv::Button(0, true), (320, 315), false, now);
+        assert_eq!(ev, Some(GuardEv::Hit(HitAction::CardCopy("c1".into()))));
+        assert!(v.hide);
+
+        // Clicking outside overlay triggers immediate Takeover
+        let (ev, _) = core.mouse(MouseEv::Button(0, true), (50, 50), false, now);
+        assert_eq!(ev, Some(GuardEv::Takeover(Touch::Button)));
+    }
+}

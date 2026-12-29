@@ -482,3 +482,55 @@
   padding: 6px 3px;
   color: var(--accent);
 }
+
+.study .stGrid {
+  position: relative;
+}
+.study .studyReader {
+  grid-area: 2/2;
+  min-width: 0;
+}
+.study .threadChat {
+  grid-area: 2/3;
+}
+.study .chatting .threadChat {
+  grid-area: 2/2;
+}
+.study .hideLeft .threadNav,
+.study .hideRight .threadChat {
+  display: none;
+}
+.study .columnGrip {
+  position: relative;
+  z-index: 5;
+  width: 10px;
+  justify-self: start;
+  margin-left: -5px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.study .columnGrip.left {
+  grid-area: 1/2/-1/3;
+}
+.study .columnGrip.right {
+  grid-area: 2/3;
+}
+.columnGrip::after {
+  content: "";
+  position: absolute;
+  top: 45%;
+  left: 3px;
+  width: 4px;
+  height: 44px;
+  border-radius: 6px;
+  background: var(--ink-secondary);
+  opacity: 0.42;
+}
+.columnGrip:is(:hover, :focus, :active)::after {
+  background: var(--accent);
+  opacity: 1;
+}
+.study .studyReader > .stRow,
+.study header {
+  flex-wrap: wrap;
+}

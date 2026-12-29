@@ -224,6 +224,7 @@ fn main() {
             if start_minimized { if let Some(w) = app.get_webview_window("main") { let _ = w.hide(); } }
             let menu = Menu::with_items(app, &[
                 &MenuItem::with_id(app, "open", "打开 EDCA 主界面", true, None::<&str>)?,
+                &MenuItem::with_id(app, "desktop_longlong", "桌面龙龙（实验性）", true, None::<&str>)?,
                 &MenuItem::with_id(app, "pause_15m", "暂停记录 15 分钟", true, None::<&str>)?,
                 &MenuItem::with_id(app, "pause_manual", "暂停到手动恢复", true, None::<&str>)?,
                 &MenuItem::with_id(app, "private_mode", "进入私密模式（停止读写）", true, None::<&str>)?,
@@ -244,6 +245,13 @@ fn main() {
                 })
                 .on_menu_event(|app, ev| match ev.id.as_ref() {
                     "open" => { if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.set_focus(); } }
+                    "desktop_longlong" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                            let _ = w.eval("window.__EDCA_TRAY_ACTION__?.('desktop_longlong')");
+                        }
+                    }
                     "quit" => { stop_edca_core(&app.state::<CoreSidecarState>()); app.exit(0); }
                     "pause_15m" => { if let Some(w) = app.get_webview_window("main") { let _ = w.eval("window.__EDCA_TRAY_ACTION__?.('15m')"); } }
                     "pause_manual" => { if let Some(w) = app.get_webview_window("main") { let _ = w.eval("window.__EDCA_TRAY_ACTION__?.('manual')"); } }

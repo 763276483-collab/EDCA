@@ -42,6 +42,7 @@ from .group_collaboration import (
     normalize_budget_spec,
     normalize_effort_mode,
     normalize_effort_value,
+    extract_model_embedded_effort,
     parse_agy_help_effort_capability,
     parse_member_model_and_effort,
     parse_remaining_pct,
@@ -949,11 +950,11 @@ def _discover_antigravity_models(agent_info: Dict[str, Any], home_override: Opti
         reverse=True,
     )
     found_in_t = False
-    for tp in t_files[:20]:
+    for tp in t_files[:120]:
         try:
             with tp.open("r", encoding="utf-8", errors="ignore") as f:
                 for idx, line in enumerate(f):
-                    if idx > 60:
+                    if idx > 80:
                         break
                     if "model" not in line.lower():
                         continue
@@ -970,9 +971,48 @@ def _discover_antigravity_models(agent_info: Dict[str, Any], home_override: Opti
     if found_in_t:
         sources.append("recent_transcripts")
 
+    # When `agy models` is unavailable (e.g. CLI location check) and discovery fell back to
+    # local transcripts/configs, transcripts only record whichever effort suffix happened to be
+    # used recently (often high/xhigh). Expand observed Antigravity families across their
+    # standard effort suffixes so low/medium/high/xhigh variants (such as gemini-helium-low and
+    # gemini-4-hydrogen-low) are selectable too.
+    if "agy models" not in sources and models_by_id:
+        _family_tiers: Dict[str, Tuple[str, ...]] = {
+            "gemini-helium": ("low", "medium", "high", "xhigh"),
+            "gemini-4-hydrogen": ("low", "medium", "high", "xhigh"),
+            "gemini-4-neon": ("low", "medium", "high", "xhigh"),
+            "gemini-4-carbon": ("low", "medium", "high"),
+        }
+        observed_families = set()
+        for existing_id in list(models_by_id.keys()):
+            low_id = existing_id.lower()
+            for fam in _family_tiers:
+                if low_id == fam or low_id.startswith(fam + "-"):
+                    observed_families.add(fam)
+        if observed_families:
+            for fam, tiers in _family_tiers.items():
+                if fam in observed_families:
+                    for tier in tiers:
+                        cand_id = f"{fam}-{tier}"
+                        _add(cand_id, cand_id, "family_effort_variants")
+            sources.append("family_effort_variants")
+
     agy_cap = _probe_agy_effort_capability(agent_info)
     agy_efforts = list(agy_cap.get("efforts") or []) if agy_cap.get("supported") else []
     model_rows = list(models_by_id.values())
+    if "agy models" not in sources and model_rows:
+        _fam_order = {"gemini-helium": 0, "gemini-4-hydrogen": 1, "gemini-4-neon": 2, "gemini-4-carbon": 3}
+        _tier_order = {"none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
+
+        def _agy_sort_key(row: Dict[str, Any]) -> Tuple[int, int, str]:
+            mid = str(row.get("id") or "").lower()
+            for fam, rank in _fam_order.items():
+                if mid.startswith(fam + "-"):
+                    suffix = mid[len(fam) + 1:]
+                    return (rank, _tier_order.get(suffix, 99), mid)
+            return (50, 99, mid)
+
+        model_rows.sort(key=_agy_sort_key)
     if agy_efforts:
         for mr in model_rows:
             if not mr.get("efforts"):
@@ -1434,6 +1474,10 @@ def build_group_agent_argv(
             effort = "" if effort_override == "__default__" else normalize_effort_value(effort_override)
         else:
             effort = member_effort
+        # Guard against Antigravity model IDs with embedded effort suffix (e.g. `gemini-helium-high`)
+        # which reject conflicting standalone `--effort` flags. Preserve the explicit model selection.
+        if effort and extract_model_embedded_effort("antigravity", base_model):
+            effort = ""
         if base_model:
             argv.extend(["--model", base_model])
         if effort:
@@ -2376,6 +2420,15 @@ class GroupChatService:
                 "note": "",
             }
         if atype == "antigravity":
+            embedded = extract_model_embedded_effort("antigravity", model_override)
+            if embedded:
+                base_m, _ = parse_member_model_and_effort("antigravity", model_override)
+                return {
+                    "supported": False,
+                    "efforts": [embedded],
+                    "embedded_effort": embedded,
+                    "note": f"模型 {base_m} 已内置思考强度 {embedded}，不再额外传递 --effort",
+                }
             info = self._resolve_agent_info_fast("antigravity")
             return _probe_agy_effort_capability(info)
         return {

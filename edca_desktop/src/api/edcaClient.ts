@@ -685,6 +685,121 @@ export const edcaApi = {
   remoteMcpTunnelStop: () => req<any>("POST", "/api/remote-mcp/tunnel/stop", {}),
   getSettings: () => req<{ settings: any; bge: any; uie?: any }>("GET", "/api/settings"),
   patchSettings: (patch: Record<string, unknown>) => req<any>("PATCH", "/api/settings", patch),
+  showDesktopAssistant: () => req<{ok: boolean}>("POST", "/api/desktop-assistant/show", {}),
+  getDesktopAssistantStatus: () => req<{
+    enabled: boolean;
+    remote_enabled: boolean;
+    engine?: "legacy_note" | "skydive_voice";
+    ptt_hotkey?: string;
+    continuous_voice?: boolean;
+    external_vision?: boolean;
+    continuous_watch?: boolean;
+    allowed_apps?: string[];
+    bar_layout?: { x: number; y: number; width: number } | null;
+    model?: {
+      provider: string;
+      provider_label: string;
+      short_label: string;
+      kind: string;
+      model: string;
+      effort?: string;
+      service_tier?: string;
+      effective_service_tier?: string;
+      effective_model: string;
+      base_url: string;
+      effective_base_url: string;
+      vision_model: string;
+      display_label: string;
+      supports_vision?: boolean;
+      supports_streaming?: boolean;
+      supports_service_tier?: boolean;
+      vision_note?: string;
+      verified_model?: string;
+      verified_service_tier?: string;
+      api_key_configured: boolean;
+      api_key_hint: string;
+      api_key_source: string;
+    };
+    skydive?: {
+      active: boolean;
+      executor_running: boolean;
+      executor_binary_available?: boolean;
+      hotkey_conflict?: boolean;
+      allowed_apps?: string[];
+      bar_visible?: boolean;
+      last_diagnosis?: {
+        error_code: string;
+        user_message: string;
+        resolution?: {
+          id: string;
+          kind: string;
+          label: string;
+          app_name?: string;
+        } | null;
+      } | null;
+      voice?: { asr?: { available: boolean; reason?: string; model_dir?: string } };
+      model?: {
+        provider: string;
+        provider_label: string;
+        model: string;
+        display_label: string;
+      };
+      metrics?: Record<string, { count: number; median_ms: number | null; p95_ms: number | null }>;
+      recent_traces?: Array<{
+        trace_id: string;
+        source: string;
+        action_category: string;
+        blocked_reason?: string | null;
+        result: string;
+        stage_timings_ms: Record<string, number>;
+      }>;
+    };
+  }>("GET", "/api/desktop-assistant/status"),
+  patchDesktopAssistantConfig: (patch: Record<string, unknown>) => req<any>("PATCH", "/api/desktop-assistant/config", patch),
+  stopDesktopAssistant: (reason = "ui_stop") => req<any>("POST", "/api/desktop-assistant/stop", { reason }),
+  skydiveStatus: () => req<any>("GET", "/api/desktop-assistant/skydive/status"),
+  skydiveGetModel: (refresh = false) =>
+    req<any>("GET", `/api/desktop-assistant/skydive/model${refresh ? "?refresh=1" : ""}`),
+  skydiveSaveModel: (payload: {
+    provider?: string;
+    model?: string;
+    effort?: string;
+    service_tier?: string;
+    base_url?: string;
+    vision_model?: string;
+    api_key?: string;
+    clear_api_key?: boolean;
+  }) => req<any>("POST", "/api/desktop-assistant/skydive/model", payload),
+  skydiveTestModel: (payload?: {
+    provider?: string;
+    model?: string;
+    effort?: string;
+    service_tier?: string;
+    base_url?: string;
+    vision_model?: string;
+    api_key?: string;
+  }) => req<any>("POST", "/api/desktop-assistant/skydive/model/test", payload || {}),
+  skydiveToggle: (enabled: boolean) =>
+    req<any>("POST", "/api/desktop-assistant/skydive/toggle", { enabled }),
+  skydivePreviewEffect: (text = "") =>
+    req<any>("POST", "/api/desktop-assistant/skydive/preview-effect", { text }),
+  skydiveInputBar: (opts: { visible?: boolean; focus?: boolean } = {}) =>
+    req<any>("POST", "/api/desktop-assistant/skydive/input-bar", opts),
+  skydiveAuthorizeApp: (app_name: string) =>
+    req<any>("POST", "/api/desktop-assistant/skydive/authorize-app", { app_name }),
+  skydiveCapabilities: (refresh = false) =>
+    req<any>("GET", `/api/desktop-assistant/skydive/capabilities${refresh ? "?refresh=1" : ""}`),
+  skydiveMetrics: () => req<any>("GET", "/api/desktop-assistant/skydive/metrics"),
+  skydiveStart: (opts: { sim_mode?: boolean; start_mic?: boolean } = {}) =>
+    req<any>("POST", "/api/desktop-assistant/skydive/start", opts),
+  skydiveStop: (reason = "ui_stop", close_process = false) =>
+    req<any>("POST", "/api/desktop-assistant/skydive/stop", { reason, close_process }),
+  skydiveCommand: (text: string, opts?: { source?: string; target_hwnd?: number }) =>
+    req<any>("POST", "/api/desktop-assistant/skydive/command", { text, ...(opts || {}) }),
+  skydiveConfirm: (confirm_id: string) =>
+    req<any>("POST", "/api/desktop-assistant/skydive/confirm", { confirm_id }),
+  skydiveReject: (confirm_id: string) =>
+    req<any>("POST", "/api/desktop-assistant/skydive/reject", { confirm_id }),
   setPause: (mode: "15m" | "manual" | "private" | "resume") => req<any>("POST", "/api/pause", { mode }),
   exportData: () => req<any>("GET", "/api/export"),
   shutdown: () => req<any>("POST", "/api/system/shutdown", {}),
@@ -1149,6 +1264,13 @@ export interface UsageDailyPoint {
   cost_cny: number;
 }
 
+export interface UsageModelVariant {
+  raw_model: string;
+  effort?: string | null;
+  tokens: number;
+  events: number;
+}
+
 export interface UsageModelRow {
   model: string;
   source: "codex" | "antigravity" | "dsh" | string;
@@ -1161,6 +1283,7 @@ export interface UsageModelRow {
   events: number;
   cost_usd: number;
   cost_cny: number;
+  variants?: UsageModelVariant[];
 }
 
 export interface UsageSourceSummary {

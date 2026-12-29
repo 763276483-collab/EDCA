@@ -98,7 +98,12 @@ export function useStudy() {
       while (result.state === "running") {
         await new Promise((r) => setTimeout(r, 1200));
         if (!live.current) return;
-        result = await edcaApi.studyTurn(key, "GET");
+        try {
+          result = await edcaApi.studyTurn(key, "GET");
+        } catch {
+          await new Promise((r) => setTimeout(r, 1500));
+          result = await edcaApi.studyTurn(key, "GET");
+        }
       }
       if (!live.current) return;
       const t = find(tid);
@@ -182,7 +187,7 @@ export function useStudy() {
   ) {
     const t = find(tid);
     if (!t || t.notes.some((n) => n.turn)) return;
-    const n = { ...question, turn: uid(), agent, model };
+    const n = { ...question, started: Date.now(), turn: uid(), agent, model };
     const thread = {
       ...t,
       agent,

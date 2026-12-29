@@ -115,6 +115,28 @@ def normalize_effort_mode(value: Any) -> str:
     return "follow_group"
 
 
+_AGY_EMBEDDED_EFFORT_RE = re.compile(
+    r"^.+-(none|minimal|low|medium|high|xhigh|max)$",
+    re.I,
+)
+
+
+def extract_model_embedded_effort(agent_type: str, model_override: str) -> str:
+    """Detect reasoning effort baked directly into an Antigravity model ID suffix.
+
+    Current `agy` CLI models encode effort in the model ID (e.g. `gemini-helium-high`,
+    `claude-opus-5-5-medium`) and reject any conflicting standalone `--effort` flag.
+    """
+    atype = str(agent_type or "").strip().lower()
+    if atype != "antigravity":
+        return ""
+    base_model, _ = parse_member_model_and_effort(atype, model_override)
+    if not base_model:
+        return ""
+    m = _AGY_EMBEDDED_EFFORT_RE.match(base_model.strip())
+    return normalize_effort_value(m.group(1)) if m else ""
+
+
 def parse_member_model_and_effort(agent_type: str, model_override: str) -> Tuple[str, str]:
     """Split optional `model@effort` (or `@effort`) without ever leaving `@effort` in model name.
 
@@ -291,7 +313,8 @@ def resolve_reasoning_effort(
     policy = group_policy or {}
     mode = normalize_effort_mode(message_effort_mode)
     msg_manual = normalize_effort_value(message_manual_effort)
-    _, member_manual = parse_member_model_and_effort(atype, member_model_override)
+    base_model, member_manual = parse_member_model_and_effort(atype, member_model_override)
+    embedded_effort = extract_model_embedded_effort(atype, member_model_override)
     diff = difficulty or {}
     suggested = normalize_effort_value(diff.get("suggested_effort"))
     diff_level = str(diff.get("level") or "")
@@ -336,6 +359,29 @@ def resolve_reasoning_effort(
             "fallback_reason": "",
             "reason": reason,
             "supported": bool(supports_effort),
+        }
+
+    # Antigravity model IDs that embed an effort suffix (e.g. `gemini-helium-high`)
+    # reject conflicting standalone `--effort` flags. Preserve the explicit model selection.
+    if atype == "antigravity" and embedded_effort:
+        conflict = bool(requested and requested != embedded_effort)
+        fb_note = (
+            f"模型 {base_model} 已内置思考强度 {embedded_effort}，已保留显式模型选择并跳过冲突的 --effort={requested}"
+            if conflict
+            else f"模型 {base_model} 已内置思考强度 {embedded_effort}，不再重复传递 --effort"
+        )
+        return {
+            "mode": mode,
+            "source": source,
+            "difficulty_level": diff_level,
+            "suggested_effort": suggested,
+            "requested_effort": requested,
+            "effective_effort": "",
+            "model_embedded_effort": embedded_effort,
+            "fallback_applied": conflict,
+            "fallback_reason": fb_note,
+            "reason": f"{reason}（{fb_note}）",
+            "supported": True,
         }
 
     # Check CLI capability

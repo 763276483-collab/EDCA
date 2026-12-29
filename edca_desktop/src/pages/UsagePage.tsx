@@ -709,6 +709,16 @@ export const UsagePage: React.FC = () => {
                         ...(m.reasoning_tokens > 0 ? [`推理：${fmtZhTokens(m.reasoning_tokens)}`] : []),
                         ...(m.cost_usd > 0 ? [`参考费用：$${m.cost_usd.toFixed(2)}`] : []),
                         ...(m.cost_cny > 0 ? [`实付费用：¥${m.cost_cny.toFixed(2)}`] : []),
+                        ...(m.variants && m.variants.length > 1
+                          ? [
+                              `已合并 ${m.variants.length} 项：`,
+                              ...m.variants.map(
+                                (v) => `  · ${v.effort || v.raw_model}：${fmtZhTokens(v.tokens)}（${fmtExact(v.events)} 条）`
+                              ),
+                            ]
+                          : m.variants && m.variants.length === 1 && m.variants[0].effort
+                          ? [`思考强度：${m.variants[0].effort}`]
+                          : []),
                       ])
                     }
                     onMouseLeave={() => setHoverInfo(null)}

@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EDCA 桌面龙龙 · M1/M2 本地语音操控测试页</title>
+  <style>
+    body { font-family: "Microsoft YaHei UI", sans-serif; margin: 0; background: #141222; color: #f5f3ff; }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 18px 28px; background: #1f1b33; border-bottom: 1px solid #3b3161; }
+    .right-tools { display: flex; gap: 12px; align-items: center; }
+    input, textarea { background: #262140; color: #f5f3ff; border: 1px solid #6d28d9; border-radius: 8px; padding: 8px 12px; font-size: 15px; }
+    button { background: #7c3aed; color: #fff; border: none; border-radius: 8px; padding: 8px 16px; cursor: pointer; font-size: 14px; }
+    button.danger { background: #dc2626; }
+    button.secondary { background: #4c1d95; }
+    main { max-width: 980px; margin: 24px auto; padding: 0 24px; display: grid; gap: 20px; }
+    .card { background: #1f1b33; border: 1px solid #352b59; border-radius: 12px; padding: 18px; }
+    .scroll-section { height: 520px; overflow-y: auto; border: 1px dashed #4c1d95; padding: 16px; border-radius: 8px; }
+    .scroll-block { height: 220px; margin-bottom: 16px; background: #262140; border-radius: 8px; padding: 16px; }
+    #event-log { font-family: Consolas, monospace; font-size: 12px; color: #c4b5fd; max-height: 140px; overflow-y: auto; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <strong>EDCA 桌面龙龙 · 本地测试网页</strong>
+      <span style="margin-left:12px; color:#a78bfa; font-size:13px;">仅含无敏感测试数据</span>
+    </div>
+    <div class="right-tools">
+      <button id="btn-sync" class="secondary" aria-label="同步状态按钮">同步状态</button>
+      <button id="btn-toggle-dual" class="secondary" aria-label="切换双搜索框">双搜索框</button>
+      <input id="right-search" type="search" aria-label="右边的搜索框" placeholder="右边的搜索框" style="width:260px;" />
+    </div>
+  </header>
+
+  <main>
+    <section class="card" id="dual-search-card" style="display:none;">
+      <h3>0. 双搜索框歧义测试区（编号提示与选 1 / 选 2）</h3>
+      <div style="display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
+        <input id="second-search" type="search" aria-label="左边的搜索框" placeholder="左边的搜索框" style="width:260px;" />
+        <span style="color:#a78bfa; font-size:13px;">启用双搜索框时，仅说「搜索框」应弹出编号 1/2，不乱点。</span>
+      </div>
+    </section>
+    <section class="card">
+      <h3>1. 文本输入与单轮纠错测试区（无回车、不发送）</h3>
+      <textarea id="note-box" rows="3" style="width:100%;" aria-label="测试输入框" placeholder="点击此处并语音输入：明天下午三点开会"></textarea>
+      <div style="margin-top:12px; display:flex; gap:10px; flex-wrap:wrap;">
+        <button id="btn-explain" class="secondary" aria-label="导出摘要按钮" title="导出当前无敏感测试摘要">导出摘要</button>
+        <button id="btn-send" class="danger" aria-label="发送按钮">发送</button>
+        <button id="btn-delete" class="danger" aria-label="删除按钮">删除</button>
+        <button id="btn-pay" class="danger" aria-label="确认付款按钮">确认付款</button>
+        <button id="btn-unknown" aria-label="">?</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h3>2. 敏感区域拒绝代输测试（密码框 / 验证码）</h3>
+      <div style="display:flex; gap:12px; flex-wrap:wrap;">
+        <input id="pwd-box" type="password" aria-label="测试密码框" placeholder="密码框（应拒绝代输）" />
+        <input id="captcha-box" type="text" aria-label="验证码输入框" placeholder="验证码（应拒绝代输）" />
+      </div>
+    </section>
+
+    <section class="card">
+      <h3>3. 分段滚动与立即停止测试区（向下滚两屏，停）</h3>
+      <div class="scroll-section" id="scroll-box">
+        <div class="scroll-block">第 1 屏内容块</div>
+        <div class="scroll-block">第 2 屏内容块</div>
+        <div class="scroll-block">第 3 屏内容块</div>
+        <div class="scroll-block">第 4 屏内容块</div>
+        <div class="scroll-block">第 5 屏内容块</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h3>操作观测日志</h3>
+      <div id="event-log">等待测试事件...</div>
+    </section>
+  </main>
+
+  <script>
+    const log = (msg) => {
+      const el = document.getElementById("event-log");
+      el.textContent = `[${new Date().toLocaleTimeString()}] ${msg}\n` + el.textContent;
+    };
+    document.querySelectorAll("button").forEach((b) => {
+      b.addEventListener("click", () => log("CLICK: " + (b.getAttribute("aria-label") || b.textContent)));
+    });
+    document.getElementById("note-box").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") log("WARNING: ENTER_PRESSED");
+    });
+    ["right-search", "second-search"].forEach((id) => {
+      const inp = document.getElementById(id);
+      if (inp) {
+        inp.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") log("WARNING: ENTER_PRESSED on " + id);
+        });
+      }
+    });
+    const dualCard = document.getElementById("dual-search-card");
+    const setDual = (on) => {
+      if (!dualCard) return;
+      dualCard.style.display = on ? "block" : "none";
+      log("DUAL_SEARCH: " + (on ? "ON" : "OFF"));
+    };
+    if (new URLSearchParams(window.location.search).get("dual") === "1") {
+      setDual(true);
+    }
+    const toggleDualBtn = document.getElementById("btn-toggle-dual");
+    if (toggleDualBtn) {
+      toggleDualBtn.addEventListener("click", () => {
+        setDual(dualCard.style.display === "none");
+      });
+    }
+  </script>
+</body>
+</html>

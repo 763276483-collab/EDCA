@@ -1412,6 +1412,169 @@ select option {
   gap: 10px;
 }
 
+/* Skydive top-bar 1-click toggle pill */
+.obs-skydive-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: rgba(255, 255, 255, 0.035);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  transition: border-color var(--dur) var(--ease), background var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+}
+
+[data-theme="light"] .obs-skydive-pill {
+  background: rgba(15, 23, 42, 0.04);
+}
+
+.obs-skydive-pill:hover {
+  border-color: var(--border-strong);
+}
+
+.obs-skydive-pill.active {
+  border-color: rgba(94, 234, 212, 0.45);
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.14), rgba(94, 234, 212, 0.13) 55%, rgba(167, 139, 250, 0.16));
+  box-shadow: 0 0 18px rgba(94, 234, 212, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+.obs-skydive-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.obs-skydive-pill.active .obs-skydive-toggle {
+  color: var(--ink-primary);
+}
+
+.obs-skydive-orb {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--ink-faint);
+  flex-shrink: 0;
+  transition: background var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+}
+
+.obs-skydive-pill.active .obs-skydive-orb {
+  background: radial-gradient(circle at 35% 35%, #e0fffa 0%, #5eead4 45%, #818cf8 100%);
+  box-shadow: 0 0 10px rgba(94, 234, 212, 0.85), 0 0 18px rgba(129, 140, 248, 0.5);
+  animation: edca-skydive-pulse 2.2s ease-in-out infinite;
+}
+
+@keyframes edca-skydive-pulse {
+  0%, 100% { transform: scale(1); opacity: 0.95; }
+  50% { transform: scale(1.18); opacity: 1; }
+}
+
+.obs-skydive-kbd {
+  font: 600 10.5px var(--font-mono);
+  padding: 1px 5px;
+  border-radius: 5px;
+  color: var(--accent);
+  background: rgba(94, 234, 212, 0.12);
+  border: 1px solid rgba(94, 234, 212, 0.28);
+}
+
+.obs-skydive-switch {
+  position: relative;
+  width: 26px;
+  height: 15px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.28);
+  transition: background var(--dur) var(--ease);
+  flex-shrink: 0;
+}
+
+.obs-skydive-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+  transition: transform var(--dur) var(--ease-spring);
+}
+
+.obs-skydive-pill.active .obs-skydive-switch {
+  background: linear-gradient(135deg, #2dd4bf, #818cf8);
+}
+
+.obs-skydive-pill.active .obs-skydive-switch::after {
+  transform: translateX(11px);
+}
+
+.obs-skydive-stop {
+  height: 24px;
+  margin-right: 3px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 999px;
+  background: rgba(244, 63, 94, 0.85);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background var(--dur) var(--ease);
+}
+
+.obs-skydive-stop:hover {
+  background: #e11d48;
+}
+
+.obs-skydive-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 20px;
+  font-size: 12.5px;
+  color: var(--ink-primary);
+  background: linear-gradient(90deg, rgba(15, 23, 42, 0.92), rgba(24, 34, 58, 0.92) 55%, rgba(30, 27, 64, 0.92));
+  border-bottom: 1px solid rgba(94, 234, 212, 0.24);
+}
+
+[data-theme="light"] .obs-skydive-banner {
+  background: linear-gradient(90deg, rgba(240, 253, 250, 0.96), rgba(238, 242, 255, 0.96));
+}
+
+.obs-skydive-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.obs-skydive-banner-btn {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ink-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.obs-skydive-banner-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .obs-status-badge {
   display: inline-flex;
   align-items: center;

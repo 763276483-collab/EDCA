@@ -109,6 +109,9 @@ class EDCACoreApp:
             self.voice = VoiceAssistantService(self)
         else:
             self.voice = None
+        # Desktop Longlong (桌面龙龙) — lazy, strictly OFF by default unless enabled.
+        self._desktop_assistant: Any = None
+        self._desktop_assistant_lock = threading.Lock()
         st = self.main_db.get_settings()
         # Ensure defaults for auto_connect_enabled and close_to_tray
         init_patch: Dict[str, Any] = {}
@@ -405,6 +408,40 @@ class EDCACoreApp:
     def active_db(self) -> DesktopDB:
         return self.demo_db if self.main_db.get_settings().get("active_db_mode", "main") == "demo" else self.main_db
 
+    def _ensure_desktop_assistant(self) -> Any:
+        with self._desktop_assistant_lock:
+            if self._desktop_assistant is not None:
+                return self._desktop_assistant
+            from .desktop_assistant import DesktopAssistantService
+
+            def _retrieve_space_memory(q: str, space_id: str) -> str:
+                try:
+                    st = self.main_db.get_settings()
+                    if st.get("private_mode") or st.get("is_paused"):
+                        return ""
+                    if not any(row["space_id"] == space_id and not row.get("excluded")
+                               for row in self.active_db.list_spaces()):
+                        return ""
+                    r = self.service().retrieve_k2_pack(
+                        query=q, allowed_spaces=[space_id], max_k=2, budget_chars=256,
+                        session_id=f"da_{space_id}", explicit_search=True, record_delivery=False,
+                    )
+                    if r.get("status") == "ok" and r.get("records_text"):
+                        return str(r["records_text"])[:256]
+                except Exception:
+                    return ""
+                return ""
+
+            self._desktop_assistant = DesktopAssistantService(
+                data_dir=self.paths.root_data_dir,
+                get_settings=self.main_db.get_settings,
+                update_settings=self.main_db.update_settings,
+                retrieve_memory=_retrieve_space_memory,
+                shared_voice_service=getattr(self, "voice", None),
+                model_catalog_provider=getattr(self, "group_chat", None),
+            )
+            return self._desktop_assistant
+
     def service(self, db_override: Optional[DesktopDB] = None) -> RetrievalAndMemoryService:
         target = db_override if db_override is not None else self.active_db
         return RetrievalAndMemoryService(
@@ -444,6 +481,11 @@ class EDCACoreApp:
         if self.voice is not None:
             try:
                 self.voice.stop()
+            except Exception:
+                pass
+        if getattr(self, "_desktop_assistant", None) is not None:
+            try:
+                self._desktop_assistant.close()
             except Exception:
                 pass
         try:
@@ -728,10 +770,14 @@ class EDCACoreApp:
         url_encoded: bool = False,
         mobile_peer=None,
     ) -> Any:
-        if path.startswith("/api/study/"):
+        if path.startswith("/api/desktop-assistant/"):
             if mobile_peer is not None:
                 return 403, {"error": "仅限桌面端"}
-            return self.study_chat.handle(method, path, body, query)
+            return self._handle_local_request(method, path, query, body, url_encoded=url_encoded)
+        if path.startswith("/api/study/"):
+            if mobile_peer is not None and not path.startswith("/api/study/turns/"):
+                return 403, {"error": "仅限桌面端"}
+            return self.study_chat.handle(method, path, body, query, peer=mobile_peer)
         if path.startswith("/api/mobile/v1/groups/"):
             return self.mobile_chat.handle(method, path, body, mobile_peer)
         if path.startswith("/api/device-link/"):
@@ -1494,6 +1540,8 @@ class EDCACoreApp:
         if method == "GET" and path == "/api/settings":
             return (200, {"settings": self.main_db.get_settings(), "bge": self.bge_holder.info(), "uie": self.uie_holder.info()})
         if method == "PATCH" and path == "/api/settings":
+            if any(key.startswith("desktop_assistant_") for key in body):
+                return 400, {"error": "请通过本机桌面助手设置修改。"}
             st = self.main_db.update_settings(body)
             autostart_res = None
             if "autostart_enabled" in body:
@@ -1514,6 +1562,129 @@ class EDCACoreApp:
         if method == "POST" and path == "/api/system/shutdown":
             self.shutdown_event.set()
             return (200, {"shutting_down": True})
+
+        # Desktop Longlong (桌面龙龙) API — strictly gated, OFF by default
+        if path.startswith("/api/desktop-assistant/"):
+            da = self._ensure_desktop_assistant()
+            if method == "GET" and path == "/api/desktop-assistant/status":
+                return (200, da.get_status(remote=False))
+            if method == "PATCH" and path == "/api/desktop-assistant/config":
+                res = da.update_config(body if isinstance(body, dict) else {})
+                return (200 if res.get("ok") else 400, res)
+            if method == "POST" and path == "/api/desktop-assistant/show":
+                res = da.show_overlay()
+                return (200 if res.get("ok") else 409, res)
+            if method == "GET" and path == "/api/desktop-assistant/targets":
+                return (200, {"targets": da.list_targets()})
+            if method == "GET" and path == "/api/desktop-assistant/snapshot":
+                return (200, da.get_local_ui_snapshot())
+            if method == "POST" and path == "/api/desktop-assistant/tool":
+                tname = str(body.get("name") or "")
+                targs = body.get("arguments") or {}
+                if not isinstance(targs, dict):
+                    return (400, {"ok": False, "error": "invalid_arguments"})
+                res = da.call_tool(tname, targs, remote=False)
+                return (200 if res.get("ok") else 400, res)
+            if method == "POST" and path == "/api/desktop-assistant/remote-tool":
+                tname = str(body.get("name") or "")
+                targs = body.get("arguments") or {}
+                if not isinstance(targs, dict):
+                    return (400, {"ok": False, "error": "invalid_arguments"})
+                res = da.call_tool(tname, targs, remote=True)
+                return (200 if res.get("ok") else 400, res)
+            if method == "POST" and path == "/api/desktop-assistant/confirm":
+                # The native confirmation button is the only authority for keyboard input.
+                return (403, {"error": "local_overlay_confirmation_required"})
+            if method == "POST" and path == "/api/desktop-assistant/reject":
+                res = da.reject_proposal(str(body.get("request_id") or ""))
+                return (200 if res.get("ok") else 400, res)
+            if method == "POST" and path == "/api/desktop-assistant/stop":
+                return (200, {"ok": True, **da.stop_session(reason=str(body.get("reason") or "api_stop"))})
+            if method == "POST" and path == "/api/desktop-assistant/space":
+                return (200, da.switch_space(str(body.get("space_id") or "personal")))
+            if method == "POST" and path == "/api/desktop-assistant/chat":
+                res = da.send_chat(str(body.get("text") or ""), use_codex=bool(body.get("use_codex", False)))
+                return (200 if res.get("ok") else 400, res)
+            # Skydive trimmed SayHand Rust voice-control endpoints (localhost only)
+            if method == "GET" and path == "/api/desktop-assistant/skydive/status":
+                return (200, da.get_skydive_status())
+            if method == "GET" and path == "/api/desktop-assistant/skydive/model":
+                refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                return (200, da.get_skydive_model_config(refresh=refresh))
+            if method in ("POST", "PATCH") and path == "/api/desktop-assistant/skydive/model":
+                res = da.update_skydive_model_config(body if isinstance(body, dict) else {})
+                return (200 if res.get("ok") else 400, res)
+            if method == "POST" and path == "/api/desktop-assistant/skydive/model/test":
+                res = da.test_skydive_model(body if isinstance(body, dict) else None)
+                return (200, res)
+            if method == "POST" and path == "/api/desktop-assistant/skydive/toggle":
+                res = da.toggle_skydive(
+                    bool(body.get("enabled", True)),
+                    sim_mode=bool(body.get("sim_mode", False)),
+                    start_mic=bool(body.get("start_mic", True)),
+                )
+                return (200 if res.get("ok") else 409, res)
+            if method == "POST" and path == "/api/desktop-assistant/skydive/preview-effect":
+                res = da.preview_skydive_typing(str(body.get("text") or ""))
+                return (200 if res.get("ok") else 409, res)
+            if method == "POST" and path == "/api/desktop-assistant/skydive/start":
+                res = da.start_skydive(
+                    sim_mode=bool(body.get("sim_mode", False)),
+                    start_mic=bool(body.get("start_mic", True)),
+                )
+                return (200 if res.get("ok") else 409, res)
+            if method == "POST" and path == "/api/desktop-assistant/skydive/stop":
+                res = da.stop_skydive(
+                    reason=str(body.get("reason") or "api_stop"),
+                    close_process=bool(body.get("close_process", False)),
+                )
+                return (200, res)
+            if method == "POST" and path == "/api/desktop-assistant/skydive/command":
+                sky = da._skydive
+                if sky is None or not sky.get_status().get("active"):
+                    return (409, {"ok": False, "error": "skydive_session_not_active"})
+                res = sky.execute_voice_command(
+                    str(body.get("text") or ""),
+                    source=str(body.get("source") or "keyboard"),
+                    target_hwnd=int(body.get("target_hwnd") or 0),
+                )
+                return (200 if res.get("ok") else 400, res)
+            if method == "POST" and path == "/api/desktop-assistant/skydive/input-bar":
+                res = da.open_skydive_input_bar(
+                    visible=bool(body.get("visible", True)),
+                    focus=bool(body.get("focus", True)),
+                )
+                return (200 if res.get("ok") else 409, res)
+            if method == "POST" and path == "/api/desktop-assistant/skydive/authorize-app":
+                res = da.authorize_skydive_app(str(body.get("app_name") or ""))
+                return (200 if res.get("ok") else 400, res)
+            if method == "GET" and path == "/api/desktop-assistant/skydive/capabilities":
+                refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                return (200, da.get_skydive_capabilities(refresh=refresh))
+            if method == "POST" and path == "/api/desktop-assistant/skydive/confirm":
+                sky = da._skydive
+                if sky is None:
+                    return (409, {"ok": False, "error": "skydive_session_not_active"})
+                res = sky.confirm_local_action(str(body.get("confirm_id") or ""))
+                return (200 if res.get("ok") else 400, res)
+            if method == "POST" and path == "/api/desktop-assistant/skydive/reject":
+                sky = da._skydive
+                if sky is None:
+                    return (409, {"ok": False, "error": "skydive_session_not_active"})
+                res = sky.reject_local_action(str(body.get("confirm_id") or ""))
+                return (200 if res.get("ok") else 400, res)
+            if method == "GET" and path == "/api/desktop-assistant/skydive/metrics":
+                st = da.get_skydive_status()
+                return (
+                    200,
+                    {
+                        "metrics": st.get("metrics", {}),
+                        "safety_counters": st.get("safety_counters", {}),
+                        "recent_traces": st.get("recent_traces", []),
+                        "last_diagnosis": st.get("last_diagnosis"),
+                    },
+                )
+            return (404, {"error": "desktop_assistant_endpoint_not_found"})
 
         # Voice Assistant API (disabled by default; set EDCA_ENABLE_VOICE=1 to re-enable)
         if path.startswith("/api/voice/"):

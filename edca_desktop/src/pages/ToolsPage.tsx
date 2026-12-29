@@ -1,3 +1,5 @@
+import { useColumns, Waiting } from "../study/Layout";
+import type { Mark } from "../study/data";
 import { useEffect, useState, useRef } from "react";
 import {
   ArrowLeft,
@@ -83,6 +85,8 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
     loaded = useRef(false),
     fileInput = useRef<HTMLInputElement>(null);
   const b = books.find((x) => x.id === t?.active);
+  const columns = useColumns(!!b);
+  const anchor = useRef<Mark | undefined>(undefined);
   const prev = t?.notes.find((n) => n.id === parent);
   const agent =
     t?.agent ||
@@ -251,6 +255,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
       page: cited?.page || b?.page || 1,
       top: cited?.top ?? reader.current?.scrollTop ?? 0,
       quote: excerpt,
+      anchor: cited?.anchor || (quote ? anchor.current : undefined),
       q: q.trim(),
       a: "",
       parent,
@@ -448,6 +453,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
           返回工具库
         </button>
         <b>学习工作台</b>
+        {columns.controls}
         <span style={{ flex: 1 }} />
         {error && (
           <button className="stErr" onClick={() => fail("")}>
@@ -470,7 +476,12 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
           void importFiles(files);
         }}
       />
-      <div className={"stGrid" + (b ? " reading" : " chatting")}>
+      <div
+        ref={columns.grid}
+        style={columns.style}
+        className={"stGrid" + (b ? " reading" : " chatting") + columns.cls}
+      >
+        {columns.handles}
         <section className="threadNav">
           <button
             className="newThread"
@@ -671,10 +682,13 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                 reader={reader}
                 persist={(marks) => updateBook(b.id, { marks })}
                 jump={(page) => open(b, page, 0)}
-                quote={(text, focus) => {
-                  S(text.slice(0, 4000));
+                answers={t.notes.filter((n) => n.source === b.id)}
+                quote={(mark) => {
+                  columns.openChat();
+                  anchor.current = mark;
+                  S(mark.text.slice(0, 4000));
                   P("");
-                  if (focus) input.current?.focus();
+                  requestAnimationFrame(() => input.current?.focus());
                 }}
               />
               <small>
@@ -738,7 +752,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                       {labels[n.agent || ""] || "学习助手"} {n.model || ""}
                     </small>
                     <Answer text={n.a} />
-                    {n.turn && <p>正在回答…</p>}
+                    {n.turn && <Waiting started={n.started} />}
                     {n.error && (
                       <p className="stErr">
                         {n.error}{" "}
@@ -753,12 +767,19 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                             input.current?.focus();
                           }}
                         >
-                          重新编辑
+                          编辑重试
                         </button>
                       </p>
                     )}
                     {n.a && (
                       <div className="stRow wrap">
+                        <button
+                          onClick={() =>
+                            void add(n.q.slice(0, 48) + ".md", n.a).catch(warn)
+                          }
+                        >
+                          作为资料阅读
+                        </button>
                         <button
                           onClick={() => {
                             P(n.id);
