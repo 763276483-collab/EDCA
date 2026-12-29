@@ -35,6 +35,8 @@ from .skydive_model import (
     validate_base_url,
 )
 from .skydive_policy import GLOBAL_BACKEND_ARBITRATOR
+from .skydive_client import find_executor_binary
+from .skydive_voice import discover_local_asr_model
 from .skydive_session import SkydiveSessionService
 from .tools import sanitize_overlay_text, validate_id, validate_note_text
 from .win32_backend import (
@@ -126,7 +128,7 @@ class DesktopAssistantService:
     def is_enabled(self) -> bool:
         return self.get_config().enabled
 
-    def update_config(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+    def update_config(self, patch: Dict[str, Any], *, from_session: bool = False) -> Dict[str, Any]:
         allowed_keys = {
             "desktop_assistant_enabled",
             "desktop_assistant_remote_enabled",
@@ -152,6 +154,10 @@ class DesktopAssistantService:
             "desktop_assistant_bar_layout",
         }
         clean = {k: v for k, v in patch.items() if k in allowed_keys}
+        if "desktop_assistant_allowed_apps" in clean:
+            apps = clean["desktop_assistant_allowed_apps"]
+            if not isinstance(apps, list) or len(apps) > 32 or not all(isinstance(s, str) and s.strip() for s in apps):
+                return {"ok": False, "error": "invalid_allowed_apps"}
         if "desktop_assistant_mode" in clean and clean["desktop_assistant_mode"] not in VALID_MODES:
             return {"ok": False, "error": "invalid_mode"}
         if "desktop_assistant_engine" in clean and clean["desktop_assistant_engine"] not in VALID_ENGINES:
@@ -203,11 +209,21 @@ class DesktopAssistantService:
                 desktop_assistant_external_vision=False,
                 desktop_assistant_continuous_watch=False,
             )
+        rebind = None
         if clean:
             try:
                 AssistantConfig.from_settings(clean)
             except (ValueError, TypeError):
                 return {"ok": False, "error": "invalid_config"}
+            if not from_session and self._skydive and any("desktop_assistant_" + k in clean for k in (
+                "allowed_apps", "external_vision", "continuous_watch", "continuous_voice", "ptt_hotkey", "hotkey"
+            )):
+                status = self._skydive.get_status()
+                if status["active"]:
+                    rebind = (status["sim_mode"], status["mic_enabled"],
+                              clean.get("desktop_assistant_continuous_voice", status.get("continuous_voice", False)))
+                    # Revoke previous scope even if the UI disconnects before the response.
+                    self._skydive.close()
             self._update_settings(clean)
         cfg = self.get_config()
         self._sync_skydive_model_client(cfg)
@@ -217,6 +233,10 @@ class DesktopAssistantService:
             if clean.get("desktop_assistant_engine") == "legacy_note" and self._skydive is not None:
                 # Instant rollback to legacy note prototype without migrating memory DB.
                 self._skydive.close()
+            elif rebind is not None and cfg.engine == "skydive_voice":
+                result = self.start_skydive(sim_mode=rebind[0], start_mic=rebind[1], continuous_voice=rebind[2])
+                if not result.get("ok"):
+                    return {"ok": False, "error": result.get("error", "rebind_failed"), "status": self.get_status()}
             if "desktop_assistant_mode" in clean and clean["desktop_assistant_mode"] != "allow_control":
                 # Leaving allow_control immediately revokes any pending proposal authorization.
                 self.stop_session(reason="mode_downgraded")
@@ -466,7 +486,8 @@ class DesktopAssistantService:
                 info["bar_layout"] = cfg.bar_layout
                 self._sync_skydive_model_client(cfg)
                 info["model"] = self._skydive_model_client.public_summary()
-                info["skydive"] = self._skydive.get_status() if self._skydive else {"active": False, "executor_running": False, "allowed_apps": list(cfg.allowed_apps), "model": info["model"]}
+                info["skydive"] = self._skydive.get_status() if self._skydive else self._inactive_skydive_status(cfg)
+                info["will_use_system_mouse"] |= bool(info["skydive"]["active"] and not info["skydive"].get("sim_mode"))
             return info
 
     # ------------------------------------------------------------------
@@ -600,11 +621,12 @@ class DesktopAssistantService:
                     model_client=self._skydive_model_client,
                     sim_mode=sim_mode,
                     on_ui_event=self._emit_ui,
-                    on_config_patch=lambda p: self.update_config(p),
+                    on_config_patch=lambda p: self.update_config(p, from_session=True),
                 )
             return self._skydive
 
-    def start_skydive(self, *, sim_mode: bool = False, start_mic: bool = True) -> Dict[str, Any]:
+    def start_skydive(self, *, sim_mode: bool = False, start_mic: bool = True,
+                      continuous_voice: Optional[bool] = None) -> Dict[str, Any]:
         cfg = self.get_config()
         if not cfg.enabled:
             return {"ok": False, "error": "desktop_assistant_disabled"}
@@ -617,7 +639,7 @@ class DesktopAssistantService:
             ptt_hotkey=cfg.ptt_hotkey,
             stop_hotkey=cfg.hotkey,
             allowed_apps=cfg.allowed_apps,
-            continuous_voice=cfg.continuous_voice,
+            continuous_voice=cfg.continuous_voice if continuous_voice is None else continuous_voice,
             external_vision_enabled=cfg.external_vision,
             continuous_watch=cfg.continuous_watch,
             start_mic=start_mic,
@@ -698,10 +720,24 @@ class DesktopAssistantService:
         assert self._skydive is not None
         return self._skydive.preview_screen_typing(text)
 
+    def _inactive_skydive_status(self, cfg: AssistantConfig) -> Dict[str, Any]:
+        return {
+            "active": False, "busy": False, "executor_running": False,
+            "executor_binary_available": find_executor_binary() is not None,
+            "sim_mode": False, "mic_enabled": False, "ptt_hotkey": cfg.ptt_hotkey,
+            "stop_hotkey": cfg.hotkey, "allowed_apps": list(cfg.allowed_apps),
+            "continuous_voice": cfg.continuous_voice, "continuous_watch": cfg.continuous_watch,
+            "external_vision_enabled": cfg.external_vision,
+            "voice": {"stream_active": False, "asr": discover_local_asr_model()},
+            "model": self._skydive_model_client.public_summary(),
+            "metrics": {}, "recent_traces": [], "pending_confirmations": [],
+        }
+
     def get_skydive_status(self) -> Dict[str, Any]:
         cfg = self.get_config()
         self._sync_skydive_model_client(cfg)
-        base = self.ensure_skydive().get_status() if self._skydive else SkydiveSessionService(sim_mode=True, model_client=self._skydive_model_client).get_status()
+        sky = self._skydive
+        base = sky.get_status() if sky else self._inactive_skydive_status(cfg)
         base["engine"] = cfg.engine
         base["enabled"] = cfg.enabled
         base["model"] = self._skydive_model_client.public_summary()

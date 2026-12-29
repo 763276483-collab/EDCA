@@ -29,7 +29,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -234,6 +234,26 @@ def capture_to_png_bytes(cap: Dict[str, Any], *, max_dim: int = 1080) -> Optiona
         return None
 
 
+@dataclass
+class _CodexTurn:
+    """One owner per request. A superseded caller must not reuse another turn's event."""
+    callback: Optional[Callable[[str], None]]
+    thread_id: str = ""
+    turn_id: str = ""
+    deltas: List[str] = field(default_factory=list)
+    text: str = ""
+    status: str = ""
+    error: str = ""
+    done: threading.Event = field(default_factory=threading.Event)
+
+    def finish(self, status: str, error: str = "") -> None:
+        if not self.done.is_set():
+            self.callback = None
+            self.status = status
+            self.error = error
+            self.done.set()
+
+
 class SkydiveCodexAppServerBridge:
     """Warm, strictly isolated Codex app-server (--stdio) bridge for Skydive.
 
@@ -254,14 +274,9 @@ class SkydiveCodexAppServerBridge:
         self._next_id = 1
         self._pending: Dict[int, Tuple[threading.Event, Dict[str, Any]]] = {}
         self._initialized = False
-        self._active_thread_id: str = ""
-        self._active_turn_id: str = ""
-        self._active_on_delta: Optional[Callable[[str], None]] = None
-        self._active_deltas: List[str] = []
-        self._active_completed_text: str = ""
-        self._active_turn_done = threading.Event()
-        self._active_turn_status: str = ""
-        self._active_turn_error: str = ""
+        self._active: Optional[_CodexTurn] = None
+        self._startup = threading.Lock()
+        self._write_lock = threading.Lock()
         self._last_verified_caps: Optional[Dict[str, Any]] = None
 
     def _resolve_codex_cmd(self) -> List[str]:
@@ -294,21 +309,30 @@ class SkydiveCodexAppServerBridge:
                 except ImportError:
                     from pip._vendor import tomli as toml  # type: ignore
                 names = toml.loads(cfg_path.read_text(encoding="utf-8-sig")).get("mcp_servers", {})
+                if not isinstance(names, dict):
+                    return []
                 for name in names:
-                    if re.fullmatch(r"[A-Za-z0-9_-]+", str(name)):
-                        cmd += ["-c", f"mcp_servers.{name}.enabled=false"]
+                    if not re.fullmatch(r"[A-Za-z0-9_-]+", str(name)):
+                        return []
+                    cmd += ["-c", f"mcp_servers.{name}.enabled=false"]
             except Exception:
-                pass
+                return []
         return cmd
 
     def _ensure_started(self) -> Tuple[bool, str]:
+        # Do not let a model-list probe replace a process still initializing for a turn.
+        with self._startup:
+            return self._start_locked()
+
+    def _start_locked(self) -> Tuple[bool, str]:
         with self._lock:
             if self._initialized and self._proc is not None and self._proc.poll() is None:
                 return (True, "ok")
-            self.close()
+        self._close_transport()
+        with self._lock:
             argv = self._build_argv()
             if not argv:
-                return (False, "本机未检测到 Codex CLI。")
+                return (False, "未检测到 Codex CLI 或无法隔离本机配置。")
             try:
                 self._workspace = tempfile.TemporaryDirectory(prefix="edca-sky-codex-")
                 self._proc = subprocess.Popen(
@@ -321,7 +345,8 @@ class SkydiveCodexAppServerBridge:
                 )
             except Exception as exc:
                 return (False, f"启动 Codex app-server 失败：{type(exc).__name__}")
-            self._reader = threading.Thread(target=self._read_loop, daemon=True, name="edca-sky-codex-rx")
+            proc = self._proc
+            self._reader = threading.Thread(target=self._read_loop, args=(proc,), daemon=True, name="edca-sky-codex-rx")
             self._reader.start()
 
         init_r = self._request(
@@ -332,20 +357,26 @@ class SkydiveCodexAppServerBridge:
             },
             timeout=15.0,
         )
-        if "error" in init_r:
-            self.close()
-            return (False, f"Codex 初始化失败：{init_r['error']}")
-        self._send_raw({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+        if "error" in init_r or not isinstance(init_r.get("result"), dict):
+            self._close_transport()
+            return (False, "Codex 初始化失败，请检查本机 CLI。")
+        sent = self._send_raw({"jsonrpc": "2.0", "method": "initialized", "params": {}}, proc)
         with self._lock:
-            self._initialized = True
-        return (True, "ok")
+            if sent and self._proc is proc and proc.poll() is None and self._reader is not None:
+                self._initialized = True
+                return (True, "ok")
+        self._close_transport()
+        return (False, "Codex 初始化连接已断开。")
 
     def probe_capabilities(self, *, force: bool = False) -> Dict[str, Any]:
         with self._lock:
-            if self._last_verified_caps is not None and not force:
+            if (self._last_verified_caps is not None and not force and self._initialized
+                    and self._proc is not None and self._proc.poll() is None):
                 return dict(self._last_verified_caps)
         ok, err = self._ensure_started()
-        if not ok:
+        def unavailable(reason: str) -> Dict[str, Any]:
+            with self._lock:
+                self._last_verified_caps = None
             return {
                 "ok": False,
                 "available": False,
@@ -354,15 +385,24 @@ class SkydiveCodexAppServerBridge:
                 "supports_structured_output": False,
                 "supports_service_tier": False,
                 "models": [],
-                "error": err,
+                "error": reason,
             }
+        if not ok:
+            return unavailable(err)
         resp = self._request("model/list", {"limit": 50}, timeout=12.0)
-        models_raw = ((resp.get("result") or {}).get("data") or []) if isinstance(resp, dict) else []
+        result = resp.get("result") if isinstance(resp, dict) and not resp.get("error") else None
+        models_raw = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(models_raw, list):
+            return unavailable("无法获取当前 Codex 账号的模型列表，请检查连接后刷新。")
         models: List[Dict[str, Any]] = []
         any_image = False
         any_fast = False
         for m in models_raw:
-            if not isinstance(m, dict) or not m.get("id"):
+            if not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m["id"].strip():
+                continue
+            if any(m.get(k) is not None and not isinstance(m[k], list) for k in (
+                "inputModalities", "modalities", "serviceTiers", "supportedServiceTiers", "supportedReasoningEfforts",
+            )):
                 continue
             mods = list(m.get("inputModalities") or m.get("modalities") or [])
             tiers = [str(t.get("id") or "") for t in (m.get("serviceTiers") or m.get("supportedServiceTiers") or []) if isinstance(t, dict)]
@@ -380,6 +420,8 @@ class SkydiveCodexAppServerBridge:
                 "supports_fast_tier": has_fast,
                 "efforts": effs,
             })
+        if not models:
+            return unavailable("当前 Codex 账号未返回可用模型，请检查登录状态后刷新。")
         caps = {
             "ok": True,
             "available": True,
@@ -394,8 +436,26 @@ class SkydiveCodexAppServerBridge:
             self._last_verified_caps = caps
         return dict(caps)
 
-    def run_turn(
+    def run_turn(self, prompt: str, **kwargs: Any) -> Dict[str, Any]:
+        turn = _CodexTurn(kwargs.get("on_delta"))
+        with self._lock:
+            if self._active is not None and not self._active.done.is_set():
+                return {"ok": False, "error": "Codex 正在处理另一条指令，请稍后再试。"}
+            self._active = turn
+        try:
+            result = self._run_turn(turn, prompt, **kwargs)
+            if turn.status == "interrupted":
+                return {"ok": False, "interrupted": True, "error": "aborted"}
+            return result
+        finally:
+            with self._lock:
+                turn.callback = None
+                if self._active is turn:
+                    self._active = None
+
+    def _run_turn(
         self,
+        turn: _CodexTurn,
         prompt: str,
         *,
         system_prompt: str = "",
@@ -425,15 +485,17 @@ class SkydiveCodexAppServerBridge:
         if system_prompt:
             th_params["developerInstructions"] = system_prompt
 
-        th_r = self._request("thread/start", th_params, timeout=12.0)
+        th_r = self._request("thread/start", th_params, timeout=12.0, owner=turn)
         if "error" in th_r:
-            return {"ok": False, "error": f"Codex 会话启动失败：{th_r['error']}"}
-        th_res = th_r.get("result") or {}
-        th_obj = th_res.get("thread") or {}
+            return {"ok": False, "error": _friendly_model_error("codex", str(th_r["error"]))}
+        th_res = th_r.get("result")
+        if not isinstance(th_res, dict):
+            return {"ok": False, "error": "Codex 会话启动响应无效。"}
+        th_obj = th_res["thread"] if isinstance(th_res.get("thread"), dict) else {}
         tid = str(th_obj.get("id") or th_res.get("threadId") or "")
         if not tid:
             return {"ok": False, "error": "Codex 未返回有效 threadId"}
-        verified_model = str(th_res.get("model") or th_obj.get("model") or model or "default")
+        verified_model = str(th_res.get("model") or th_obj.get("model") or "")
         verified_tier = str(th_res.get("serviceTier") or th_obj.get("serviceTier") or "")
 
         tmp_img_dir: Optional[tempfile.TemporaryDirectory[str]] = None
@@ -448,14 +510,9 @@ class SkydiveCodexAppServerBridge:
                 used_vision = True
 
             with self._lock:
-                self._active_thread_id = tid
-                self._active_turn_id = ""
-                self._active_on_delta = on_delta
-                self._active_deltas = []
-                self._active_completed_text = ""
-                self._active_turn_status = ""
-                self._active_turn_error = ""
-                self._active_turn_done.clear()
+                if self._active is not turn or turn.done.is_set():
+                    return {"ok": False, "interrupted": True, "error": "aborted"}
+                turn.thread_id = tid
 
             turn_params: Dict[str, Any] = {
                 "threadId": tid,
@@ -469,24 +526,21 @@ class SkydiveCodexAppServerBridge:
             if output_schema is not None:
                 turn_params["outputSchema"] = output_schema
 
-            turn_r = self._request("turn/start", turn_params, timeout=15.0)
+            turn_r = self._request("turn/start", turn_params, timeout=15.0, owner=turn)
             if "error" in turn_r:
                 return {
                     "ok": False,
                     "model": verified_model,
                     "service_tier": verified_tier,
                     "used_vision": used_vision,
-                    "error": f"Codex 调用失败：{turn_r['error']}",
+                    "error": _friendly_model_error("codex", str(turn_r["error"])),
                 }
-            turn_res = turn_r.get("result") or {}
-            turn_obj = turn_res.get("turn") or {}
-            with self._lock:
-                if not self._active_turn_id:
-                    self._active_turn_id = str(turn_obj.get("id") or turn_res.get("turnId") or "")
+            if not turn.turn_id:
+                return {"ok": False, "error": "Codex 未返回有效 turnId。"}
 
-            finished = self._active_turn_done.wait(timeout=max(3.0, float(timeout_sec)))
+            finished = turn.done.wait(timeout=max(0.01, float(timeout_sec)))
             if not finished:
-                self.interrupt()
+                self._cancel(turn, "timeout")
                 return {
                     "ok": False,
                     "model": verified_model,
@@ -496,11 +550,11 @@ class SkydiveCodexAppServerBridge:
                 }
 
             with self._lock:
-                final_text = self._active_completed_text or "".join(self._active_deltas)
-                status = self._active_turn_status
-                t_err = self._active_turn_error
-                delta_count = len(self._active_deltas)
-                self._active_on_delta = None
+                final_text = turn.text or "".join(turn.deltas)
+                status = turn.status
+                t_err = turn.error
+                delta_count = len(turn.deltas)
+                turn.callback = None
 
             clean = _strip_reasoning(final_text)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -515,7 +569,7 @@ class SkydiveCodexAppServerBridge:
                     "latency_ms": elapsed_ms,
                     "error": "aborted",
                 }
-            if t_err or (status == "failed" and not clean):
+            if t_err or status != "completed":
                 return {
                     "ok": False,
                     "model": verified_model,
@@ -552,138 +606,174 @@ class SkydiveCodexAppServerBridge:
 
     def interrupt(self) -> None:
         with self._lock:
-            tid = self._active_thread_id
-            turn_id = self._active_turn_id
-            self._active_on_delta = None
-            if tid and turn_id:
-                rid = self._next_id
-                self._next_id += 1
-            else:
-                rid = 0
-        if rid:
-            self._send_raw({
-                "jsonrpc": "2.0",
-                "id": rid,
-                "method": "turn/interrupt",
-                "params": {"threadId": tid, "turnId": turn_id},
-            })
-        self._active_turn_status = "interrupted"
-        self._active_turn_done.set()
+            turn = self._active
+        if turn is not None:
+            self._cancel(turn, "interrupted")
 
-    def _send_raw(self, obj: Dict[str, Any]) -> bool:
-        proc = self._proc
-        if proc is None or proc.stdin is None or proc.poll() is not None:
-            return False
+    def _cancel(self, turn: _CodexTurn, status: str) -> None:
+        with self._lock:
+            if turn.done.is_set():
+                return
+            turn.finish(status)
+            proc = self._proc
+            acknowledged = bool(turn.turn_id)
+            # Wake a caller awaiting thread/start or turn/start. Retain the pending
+            # start ID until its acknowledgement so a late turn can be interrupted.
+            for ev, holder in self._pending.values():
+                if holder.get("owner") is turn:
+                    holder["msg"] = {"error": "aborted"}
+                    ev.set()
+        if acknowledged and proc is not None:
+            self._interrupt_remote(turn, proc)
+
+    def _interrupt_remote(self, turn: _CodexTurn, proc: Any) -> None:
+        with self._lock:
+            rid = self._next_id
+            self._next_id += 1
+        msg = {"jsonrpc": "2.0", "id": rid, "method": "turn/interrupt",
+               "params": {"threadId": turn.thread_id, "turnId": turn.turn_id}}
+        # Do not hold up the local emergency stop if the CLI pipe is blocked.
+        threading.Thread(target=self._send_raw, args=(msg, proc), daemon=True,
+                         name="edca-sky-interrupt").start()
+
+    def _send_raw(self, obj: Dict[str, Any], proc: Any, owner: Optional[_CodexTurn] = None) -> bool:
         try:
             data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
-            with self._lock:
+            with self._write_lock:
+                with self._lock:
+                    if proc is None or proc is not self._proc or proc.stdin is None or proc.poll() is not None:
+                        return False
+                    if owner is not None and (self._active is not owner or owner.done.is_set()):
+                        return False
                 proc.stdin.write(data)
                 proc.stdin.flush()
             return True
         except Exception:
             return False
 
-    def _request(self, method: str, params: Dict[str, Any], timeout: float = 12.0) -> Dict[str, Any]:
+    def _request(self, method: str, params: Dict[str, Any], timeout: float = 12.0,
+                 owner: Optional[_CodexTurn] = None) -> Dict[str, Any]:
         with self._lock:
+            proc = self._proc
             rid = self._next_id
             self._next_id += 1
             ev = threading.Event()
-            holder: Dict[str, Any] = {}
+            holder: Dict[str, Any] = {"method": method, "owner": owner}
             self._pending[rid] = (ev, holder)
-        if not self._send_raw({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}):
+        if not self._send_raw({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, proc, owner):
             with self._lock:
                 self._pending.pop(rid, None)
             return {"error": "pipe_closed"}
         if not ev.wait(timeout):
             with self._lock:
-                self._pending.pop(rid, None)
+                if ev.is_set():
+                    return holder.get("msg") or {"error": "empty_response"}
+                if method == "turn/start" and owner is not None:
+                    # A delayed acknowledgement must still trigger turn/interrupt.
+                    owner.finish("timeout")
+                    ev.set()
+                else:
+                    self._pending.pop(rid, None)
             return {"error": "timeout"}
         return holder.get("msg") or {"error": "empty_response"}
 
-    def _read_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
-            return
+    def _handle_message(self, proc: Any, msg: Dict[str, Any]) -> None:
+        callback = None
+        late_start = None
+        with self._lock:
+            if self._proc is not proc:
+                return
+            if "id" in msg:
+                if type(msg["id"]) is not int or not ("result" in msg or "error" in msg):
+                    return
+                pair = self._pending.pop(msg["id"], None)
+                if pair is None:
+                    return
+                ev, holder = pair
+                owner = holder.get("owner")
+                result = msg.get("result")
+                if holder["method"] == "turn/start" and owner is not None and isinstance(result, dict):
+                    obj = result.get("turn")
+                    turn_id = (obj.get("id") if isinstance(obj, dict) else None) or result.get("turnId")
+                    if isinstance(turn_id, str) and turn_id:
+                        owner.turn_id = turn_id
+                        if owner.done.is_set():
+                            late_start = owner
+                if not ev.is_set():
+                    holder["msg"] = msg
+                    ev.set()
+            else:
+                method = msg.get("method")
+                params = msg.get("params")
+                turn = self._active
+                if (turn is None or turn.done.is_set() or not turn.turn_id or not isinstance(params, dict)
+                        or params.get("threadId") != turn.thread_id):
+                    return
+                obj = params.get("turn")
+                turn_id = params.get("turnId") or (obj.get("id") if isinstance(obj, dict) else None)
+                if turn_id != turn.turn_id:
+                    return
+                if method == "item/agentMessage/delta":
+                    delta = params.get("delta")
+                    if isinstance(delta, str) and delta:
+                        turn.deltas.append(delta)
+                        callback = turn.callback
+                elif method == "item/completed":
+                    item = params.get("item")
+                    if isinstance(item, dict) and item.get("type") in ("agentMessage", "agent_message", "message"):
+                        txt = item.get("text")
+                        if not isinstance(txt, str) and isinstance(item.get("content"), list):
+                            txt = "".join(p["text"] for p in item["content"]
+                                          if isinstance(p, dict) and isinstance(p.get("text"), str))
+                        if isinstance(txt, str) and txt:
+                            turn.text = txt
+                elif method == "turn/completed" and isinstance(obj, dict) and obj.get("id") == turn.turn_id:
+                    turn.finish(str(obj.get("status") or "failed"), str(obj.get("error") or ""))
+        if late_start is not None:
+            self._interrupt_remote(late_start, proc)
+        if callback is not None and not turn.done.is_set():
+            try:
+                callback(delta)
+            except Exception:
+                pass
+
+    def _disconnect_locked(self) -> None:
+        self._initialized = False
+        self._reader = None
+        self._last_verified_caps = None
+        for ev, holder in self._pending.values():
+            holder["msg"] = {"error": "disconnected"}
+            ev.set()
+        self._pending.clear()
+        if self._active and self._active.thread_id:
+            self._active.finish("failed", "Codex 连接已断开。")
+
+    def _read_loop(self, proc: Any) -> None:
         try:
             for raw in proc.stdout:
-                if not raw.strip():
-                    continue
                 try:
                     msg = json.loads(raw.decode("utf-8", errors="replace"))
                 except ValueError:
                     continue
-                if not isinstance(msg, dict):
-                    continue
-                if "id" in msg and ("result" in msg or "error" in msg):
-                    rid = msg["id"]
-                    if "result" in msg and isinstance(msg.get("result"), dict):
-                        turn_obj = msg["result"].get("turn")
-                        if isinstance(turn_obj, dict) and turn_obj.get("id"):
-                            with self._lock:
-                                self._active_turn_id = str(turn_obj["id"])
-                    with self._lock:
-                        pair = self._pending.pop(rid, None)
-                    if pair is not None:
-                        ev, holder = pair
-                        holder["msg"] = msg
-                        ev.set()
-                    continue
-
-                method = str(msg.get("method") or "")
-                params = msg.get("params") or {}
-                if method == "item/agentMessage/delta":
-                    tid = str(params.get("threadId") or "")
-                    delta = str(params.get("delta") or "")
-                    cb = None
-                    with self._lock:
-                        if tid == self._active_thread_id and delta:
-                            self._active_deltas.append(delta)
-                            cb = self._active_on_delta
-                    if cb is not None:
-                        try:
-                            cb(delta)
-                        except Exception:
-                            pass
-                elif method == "item/completed":
-                    tid = str(params.get("threadId") or "")
-                    item = params.get("item") or {}
-                    if item.get("type") in ("agentMessage", "agent_message", "message"):
-                        txt = item.get("text")
-                        if not isinstance(txt, str) and isinstance(item.get("content"), list):
-                            txt = "".join(
-                                str(p.get("text") or "")
-                                for p in item["content"]
-                                if isinstance(p, dict) and isinstance(p.get("text"), str)
-                            )
-                        if isinstance(txt, str) and txt:
-                            with self._lock:
-                                if tid == self._active_thread_id:
-                                    self._active_completed_text = txt
-                elif method == "turn/completed":
-                    tid = str(params.get("threadId") or "")
-                    turn = params.get("turn") or {}
-                    with self._lock:
-                        if tid == self._active_thread_id:
-                            self._active_turn_status = str(turn.get("status") or "completed")
-                            err_obj = turn.get("error")
-                            if err_obj:
-                                self._active_turn_error = str(err_obj)
-                            self._active_turn_done.set()
+                if isinstance(msg, dict):
+                    self._handle_message(proc, msg)
+        except (ValueError, OSError):
+            pass
         finally:
-            proc.stdout.close()
             with self._lock:
-                if self._proc is not proc and self._proc is not None:
-                    return
-                self._initialized = False
-                for ev, holder in self._pending.values():
-                    holder["msg"] = {"error": "disconnected"}
-                    ev.set()
-                self._pending.clear()
-            self._active_turn_done.set()
+                if self._proc is proc:
+                    self._disconnect_locked()
+            proc.stdout.close()
 
     def close(self) -> None:
         with self._lock:
-            self._initialized = False
+            if self._active is not None:
+                self._active.finish("interrupted")
+        self._close_transport()
+
+    def _close_transport(self) -> None:
+        with self._lock:
+            self._disconnect_locked()
             proc = self._proc
             self._proc = None
             ws = self._workspace
@@ -925,6 +1015,9 @@ class SkydiveModelClient:
         return self._secrets
 
     def set_config(self, config: SkydiveModelConfig) -> None:
+        if self._config != config:
+            self._last_verified_model = ""
+            self._last_verified_tier = ""
         self._config = config
 
     def close(self) -> None:
@@ -1051,6 +1144,9 @@ class SkydiveModelClient:
                         entry["default_model"] = ids[0]
                     entry["available"] = True
                     entry["status_note"] = ""
+                else:
+                    entry.update(available=False, models=[], default_model="",
+                                 status_note=caps.get("error") or "无法核实当前 Codex 账号的模型列表。")
             providers.append(entry)
 
         asr_summary = dict(asr_info or {})
@@ -1120,18 +1216,11 @@ class SkydiveModelClient:
                 on_delta=on_delta,
                 timeout_sec=timeout_sec,
             )
-            if res.get("ok"):
+            if res.get("ok") and cfg == self._config:
                 self._last_verified_model = str(res.get("model") or "")
                 self._last_verified_tier = str(res.get("service_tier") or "")
-            elif (not res.get("interrupted") and image_png_bytes is None and output_schema is None
-                  and "当前 Codex 账号不支持" not in str(res.get("error") or "")):
-                # Graceful fallback to single-shot CLI if app-server failed transiently
-                res = self._call_local_cli(
-                    cfg,
-                    prompt=safe_prompt,
-                    system_prompt=system_prompt,
-                    timeout_sec=timeout_sec,
-                )
+            # Never replay a potentially submitted prompt through a secondary CLI.
+            # A lost response or cancelled turn may have incurred a request already.
         elif cfg.provider in ("antigravity", "dsh"):
             res = self._call_local_cli(
                 cfg,
@@ -1178,7 +1267,7 @@ class SkydiveModelClient:
                 "ok": True,
                 "provider": cfg.provider,
                 "model": res.get("model") or cfg.effective_model(),
-                "service_tier": res.get("service_tier") or cfg.effective_service_tier(),
+                "service_tier": res.get("service_tier") or "",
                 "supports_vision": self.supports_vision(),
                 "streaming_deltas": res.get("streaming_deltas", 0),
                 "latency_ms": res.get("latency_ms", 0.0),

@@ -51,6 +51,9 @@ pub trait InputSink: Send {
     fn unicode(&mut self, unit: u16) -> bool;
     fn wheel(&mut self, delta: i32) -> bool;
     fn foreground(&self) -> u64;
+    fn target_at(&self, _x: i32, _y: i32) -> u64 {
+        self.foreground()
+    }
     fn release_all(&mut self);
     fn out_of_reach(&self) -> bool {
         false
@@ -202,7 +205,7 @@ impl InputSink for RealInput {
         let t = Instant::now();
         while (self.cursor().0 - x).abs() > 2 || (self.cursor().1 - y).abs() > 2 {
             if t.elapsed() > Duration::from_millis(25) {
-                break;
+                return false;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -246,6 +249,10 @@ impl InputSink for RealInput {
 
     fn foreground(&self) -> u64 {
         real_foreground()
+    }
+
+    fn target_at(&self, x: i32, y: i32) -> u64 {
+        unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT).0 as u64 }
     }
 
     fn out_of_reach(&self) -> bool {
@@ -393,9 +400,14 @@ pub fn execute_move(
         return Err("elevated_window_forbidden");
     }
     let (sx, sy) = sink.cursor();
+    let _motion = lease.watch_motion();
+    let fg = sink.foreground();
     let mut trail = vec![(sx, sy)];
     let steps = if smooth { 10 } else { 1 };
     for i in 1..=steps {
+        if sink.foreground() != fg {
+            return Err("foreground_window_changed");
+        }
         if stop_gen.load(Ordering::SeqCst) != gen_at_start || lease.is_revoked() {
             return Err("aborted_during_move");
         }
@@ -426,6 +438,7 @@ pub fn execute_click(
     button: Button,
     return_pointer: bool,
     hold_ms: u64,
+    expected_hwnd: u64,
 ) -> Result<(), &'static str> {
     if stop_gen.load(Ordering::SeqCst) != gen_at_start || lease.is_revoked() {
         return Err("aborted_before_click");
@@ -433,6 +446,7 @@ pub fn execute_click(
     if sink.out_of_reach_at(x, y) {
         return Err("elevated_window_forbidden");
     }
+    let _motion = lease.watch_motion();
     if return_pointer {
         lease.begin(|| sink.cursor(), Duration::from_millis(800));
     }
@@ -443,6 +457,12 @@ pub fn execute_click(
     if stop_gen.load(Ordering::SeqCst) != gen_at_start || lease.is_revoked() {
         let _ = lease.end();
         return Err("aborted_before_click");
+    }
+    let (cx, cy) = sink.cursor();
+    if sink.foreground() != expected_hwnd || sink.target_at(cx, cy) != expected_hwnd
+        || cx.abs_diff(x) > 2 || cy.abs_diff(y) > 2 {
+        let _ = lease.end();
+        return Err("foreground_window_changed");
     }
     let ok = sink.button(button, true)
         && {
@@ -564,13 +584,17 @@ pub fn execute_shortcut(
     if sink.out_of_reach() {
         return Err("elevated_window_forbidden");
     }
-    if expect_hwnd != 0 && sink.foreground() != 0 && sink.foreground() != expect_hwnd {
+    if expect_hwnd != 0 && sink.foreground() != expect_hwnd {
         return Err("foreground_window_changed");
     }
     lease.hold_keys(true);
     let mut pressed_keys: Vec<u16> = Vec::with_capacity(vks.len());
     let mut err: Option<&'static str> = None;
     for &vk in &vks {
+        if expect_hwnd != 0 && sink.foreground() != expect_hwnd {
+            err = Some("foreground_window_changed");
+            break;
+        }
         if stop_gen.load(Ordering::SeqCst) != gen_at_start || lease.is_revoked() {
             err = Some("aborted_during_shortcut");
             break;
@@ -610,7 +634,7 @@ pub fn execute_type_unicode(
     if sink.out_of_reach() {
         return Err(("elevated_window_forbidden", 0));
     }
-    if expect_hwnd != 0 && sink.foreground() != 0 && sink.foreground() != expect_hwnd {
+    if expect_hwnd != 0 && sink.foreground() != expect_hwnd {
         return Err(("foreground_window_changed", 0));
     }
     let mut typed = 0usize;
@@ -618,7 +642,7 @@ pub fn execute_type_unicode(
         if stop_gen.load(Ordering::SeqCst) != gen_at_start || lease.is_revoked() {
             return Err(("aborted_during_type", typed));
         }
-        if expect_hwnd != 0 && sink.foreground() != 0 && sink.foreground() != expect_hwnd {
+        if expect_hwnd != 0 && sink.foreground() != expect_hwnd {
             return Err(("foreground_window_changed", typed));
         }
         let mut buf = [0u16; 2];
@@ -654,11 +678,19 @@ pub fn execute_scroll_steps(
     if sink.out_of_reach_at(x, y) {
         return Err(("elevated_window_forbidden", 0));
     }
-    let _ = sink.move_to(x, y);
+    let _motion = lease.watch_motion();
+    let fg = sink.foreground();
+    if !sink.move_to(x, y) {
+        return Err(("move_input_failed", 0));
+    }
     let mut done = 0u32;
     for i in 0..steps {
         if stop_gen.load(Ordering::SeqCst) != gen_at_start || lease.is_revoked() {
             return Err(("aborted_during_scroll", done));
+        }
+        let (cx, cy) = sink.cursor();
+        if sink.foreground() != fg || sink.target_at(cx, cy) != fg {
+            return Err(("foreground_window_changed", done));
         }
         if !sink.wheel(delta_per_step) {
             return Err(("scroll_input_failed", done));
@@ -737,6 +769,21 @@ mod tests {
         });
         let res = execute_scroll_steps(&mut sink, &lease, &gen, 1, 500, 500, -120, 20, 25);
         assert!(matches!(res, Err(("aborted_during_scroll", done)) if done < 20));
+    }
+
+    #[test]
+    fn focus_mismatch_before_mouse_down_blocks_click_without_abandoning_lease() {
+        let st = Arc::new(Mutex::new(SimState {
+            foreground: 99,
+            ..Default::default()
+        }));
+        let mut sink = SimulatedInput::new(st.clone());
+        let lease = Lease::default();
+        let gen = AtomicU64::new(1);
+        let result = execute_click(&mut sink, &lease, &gen, 1, 300, 100, Button::Left, true, 0, 41);
+        assert_eq!(result, Err("foreground_window_changed"));
+        assert!(st.lock().unwrap().clicks.is_empty());
+        assert_eq!(lease.home(), None);
     }
 
     #[test]

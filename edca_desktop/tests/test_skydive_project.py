@@ -816,6 +816,11 @@ class TestSkydiveM0M1M2M3(unittest.TestCase):
     def test_skydive_local_cli_imports_and_effort_rewrite(self) -> None:
         from unittest.mock import MagicMock, patch
         from core.desktop_assistant.skydive_model import SkydiveModelClient, SkydiveModelConfig
+        # This is an argv/diagnostic contract test. No installed Antigravity required.
+        resolver = patch("core.group_chat._quick_resolve_agent_info",
+                         return_value={"installed": True, "path": sys.executable})
+        resolver.start()
+        self.addCleanup(resolver.stop)
 
         seen_argvs: List[List[str]] = []
 

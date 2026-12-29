@@ -684,6 +684,7 @@ export const edcaApi = {
   remoteMcpTunnelStart: () => req<any>("POST", "/api/remote-mcp/tunnel/start", {}),
   remoteMcpTunnelStop: () => req<any>("POST", "/api/remote-mcp/tunnel/stop", {}),
   getSettings: () => req<{ settings: any; bge: any; uie?: any }>("GET", "/api/settings"),
+  warmLocalModels: () => req<{ bge: any; uie: any }>("POST", "/api/models/warmup", {}),
   patchSettings: (patch: Record<string, unknown>) => req<any>("PATCH", "/api/settings", patch),
   showDesktopAssistant: () => req<{ok: boolean}>("POST", "/api/desktop-assistant/show", {}),
   getDesktopAssistantStatus: () => req<{
@@ -737,7 +738,10 @@ export const edcaApi = {
           app_name?: string;
         } | null;
       } | null;
-      voice?: { asr?: { available: boolean; reason?: string; model_dir?: string } };
+      mic_enabled?: boolean;
+      continuous_voice?: boolean;
+      voice?: { stream_active?: boolean; decoding?: boolean; mic_error?: string;
+        asr?: { available: boolean; loaded?: boolean; error?: string; reason?: string; model_dir?: string } };
       model?: {
         provider: string;
         provider_label: string;

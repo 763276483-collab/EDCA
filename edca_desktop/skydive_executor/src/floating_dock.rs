@@ -656,7 +656,7 @@ impl FloatingDockController {
     pub fn clear(&self, keep_pinned: bool) {
         {
             let mut g = self.last_card.lock().unwrap();
-            if !keep_pinned || g.as_ref().is_none_or(|c| !c.pinned) {
+            if !keep_pinned || g.as_ref().is_none_or(|c| !c.pinned || c.confirm_action_id.is_some() || c.action_btn_id.is_some()) {
                 *g = None;
             }
         }
@@ -2277,8 +2277,9 @@ fn run_dock_thread(
                                 return None;
                             };
                             let st = g.as_mut()?;
-                            if !keep_pinned || st.card_spec.as_ref().is_none_or(|c| !c.pinned) {
+                            if !keep_pinned || st.card_spec.as_ref().is_none_or(|c| !c.pinned || c.confirm_action_id.is_some() || c.action_btn_id.is_some()) {
                                 st.card_spec = None;
+                                st.card_buttons.clear();
                                 st.card_rendered_id.clear();
                                 st.card_rendered_body.clear();
                                 st.card_visible = false;

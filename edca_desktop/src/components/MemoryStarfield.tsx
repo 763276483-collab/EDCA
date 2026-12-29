@@ -110,9 +110,9 @@ export function MemoryStarfield({
   const spacesById = useMemo(() => new Map(spaces.map(s => [s.space_id, s.name])), [spaces]);
   const counts = useMemo(() => {
     const map = new Map(keys.map(k => [k, 0]));
-    for (const n of nodes) map.set(getClusterKey(n), map.get(getClusterKey(n))! + 1);
+    for (const star of sky.stars) map.set(star.kind, map.get(star.kind)! + 1);
     return map;
-  }, [nodes]);
+  }, [sky]);
   const filtered = !!searchQuery.trim() || kind !== "all" || fusionView;
   const choosing = fusionPickMode || picked.size > 0;
   const loading = graphState === "loading";

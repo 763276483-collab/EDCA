@@ -22,6 +22,9 @@ struct State {
     home: Point,
     moved: Option<Instant>,
     revoked: bool,
+    /// User movement during an explicit move/click/scroll still overrides the executor.
+    /// Watching does not borrow the pointer or force a return to its old position.
+    watched_delta: Option<Point>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -41,6 +44,7 @@ impl Default for Lease {
                 home: (0, 0),
                 moved: None,
                 revoked: false,
+                watched_delta: None,
             }),
             AtomicBool::new(false),
         )
@@ -65,6 +69,12 @@ impl Lease {
         let mut s = self.0.lock().unwrap();
         s.revoked = false;
         s.hold = Hold::Free;
+        s.watched_delta = None;
+    }
+
+    pub fn watch_motion(&self) -> MotionGuard<'_> {
+        self.0.lock().unwrap().watched_delta = Some((0, 0));
+        MotionGuard(self)
     }
 
     pub fn revoke(&self) {
@@ -113,6 +123,16 @@ impl Lease {
     pub fn on_move(&self, d: Point, now: Instant) -> Verdict {
         let mut s = self.0.lock().unwrap();
         s.moved = Some(now);
+        if let Some(delta) = &mut s.watched_delta {
+            delta.0 = delta.0.saturating_add(d.0);
+            delta.1 = delta.1.saturating_add(d.1);
+            if delta.0.unsigned_abs().saturating_add(delta.1.unsigned_abs()) >= 12 {
+                s.watched_delta = None;
+                s.hold = Hold::Free;
+                s.revoked = true;
+                return Verdict { revoked_control: true, ..Default::default() };
+            }
+        }
         if s.hold == Hold::Free {
             return Verdict::default();
         }
@@ -171,11 +191,34 @@ impl Lease {
     }
 }
 
+pub struct MotionGuard<'a>(&'a Lease);
+
+impl Drop for MotionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().watched_delta = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const LONG: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn gradual_manual_drag_aborts_motion_only_while_active() {
+        let lease = Lease::default();
+        let now = Instant::now();
+        assert_eq!(lease.on_move((99, 99), now), Verdict::default());
+        {
+            let _motion = lease.watch_motion();
+            assert_eq!(lease.on_move((6, 0), now), Verdict::default());
+            assert!(lease.on_move((6, 0), now).revoked_control);
+            assert!(lease.is_revoked());
+        }
+        lease.reset_for_new_turn();
+        assert_eq!(lease.on_move((99, 99), now), Verdict::default());
+    }
 
     #[test]
     fn small_drift_during_loan_returns_home_and_big_takeover_revokes() {

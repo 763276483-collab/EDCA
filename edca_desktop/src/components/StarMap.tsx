@@ -26,6 +26,51 @@ type PulseArc = { a: Point; b: Point; mid: Point; color: string; strong?: boolea
 const fresh = { x: 0, y: 0, zoom: 1 };
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
 
+// Reuse the same screen-space buckets for label collision checks and pointer hits.
+// One extra cell on each edge covers the 28px projection margin.
+const bucketSize = 48;
+class StarGrid {
+  private buckets = new Map<number, ScreenStar[]>();
+  private stride: number;
+
+  constructor(width: number) {
+    this.stride = Math.ceil(width / bucketSize) + 3;
+  }
+
+  add(p: ScreenStar) {
+    const key = Math.floor(p.y / bucketSize) * this.stride + Math.floor(p.x / bucketSize);
+    const entries = this.buckets.get(key);
+    if (entries) entries.push(p);
+    else this.buckets.set(key, [p]);
+  }
+
+  some(left: number, top: number, right: number, bottom: number, test: (p: ScreenStar) => boolean) {
+    const minX = Math.floor(left / bucketSize), maxX = Math.floor(right / bucketSize);
+    const minY = Math.floor(top / bucketSize), maxY = Math.floor(bottom / bucketSize);
+    for (let y = minY; y <= maxY; y++) {
+      for (let x = minX; x <= maxX; x++) {
+        if (this.buckets.get(y * this.stride + x)?.some(test)) return true;
+      }
+    }
+    return false;
+  }
+
+  nearest(x: number, y: number): Star | null {
+    let closest: Star | null = null;
+    let bestSq = 14 * 14;
+    this.some(x - 14, y - 14, x + 14, y + 14, (p) => {
+      const dx = p.x - x, dy = p.y - y;
+      const dSq = dx * dx + dy * dy;
+      if (dSq < bestSq || (dSq === bestSq && closest && p.star.rank > closest.rank)) {
+        bestSq = dSq;
+        closest = p.star;
+      }
+      return false;
+    });
+    return closest;
+  }
+}
+
 // Module-level pre-rendered radial glow sprites (replaces thousands of createRadialGradient calls/sec).
 const glowSpriteCache = new Map<string, HTMLCanvasElement>();
 function getGlowSprite(color: string): HTMLCanvasElement {
@@ -109,32 +154,23 @@ function dot(c: CanvasRenderingContext2D, x: number, y: number, r: number, color
 function labelNodes(
   c: CanvasRenderingContext2D,
   points: ScreenStar[],
+  grid: StarGrid,
   w: number,
   h: number,
   focus: string | null,
-  visible: Set<string>,
   picked: Set<string>,
   zoom: number
 ) {
   const labels: Label[] = [];
   const used = new Set<string>();
   const marked: Point[] = [];
-  const ordered =
-    focus || picked.size
-      ? [...points].sort(
-          (a, b) =>
-            Number(b.star.id === focus) - Number(a.star.id === focus) ||
-            Number(picked.has(b.star.id)) - Number(picked.has(a.star.id))
-        )
-      : points;
   const limit = clamp(Math.round(((w * h) / 82000) * Math.sqrt(zoom)), 3, 10);
   const minDist = Math.min(w, h) * 0.25;
   const minDistSq = minDist * minDist;
   c.font = '500 12px "Inter Variable", "Microsoft YaHei UI", sans-serif';
   c.textBaseline = "middle";
-  for (const p of ordered) {
+  for (const p of points) {
     const { item, id, color } = p.star;
-    if (id !== focus && !picked.has(id) && (!visible.has(id) || focus)) continue;
     if (
       !focus &&
       !picked.has(id) &&
@@ -166,7 +202,7 @@ function labelNodes(
       if (x < 7 || x + width > w - 7 || y < 8 || y + 24 > h - 6) continue;
       if (labels.some((l) => Math.abs(l.y - y) < 58 && l.x < x + width + 36 && x < l.x + l.width + 36)) continue;
       if (
-        points.some(
+        grid.some(x - 8, y - 8, x + width + 8, y + 32,
           (q) =>
             q !== p &&
             (q.star.rank > 2 || q.star.id === focus) &&
@@ -232,7 +268,7 @@ export function StarMap({
   const box = useRef<HTMLDivElement>(null);
   const base = useRef<HTMLCanvasElement>(null);
   const fx = useRef<HTMLCanvasElement>(null);
-  const hits = useRef<{ points: ScreenStar[]; labels: Label[] }>({ points: [], labels: [] });
+  const hits = useRef<{ grid: StarGrid; labels: Label[] } | null>(null);
   const fxState = useRef<{
     sparks: ScreenStar[];
     pulses: PulseArc[];
@@ -261,7 +297,7 @@ export function StarMap({
   const fit = Math.max(0.1, Math.min(w / 810, h / 585));
   const s = fit * cam.zoom;
   const birth = useRef(0);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (recentFusedId) birth.current = performance.now();
   }, [recentFusedId]);
 
@@ -275,10 +311,21 @@ export function StarMap({
       })
     );
     ro.observe(el);
-    const visibility = () => setInView(!document.hidden);
+    let intersects = true;
+    const visibility = () => setInView(intersects && !document.hidden);
+    const observer = new IntersectionObserver(([entry]) => {
+      intersects = entry.isIntersecting;
+      visibility();
+    });
+    observer.observe(el);
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const syncMotion = () => setPaused(motion.matches);
+    motion.addEventListener("change", syncMotion);
     document.addEventListener("visibilitychange", visibility);
     return () => {
       ro.disconnect();
+      observer.disconnect();
+      motion.removeEventListener("change", syncMotion);
       document.removeEventListener("visibilitychange", visibility);
     };
   }, []);
@@ -326,7 +373,7 @@ export function StarMap({
 
   // Layer 1: Static base canvas (galaxy, orbits, overview links, stars, labels). Never redraws on hover!
   useLayoutEffect(() => {
-    if (!w || !h) return;
+    if (!w || !h || !inView) return;
     const c = base.current!.getContext("2d")!;
     c.setTransform(dpr, 0, 0, dpr, 0, 0);
     c.clearRect(0, 0, w, h);
@@ -387,9 +434,12 @@ export function StarMap({
       }
     }
 
+    const grid = new StarGrid(w);
+    const priority: ScreenStar[] = [];
     const points: ScreenStar[] = [];
     const pointById = new Map<string, ScreenStar>();
     const density = Math.min(1, Math.sqrt(540 / Math.max(1, sky.stars.length)));
+    const radiusScale = clamp(Math.sqrt(s), 0.78, 1.65);
     const sparks: ScreenStar[] = [];
 
     for (const star of sky.stars) {
@@ -402,13 +452,19 @@ export function StarMap({
       c.globalAlpha = bright ? 1 : !hit ? 0.11 : stableFocus ? 0.34 : 0.95;
       const r = Math.max(
         0.98,
-        (star.r + (active ? 2.3 : bright ? 1 : 0)) * clamp(Math.sqrt(s), 0.78, 1.65) * (active ? 1 : density)
+        (star.r + (active ? 2.3 : bright ? 1 : 0)) * radiusScale * (active ? 1 : density)
       );
       const ss: ScreenStar = { x, y, star, r };
       pointById.set(id, ss);
 
       if (hit || active || near.has(id)) {
-        points.push(ss);
+        grid.add(ss);
+        // Incoming stars are already ranked. Partition while projecting instead of sorting again.
+        if (labels) {
+          if (id === stableFocus) priority.unshift(ss);
+          else if (picked.has(id)) priority.push(ss);
+          else if (!stableFocus && hit) points.push(ss);
+        }
         if (sparks.length < 42 && (bright || !stableFocus)) sparks.push(ss);
         if (r > 1.2) drawGlow(c, x, y, color, r * (bright ? 6.4 : 4.6));
         if (r > 3.5) {
@@ -428,14 +484,15 @@ export function StarMap({
     }
 
     c.globalAlpha = 1;
-    const rendered = labels ? labelNodes(c, points, w, h, stableFocus, visible, picked, cam.zoom) : [];
-    hits.current = { points, labels: rendered };
+    const ordered = priority.length ? priority.concat(points) : points;
+    const rendered = labels ? labelNodes(c, ordered, grid, w, h, stableFocus, picked, cam.zoom) : [];
+    hits.current = { grid, labels: rendered };
     fxState.current = { sparks, pulses, pointById, ox, oy, s };
-  }, [w, h, dpr, cam, texture, s, sky, visible, picked, stableFocus, selected, labels, links, searching]);
+  }, [w, h, dpr, cam, texture, s, sky, visible, picked, stableFocus, selected, labels, links, searching, inView]);
 
   // Layer 2: Lightweight FX & Hover Constellation overlay canvas.
   useLayoutEffect(() => {
-    if (!w || !h) return;
+    if (!w || !h || !inView) return;
     const motion = fx.current!.getContext("2d")!;
     motion.setTransform(dpr, 0, 0, dpr, 0, 0);
 
@@ -562,40 +619,37 @@ export function StarMap({
       motion.globalAlpha = 1;
     };
 
-    if (paused || !inView || (!sparks.length && !hoverStar && !recentFusedId)) {
+    if (paused) {
       drawFrame(performance.now(), false);
       return;
     }
 
+    // Sleep between frames instead of checking every display refresh (up to 240 Hz).
+    // Preserve the faster cadence while inspecting connections or playing a fusion ripple.
+    const rippleEnd = recentFusedId && sky.byId.has(recentFusedId) ? birth.current + 1800 : 0;
+    let timer = 0;
     let request = 0;
-    let last = -100;
     function animate(t: number) {
-      request = requestAnimationFrame(animate);
-      if (t - last < 1000 / 30 - 1) return;
-      last = t;
       drawFrame(t, true);
+      const ripple = t < rippleEnd;
+      if (!sparks.length && !pulses.length && !hoverStar && !ripple) return;
+      const fps = hoverStar || ripple || stableFocus ? 30 : 15;
+      timer = window.setTimeout(() => {
+        request = requestAnimationFrame(animate);
+      }, 1000 / fps - 6);
     }
-    request = requestAnimationFrame(animate);
-    return () => cancelAnimationFrame(request);
-  }, [w, h, dpr, cam, sky, visible, stableFocus, paused, inView, links, hover, recentFusedId]);
+    animate(performance.now());
+    return () => {
+      window.clearTimeout(timer);
+      cancelAnimationFrame(request);
+    };
+  }, [w, h, dpr, cam, sky, visible, picked, stableFocus, selected, searching, paused, inView, links, hover, recentFusedId]);
 
   const hitAt = ({ x, y }: Point) => {
-    const label = hits.current.labels.find(
+    const label = hits.current?.labels.find(
       (l) => x >= l.x && x <= l.x + l.width && y >= l.y && y <= l.y + 24
     );
-    if (label) return label.star;
-    let closest: Star | null = null;
-    let bestSq = 14 * 14;
-    for (const p of hits.current.points) {
-      const dx = p.x - x;
-      const dy = p.y - y;
-      const dSq = dx * dx + dy * dy;
-      if (dSq < bestSq) {
-        bestSq = dSq;
-        closest = p.star;
-      }
-    }
-    return closest;
+    return label?.star ?? hits.current?.grid.nearest(x, y) ?? null;
   };
 
   const pointer = (e: React.PointerEvent) => {

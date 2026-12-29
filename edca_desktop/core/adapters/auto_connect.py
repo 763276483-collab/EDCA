@@ -15,6 +15,7 @@ from .config_patcher import (
     EDCA_SERVER_KEY,
     apply_config_patch,
     rollback_config_patch,
+    write_utf8_lf,
 )
 from .registry import AGENT_CATALOG, EDCA_AGENT_RULE_SNIPPET, generate_minimal_mcp_snippet, get_agent_spec
 
@@ -290,7 +291,7 @@ def _apply_codex_toml_patch(
         updated = existing.rstrip() + sep + block
 
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    target_path.write_text(updated, encoding="utf-8", newline="\n")
+    write_utf8_lf(target_path, updated)
     return {"applied": True, "target_path": str(target_path), "backup_path": backup_path}
 
 
@@ -302,7 +303,7 @@ def _rollback_codex_toml_patch(target_path: Path) -> Dict[str, Any]:
         return {"rolled_back": False, "reason": "no_managed_block"}
     pattern = re.compile(r"\r?\n?" + re.escape(TOML_BEGIN) + r".*?" + re.escape(TOML_END) + r"\r?\n?", re.DOTALL)
     updated = pattern.sub("\n", existing).strip() + "\n"
-    target_path.write_text(updated, encoding="utf-8", newline="\n")
+    write_utf8_lf(target_path, updated)
     return {"rolled_back": True, "target_path": str(target_path)}
 
 
@@ -326,7 +327,7 @@ def _apply_rule_file(
         updated = (frontmatter or "") + managed
 
     rule_path.parent.mkdir(parents=True, exist_ok=True)
-    rule_path.write_text(updated, encoding="utf-8", newline="\n")
+    write_utf8_lf(rule_path, updated)
     return {"written": True, "rule_path": str(rule_path), "backup_path": backup_path}
 
 
@@ -346,7 +347,7 @@ def _apply_vscode_mcp_patch(
     servers[EDCA_SERVER_KEY] = {"type": "stdio", **mcp_entry}
     after_obj["servers"] = servers
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    target_path.write_text(json.dumps(after_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    write_utf8_lf(target_path, json.dumps(after_obj, ensure_ascii=False, indent=2) + "\n")
     return {"applied": True, "target_path": str(target_path), "backup_path": backup_path}
 
 
@@ -357,7 +358,7 @@ def _rollback_vscode_mcp_patch(target_path: Path) -> Dict[str, Any]:
     obj = json.loads(raw) if raw else {}
     if isinstance(obj.get("servers"), dict):
         obj["servers"].pop(EDCA_SERVER_KEY, None)
-    target_path.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    write_utf8_lf(target_path, json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
     return {"rolled_back": True, "target_path": str(target_path)}
 
 

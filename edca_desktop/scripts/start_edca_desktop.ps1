@@ -1,7 +1,7 @@
 param(
   [int]$Port = 47821,
   [string]$DataDir = "",
-  [string]$PythonExe = "D:\edca_v08_venv\Scripts\python.exe",
+  [string]$PythonExe = "",
   [switch]$NoBrowser
 )
 
@@ -10,26 +10,36 @@ $AppRoot = Split-Path -Parent $PSScriptRoot
 if (-not $DataDir) {
   if ($env:EDCA_DATA_DIR) {
     $DataDir = $env:EDCA_DATA_DIR
-  } elseif (Test-Path "D:\") {
-    $DataDir = "D:\EDCA_Desktop_Data"
   } else {
-    $DataDir = Join-Path $env:LOCALAPPDATA "EDCA_Desktop_Data"
+    $DataDir = Join-Path $env:LOCALAPPDATA "EDCA"
   }
 }
-if (-not (Test-Path $PythonExe)) {
-  $localVenv = Join-Path $AppRoot ".venv\Scripts\python.exe"
-  if (Test-Path $localVenv) {
-    $PythonExe = $localVenv
-  } else {
-    $PythonExe = (Get-Command python -ErrorAction Stop).Source
+if (-not $PythonExe) {
+  $PythonExe = Join-Path (Split-Path -Parent $AppRoot) ".venv\Scripts\python.exe"
+  $portable = Join-Path (Split-Path -Parent $AppRoot) "runtime\python.exe"
+  if (Test-Path -LiteralPath $portable -PathType Leaf) {
+    $PythonExe = $portable
+    # Avoid creating thousands of bytecode files on the first launch of the
+    # unpacked ML packages. Keep the installed development environment unchanged.
+    $env:PYTHONDONTWRITEBYTECODE = "1"
   }
 }
-$PythonwExe = Join-Path (Split-Path -Parent $PythonExe) "pythonw.exe"
-$DaemonExe = if (Test-Path $PythonwExe) { $PythonwExe } else { $PythonExe }
+if (-not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
+  throw "Missing EDCA Python environment: $PythonExe"
+}
 
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 $env:EDCA_DATA_DIR = $DataDir
 $env:PPNLP_HOME = Join-Path $DataDir "paddlenlp_cache"
+$env:HF_HOME = Join-Path $DataDir "huggingface_cache"
+$env:MPLCONFIGDIR = Join-Path $DataDir "matplotlib_cache"
+$env:HF_HUB_OFFLINE = "1"
+$env:EDCA_MODEL_MODE = "on_demand"
+$env:PYTHONPATH = ""
+$env:HF_HUB_DISABLE_TELEMETRY = "1"
+$env:PYTHONUTF8 = "1"
+$env:PYTHONNOUSERSITE = "1"
+$env:OMP_NUM_THREADS = "1"
 
 # Check if already running on target port
 $epFile = Join-Path $DataDir "runtime_endpoint.json"
@@ -38,7 +48,7 @@ if (Test-Path $epFile) {
   try {
     $ep = Get-Content $epFile -Raw | ConvertFrom-Json
     $proc = Get-Process -Id $ep.pid -ErrorAction SilentlyContinue
-    if ($proc) {
+    if ($proc -and $proc.ProcessName -in @("python","pythonw") -and $ep.host -eq "127.0.0.1") {
       $Port = [int]$ep.port
       $alreadyUp = $true
     }
@@ -46,28 +56,32 @@ if (Test-Path $epFile) {
 }
 
 if (-not $alreadyUp) {
+  $oldEndpointTime = [IO.File]::GetLastWriteTimeUtc($epFile)
   $logDir = Join-Path $DataDir "logs"
   New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-  Start-Process -FilePath $DaemonExe `
-    -ArgumentList @("-m", "core.daemon", "--port", "$Port", "--data-dir", $DataDir) `
+  $daemon = Start-Process -FilePath $PythonExe -PassThru `
+    -ArgumentList @("-m", "core.daemon", "--port", "$Port") `
     -WorkingDirectory $AppRoot `
     -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $logDir "daemon_stdout.log") `
     -RedirectStandardError (Join-Path $logDir "daemon_stderr.log")
 
-  for ($i = 0; $i -lt 30; $i++) {
+  for ($i = 0; $i -lt 100; $i++) {
     Start-Sleep -Milliseconds 300
-    if (Test-Path $epFile) {
+    if ($daemon.HasExited) { throw "EDCA startup failed. See $logDir\daemon_stderr.log" }
+    if ((Test-Path $epFile) -and [IO.File]::GetLastWriteTimeUtc($epFile) -ne $oldEndpointTime) {
       try {
         $ep = Get-Content $epFile -Raw | ConvertFrom-Json
-        if ($ep.port) { $Port = [int]$ep.port; break }
+        if ($ep.port -and $ep.host -eq "127.0.0.1") { $Port = [int]$ep.port; break }
       } catch {}
     }
   }
 }
 
+& $PythonExe (Join-Path $PSScriptRoot "local_control.py") check $Port
+if ($LASTEXITCODE -ne 0) { throw "EDCA did not respond to the health check." }
 $url = "http://127.0.0.1:$Port/"
-Write-Host "EDCA Desktop v0.9 running at $url (data: $DataDir)"
+Write-Host "EDCA Desktop running at $url (data: $DataDir)"
 
 if (-not $NoBrowser) {
   # Use the native shell for an EDCA-themed caption and native window controls.

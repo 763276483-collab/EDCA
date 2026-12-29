@@ -129,26 +129,34 @@ class _UIESingleThreadWorker:
         self._thread = threading.Thread(target=self._loop, daemon=True, name="edca-uie-worker")
         self._thread.start()
 
+    def _load_extractor(self):
+        from .uie_onnx import load_bundled_uie
+        fast = load_bundled_uie(self.resolved_dir, self.schema)
+        if fast is not None:
+            self.backend = "onnxruntime_cpu_fp32"
+            return fast
+        # Ensure PyTorch DLLs initialize before PaddlePaddle on Windows.
+        self.backend = "paddle"
+        with _GLOBAL_MODEL_INIT_LOCK:
+            try:
+                import torch  # type: ignore  # noqa: F401
+            except Exception:
+                pass
+        from paddlenlp import Taskflow  # type: ignore
+        p = Path(self.resolved_dir)
+        kwargs: Dict[str, Any] = {"model": "uie-nano", "schema": self.schema, "device_id": -1}
+        if p.is_dir():
+            kwargs["task_path"] = str(p.resolve())
+            from paddlenlp.taskflow import utils as taskflow_utils
+            from paddlenlp.utils import downloader as nlp_downloader
+            taskflow_utils.DOWNLOAD_CHECK = True
+            nlp_downloader.DOWNLOAD_CHECK = True
+        return Taskflow("information_extraction", **kwargs)
+
     def _loop(self) -> None:
         tf = None
         try:
-            # Ensure PyTorch DLLs initialize before PaddlePaddle on Windows, then release the lock
-            # immediately so BGE (transformers) and UIE-nano (paddlenlp) load in parallel.
-            with _GLOBAL_MODEL_INIT_LOCK:
-                try:
-                    import torch  # type: ignore  # noqa: F401
-                except Exception:
-                    pass
-            from paddlenlp import Taskflow  # type: ignore
-            p = Path(self.resolved_dir)
-            kwargs: Dict[str, Any] = {
-                "model": "uie-nano",
-                "schema": self.schema,
-                "device_id": -1,
-            }
-            if p.exists() and p.is_dir():
-                kwargs["task_path"] = str(p.resolve())
-            tf = Taskflow("information_extraction", **kwargs)
+            tf = self._load_extractor()
             self.available = True
         except Exception as exc:
             self.available = False
@@ -224,11 +232,7 @@ class SharedBGEHolder:
             return
 
         def _worker() -> None:
-            with _GLOBAL_MODEL_INIT_LOCK:
-                try:
-                    import torch  # type: ignore  # noqa: F401
-                except Exception:
-                    pass
+            from .bge_onnx import load_bundled_bge
             # Single-flight BGE loading across concurrent holders (avoids transformers lazy-import race
             # while still letting BGE and UIE-nano initialize in parallel).
             with _GLOBAL_BGE_LOAD_LOCK:
@@ -236,7 +240,14 @@ class SharedBGEHolder:
                 if cached is not None:
                     ad = cached
                 else:
-                    ad = FrozenBGEAdapter(model_path=resolved, device="cpu", local_files_only=Path(resolved).exists())
+                    ad = load_bundled_bge(resolved)
+                    if ad is None:
+                        with _GLOBAL_MODEL_INIT_LOCK:
+                            try:
+                                import torch  # type: ignore  # noqa: F401
+                            except Exception:
+                                pass
+                        ad = FrozenBGEAdapter(model_path=resolved, device="cpu", local_files_only=Path(resolved).exists())
                     if ad.available:
                         _GLOBAL_BGE_CACHE[resolved] = ad
             became_ready = False
@@ -370,6 +381,7 @@ class SharedUIEHolder:
             "status": self.status,
             "model_dir": self.model_dir,
             "schema": self.schema,
+            "backend": getattr(self._worker, "backend", None),
             "write_only": True,
             "write_calls": self.write_calls,
             "query_calls": self.query_calls,
@@ -863,7 +875,7 @@ class AsyncEnrichmentWorker:
                 with self._lock:
                     self._overflow_dbs.pop(db_id, None)
                 continue
-            mids = db.list_recoverable_enrichment_tasks(limit=16, include_future_backoff=False)
+            mids = db.list_recoverable_enrichment_tasks(limit=16, prefer_ready=(bge_ready, uie_ready))
             if not mids:
                 with self._lock:
                     self._overflow_dbs.pop(db_id, None)
@@ -1390,7 +1402,11 @@ class RetrievalAndMemoryService:
         for _ in range(max(1, int(max_batches))):
             if self.db.is_closed():
                 break
-            mids = self.db.list_recoverable_enrichment_tasks(limit=limit, include_future_backoff=False)
+            mids = self.db.list_recoverable_enrichment_tasks(
+                limit=limit, prefer_ready=(
+                    self.bge.status == "ready" and self.bge.adapter is not None, self.uie.status == "ready",
+                ),
+            )
             if not mids:
                 break
             stats["batches"] += 1

@@ -152,11 +152,17 @@ export const App: React.FC = () => {
   const [skydiveModelLabel, setSkydiveModelLabel] = useState("本地规则（离线）");
   const [skydiveBusy, setSkydiveBusy] = useState(false);
   const [skydiveBanner, setSkydiveBanner] = useState<string>("");
+  const skydiveRefreshId = useRef(0);
+  const [skydiveMic, setSkydiveMic] = useState(false);
 
   const refreshSkydive = useCallback(async () => {
+    const id = ++skydiveRefreshId.current;
     try {
       const st = await edcaApi.getDesktopAssistantStatus();
+      if (id !== skydiveRefreshId.current) return;
       setSkydiveActive(Boolean(st?.skydive?.active));
+      setSkydiveMic(Boolean(st?.skydive?.mic_enabled));
+      if (!st?.skydive?.active) setSkydiveBanner(prev => prev.startsWith("Skydive 已开启") ? "" : prev);
       setSkydiveHotkey(st?.ptt_hotkey || "F8");
       setSkydiveModelLabel(st?.model?.display_label || st?.skydive?.model?.display_label || "本地规则（离线）");
     } catch {
@@ -168,9 +174,12 @@ export const App: React.FC = () => {
     if (skydiveBusy) return;
     setSkydiveBusy(true);
     const next = !skydiveActive;
+    ++skydiveRefreshId.current;
     try {
       const res = await edcaApi.skydiveToggle(next);
+      ++skydiveRefreshId.current;
       const isNowOn = Boolean(res?.active ?? next);
+      setSkydiveMic(Boolean(res?.status?.mic_enabled));
       setSkydiveActive(isNowOn);
       if (res?.assistant_status?.ptt_hotkey) {
         setSkydiveHotkey(res.assistant_status.ptt_hotkey);
@@ -183,8 +192,12 @@ export const App: React.FC = () => {
       if (isNowOn) {
         const hk = res?.assistant_status?.ptt_hotkey || skydiveHotkey || "F8";
         setSkydiveBanner(
-          res?.hotkey_conflict
+          res?.status?.mic_enabled === false
+            ? "Skydive 已开启，麦克风不可用。请使用悬浮打字条或在设置中检查语音模型。"
+            : res?.hotkey_conflict
             ? `Skydive 已开启，但热键 ${hk} 冲突，请点右侧「热键与设置」更换。`
+            : res?.status?.continuous_voice
+            ? "Skydive 已开启连续说话。可在设置中关闭连续收音，按 Ctrl+Alt+Esc 中断操作。"
             : `Skydive 已开启 · 当前模型：${mLabel} · 按住 ${hk} 说话、松开执行，Ctrl+Alt+Esc 随时中断。`
         );
       } else {
@@ -285,9 +298,14 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onSync = () => { void refreshSkydive(); };
+    const onFocus = () => { if (!document.hidden && !skydiveBusy) onSync(); };
     window.addEventListener("edca:skydive-change", onSync);
-    return () => window.removeEventListener("edca:skydive-change", onSync);
-  }, [refreshSkydive]);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("edca:skydive-change", onSync);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [refreshSkydive, skydiveBusy]);
 
   useEffect(() => {
     const w = window as unknown as {
@@ -319,7 +337,10 @@ export const App: React.FC = () => {
   useEffect(() => {
     const switched = activeSpace !== scope.current.space;
     const prevQ = scope.current.q;
-    scope.current = { space: activeSpace, q: query.trim() };
+    // The initial request still owns this scope when only "connected" changes.
+    if (switched || prevQ !== query.trim()) {
+      scope.current = { space: activeSpace, q: query.trim() };
+    }
     if (switched) {
       setNodes([]); setEdges([]); setSuggestions([]); setSelected(null);
       setFusionDraftIds([]); setFusionPickMode(false); setInspectorOpen(false);
@@ -561,7 +582,7 @@ export const App: React.FC = () => {
             >
               <span className="obs-skydive-orb" />
               <span>Skydive</span>
-              {skydiveActive && <span className="obs-skydive-kbd">{skydiveHotkey}</span>}
+              {skydiveActive && <span className="obs-skydive-kbd">{skydiveMic ? skydiveHotkey : "文字"}</span>}
               <span className="obs-skydive-switch" aria-hidden="true" />
             </button>
             {skydiveActive && (

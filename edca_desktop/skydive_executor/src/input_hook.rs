@@ -123,8 +123,10 @@ pub struct GuardCore {
     zones: HitZones,
     last_esc: Option<Instant>,
     swallowed: Option<u16>,
+    stop_down: Option<u16>,
     talk: Option<u16>,
-    talking: Option<Instant>,
+    talking: bool,
+    cancelled_hold: bool,
     chord: Option<Chord>,
     ours: u8,
     hidden_buttons: u8,
@@ -144,8 +146,10 @@ impl GuardCore {
             zones,
             last_esc: None,
             swallowed: None,
+            stop_down: None,
             talk: talk_key,
-            talking: None,
+            talking: false,
+            cancelled_hold: false,
             chord,
             ours: 0,
             hidden_buttons: 0,
@@ -155,6 +159,21 @@ impl GuardCore {
 
     fn half_of_altgr(&self, vk: u16, scan: u32) -> bool {
         self.talk == Some(RIGHT_ALT) && vk == 0xA2 && scan == 0x21D
+    }
+
+    fn emergency(&self, vk: u16, held: u8) -> bool {
+        let captured = self.chord.as_ref().map_or(0, Chord::captured);
+        let ptt = if self.talking { self.talk.map_or(0, modifier) } else { 0 };
+        let mods = held | captured | ptt;
+        // PTT may have swallowed one or both modifiers before Windows saw them.
+        (vk == ESC && mods & 3 == 3)
+            || (self.stop_combo.mods == mods && self.stop_combo.main() == Some(vk))
+    }
+
+    fn cancel_hold(&mut self) -> bool {
+        let was_held = std::mem::take(&mut self.talking);
+        self.cancelled_hold |= was_held;
+        was_held || self.chord.as_mut().is_some_and(Chord::cancel)
     }
 
     pub fn press(
@@ -167,6 +186,22 @@ impl GuardCore {
     ) -> (Vec<GuardEv>, bool, Vec<(u16, bool)>) {
         if !injected && self.half_of_altgr(vk, scan) {
             return (vec![], true, vec![]);
+        }
+        if !injected && self.stop_down == Some(vk) {
+            if !down {
+                self.stop_down = None;
+            }
+            return (vec![], true, vec![]);
+        }
+        if !injected && down && self.emergency(vk, held) {
+            self.stop_down = Some(vk);
+            self.last_esc = None;
+            self.lease.revoke();
+            let mut events = vec![GuardEv::Stop];
+            if self.cancel_hold() {
+                events.push(GuardEv::NoTalk);
+            }
+            return (events, true, vec![]);
         }
         let alone = vk == ESC || VOLUME.contains(&vk);
         let (mut step, mut held) = (crate::chord::Step::default(), held);
@@ -188,7 +223,11 @@ impl GuardCore {
         if hide {
             step.tell.pop();
         }
+        let stopped = ev == Some(GuardEv::Stop);
         step.evs.extend(ev);
+        if stopped && self.cancel_hold() {
+            step.evs.push(GuardEv::NoTalk);
+        }
         (step.evs, hide || step.hide, step.tell)
     }
 
@@ -214,12 +253,16 @@ impl GuardCore {
         self.ours &= held;
         // Push-to-talk key (e.g., F8)
         if self.talk == Some(vk) {
-            if !down && self.talking.take().is_some() {
+            if self.cancelled_hold {
+                self.cancelled_hold = down;
+                return (None, true);
+            }
+            if !down && std::mem::take(&mut self.talking) {
                 return (Some(GuardEv::Talk(false)), true);
             }
-            if down && (self.talking.is_some() || (held & !self.ours) == 0 || self.lease.keys_held()) {
-                let repeat = self.talking.replace(now).is_some_and(|t| now - t < REPEATS);
-                return ((!repeat).then_some(GuardEv::Talk(true)), true);
+            if down && (self.talking || (held & !self.ours) == 0 || self.lease.keys_held()) {
+                let first = !std::mem::replace(&mut self.talking, true);
+                return (first.then_some(GuardEv::Talk(true)), true);
             }
         }
         if !down {
@@ -228,13 +271,6 @@ impl GuardCore {
                 self.swallowed = None;
             }
             return (None, hide);
-        }
-        // Always-preserved Ctrl+Alt+Esc emergency stop
-        if self.stop_combo.mods == held && self.stop_combo.main() == Some(vk) {
-            let repeat = self.swallowed == Some(vk);
-            self.swallowed = Some(vk);
-            self.lease.revoke();
-            return ((!repeat).then_some(GuardEv::Stop), true);
         }
         if self.swallowed == Some(vk) {
             return (None, true);
@@ -274,15 +310,13 @@ impl GuardCore {
         if let MouseEv::Button(b @ 3.., down) = m {
             let want = if b == 3 { MOUSE4 } else { MOUSE5 };
             if self.talk == Some(want) {
-                let was = if down {
-                    self.talking.replace(now)
-                } else {
-                    self.talking.take()
-                };
+                let cancelled = self.cancelled_hold;
+                self.cancelled_hold &= down;
+                let was = std::mem::replace(&mut self.talking, down && !cancelled);
                 return (
-                    (down || was.is_some()).then_some(GuardEv::Talk(down)),
+                    (!cancelled && was != down).then_some(GuardEv::Talk(down)),
                     Verdict {
-                        hide: down || was.is_some(),
+                        hide: down || was || cancelled,
                         warp: None,
                         revoked_control: false,
                     },
@@ -370,9 +404,11 @@ unsafe extern "system" fn key_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 // preserve emergency stop (Ctrl+Alt+Esc) and PTT, but do NOT trigger false UserTakeover!
                 let in_own = !injected && own_wins.is_foreground_own();
                 if in_own {
-                    let is_stop_combo = down && core.stop_combo.mods == mods && core.stop_combo.main() == Some(k.vkCode as u16);
-                    let is_ptt = core.talk == Some(k.vkCode as u16);
-                    if !is_stop_combo && !is_ptt {
+                    let vk = k.vkCode as u16;
+                    let is_stop_combo = (down && core.emergency(vk, mods)) || core.stop_down == Some(vk);
+                    let is_ptt = core.talk == Some(vk)
+                        || core.chord.as_ref().is_some_and(|c| c.captured() != 0);
+                    if !is_stop_combo && !is_ptt && core.swallowed != Some(vk) {
                         return (false, vec![]);
                     }
                 }
@@ -432,7 +468,8 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
                 };
                 let at = (m.pt.x, m.pt.y);
                 // Let normal mouse clicks/drags/scrolls inside our own floating input bar & reply card work natively!
-                if !injected && own_wins.is_point_own(at.0, at.1) {
+                let releasing = matches!(mev, MouseEv::Button(_, false));
+                if !injected && !releasing && own_wins.is_point_own(at.0, at.1) {
                     core.last_cursor = Some(at);
                     return false;
                 }
@@ -451,7 +488,11 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
                     ) {
                         stop_gen.fetch_add(1, Ordering::SeqCst);
                     }
+                    let cancel = matches!(ev, GuardEv::Hit(HitAction::Stop)) && core.cancel_hold();
                     sink(ev);
+                    if cancel {
+                        sink(GuardEv::NoTalk);
+                    }
                 }
                 verdict.hide
             });
@@ -494,9 +535,12 @@ impl HookGuard {
             };
             match (kh, mh) {
                 (Ok(kh), Ok(mh)) => {
-                    let _ = tx.send(Ok(tid));
                     let mut msg = MSG::default();
-                    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                    // Create the thread queue before announcing success. An immediate
+                    // close must be able to post WM_QUIT and release both hooks.
+                    let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+                    let connected = tx.send(Ok(tid)).is_ok();
+                    while connected && unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
                         let _ = unsafe { TranslateMessage(&msg) };
                         unsafe { DispatchMessageW(&msg) };
                     }
@@ -542,6 +586,37 @@ impl Drop for HookGuard {
 mod tests {
     use super::*;
     use crate::keys::F8;
+
+    #[test]
+    fn hold_has_one_press_and_no_late_release_after_stop() {
+        let lease = Arc::new(Lease::default());
+        let mut core = GuardCore::new(Combo::parse("Ctrl+F12").unwrap(), Some(Hold::Key(F8)), lease.clone(), HitZones::default());
+        let t = Instant::now();
+        assert!(core.press((F8, 0), true, true, 0, t).0.is_empty());
+        assert_eq!(core.press((F8, 0), true, false, 0, t).0, vec![GuardEv::Talk(true)]);
+        let later = t + Duration::from_secs(8);
+        assert!(core.press((F8, 0), true, false, 0, later).0.is_empty());
+        assert_eq!(core.press((ESC, 0), true, false, 3, later).0, vec![GuardEv::Stop, GuardEv::NoTalk]);
+        assert!(lease.is_revoked());
+        assert!(core.press((ESC, 0), false, false, 0, later).1);
+        for down in [true, false] {
+            let (events, hide, _) = core.press((F8, 0), down, false, 0, later);
+            assert!(hide && events.is_empty());
+        }
+        assert_eq!(core.press((F8, 0), true, false, 0, later).0, vec![GuardEv::Talk(true)]);
+    }
+
+    #[test]
+    fn emergency_remains_available_when_ptt_owns_modifiers() {
+        let mut core = GuardCore::new(Combo::parse("Ctrl+Alt+Esc").unwrap(), Some(Hold::Mods(3)), Arc::default(), HitZones::default());
+        let t = Instant::now();
+        core.press((CTRL, 0), true, false, 0, t);
+        assert_eq!(core.press((ALT, 0), true, false, 1, t).0, vec![GuardEv::Talk(true)]);
+        assert_eq!(core.press((ESC, 0), true, false, 0, t).0, vec![GuardEv::Stop, GuardEv::NoTalk]);
+        for vk in [ALT, CTRL] {
+            assert!(core.press((vk, 0), false, false, 0, t).0.is_empty());
+        }
+    }
 
     #[test]
     fn f8_ptt_ctrl_alt_esc_stop_and_hit_zones_work() {

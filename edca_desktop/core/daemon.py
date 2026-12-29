@@ -70,6 +70,7 @@ def _sync_windows_autostart(enabled: bool, data_dir: Path) -> Dict[str, Any]:
 
 class EDCACoreApp:
     def __init__(self, data_dir: Optional[str | Path] = None, auto_load_models: bool = True) -> None:
+        setup_started = time.perf_counter()
         self.paths: EDCAPaths = resolve_paths(data_dir)
         self.master_secret: str = load_or_create_ipc_secret(self.paths.secret_file)
         self.main_db = DesktopDB(self.paths.main_db_path)
@@ -140,6 +141,8 @@ class EDCACoreApp:
                 if st.get("auto_connect_enabled", True) and c.get("status") not in ("paused", "connected"):
                     self.main_db.set_connection_status(c["connection_id"], "connected", authorized=True)
         self._auto_load_models = bool(auto_load_models)
+        self._defer_models = os.environ.get("EDCA_MODEL_MODE") == "on_demand"
+        self._model_start_lock = threading.Lock()
         self.memory_sync = MemoryMirrorSync(
             self,
             self.paths.root_data_dir / "device-link" / "mirror_sync.json",
@@ -158,6 +161,15 @@ class EDCACoreApp:
         self.bge_holder.add_ready_listener(self._recovery_wake.set)
         self.uie_holder.add_ready_listener(self._recovery_wake.set)
         if not self.device_link.is_client_mode():
+            # Existing recovery work needs the models even with on-demand startup.
+            if self._defer_models and not st.get("preload_local_models"):
+                with self.main_db._lock:
+                    pending = any(self.main_db.conn.execute(
+                        "SELECT 1 FROM " + table +
+                        " WHERE status IN ('pending','retry_wait','leased') LIMIT 1"
+                    ).fetchone() for table in ("extraction_tasks", "enrichment_tasks"))
+                if pending:
+                    self._ensure_local_models_loaded()
             try:
                 svc0 = self.service(db_override=self.main_db)
                 svc0.recover_pending_extraction_tasks(limit=32, max_batches=20)
@@ -165,40 +177,59 @@ class EDCACoreApp:
             except Exception:
                 pass
             self._start_recovery_scheduler()
-            self._ensure_local_models_loaded()
+            if not self._defer_models or st.get("preload_local_models"):
+                self._ensure_local_models_loaded()
         elif self._auto_load_models and os.environ.get("EDCA_DISABLE_MIRROR_SYNC") != "1":
             self.memory_sync.start()
+        self.setup_ms = round((time.perf_counter() - setup_started) * 1000, 2)
 
     def _start_recovery_scheduler(self) -> None:
         if self._recovery_thread is not None and self._recovery_thread.is_alive():
             return
         self._recovery_stop.clear()
-        self._recovery_wake.clear()
+        self.main_db.set_recovery_wake(self._recovery_wake)
 
         def _loop() -> None:
+            # Recheck external writers and service mobile cleanup at least every minute.
+            # In-process queue changes and model readiness wake us without polling.
+            delay = 0.0
+            next_cleanup = 0.0
             while not self._recovery_stop.is_set():
-                try:
-                    self.mobile_chat.cleanup()
-                    ext_wait = self.main_db.next_extraction_wake_seconds(default_idle=1.0, max_sleep=5.0)
-                    bge_r = (self.bge_holder.status == "ready" and self.bge_holder.adapter is not None)
-                    uie_r = (self.uie_holder.status == "ready")
-                    enr_wait = self.main_db.next_enrichment_wake_seconds(
-                        default_idle=1.0, max_sleep=5.0, bge_ready=bge_r, uie_ready=uie_r
-                    )
-                    wait_sec = min(ext_wait, enr_wait)
-                except Exception:
-                    wait_sec = 1.0
-                woken = self._recovery_wake.wait(timeout=wait_sec)
+                woken = self._recovery_wake.wait(timeout=delay)
+                if self._recovery_stop.is_set():
+                    break
+                # Coalesce adjacent insert/claim/commit notifications. The foreground
+                # writer or enrichment worker should get first chance to claim a job.
+                if woken and self._recovery_stop.wait(0.05):
+                    break
+                # Clear BEFORE snapshotting. A change during the scan/recovery stays
+                # signalled for the next pass, even if it arrives just before wait().
                 self._recovery_wake.clear()
                 if self._recovery_stop.is_set():
                     break
-                if woken or wait_sec <= 0.1 or self._recovery_thread is not None:
+                if time.monotonic() >= next_cleanup:
                     try:
-                        svc = self.service(db_override=self.main_db)
-                        svc.recover_pending_extraction_tasks(limit=32, max_batches=10)
-                        svc.recover_pending_enrichment_tasks(limit=16, max_batches=10, prune_terminal=True)
+                        self.mobile_chat.cleanup()
                     except Exception:
                         pass
+                    next_cleanup = time.monotonic() + 60.0
+                try:
+                    ext, enr = self.main_db.next_recovery_delays(
+                        bge_ready=self.bge_holder.status == "ready" and self.bge_holder.adapter is not None,
+                        uie_ready=self.uie_holder.status == "ready",
+                    )
+                    if ext != 0.0 and enr != 0.0:
+                        until_cleanup = max(0.0, next_cleanup - time.monotonic())
+                        delay = min([until_cleanup] + [d for d in (ext, enr) if d is not None])
+                        continue
+                    svc = self.service(db_override=self.main_db)
+                    if ext == 0.0 and not self._recovery_stop.is_set():
+                        svc.recover_pending_extraction_tasks(limit=32, max_batches=10)
+                    if enr == 0.0 and not self._recovery_stop.is_set():
+                        svc.recover_pending_enrichment_tasks(limit=16, max_batches=10, prune_terminal=True)
+                    delay = 0.05
+                except Exception:
+                    delay = 1.0
 
         self._recovery_thread = threading.Thread(target=_loop, name="edca-extraction-recovery", daemon=True)
         self._recovery_thread.start()
@@ -206,25 +237,52 @@ class EDCACoreApp:
     def _stop_recovery_scheduler(self) -> None:
         self._recovery_stop.set()
         self._recovery_wake.set()
+        self.main_db.set_recovery_wake(None)
         th = self._recovery_thread
         if th is not None and th.is_alive():
             th.join(timeout=2.0)
         self._recovery_thread = None
 
-    def _ensure_local_models_loaded(self) -> None:
+    def _ensure_local_models_loaded(self, *, write: bool = True) -> None:
         if not self._auto_load_models or os.environ.get("EDCA_DISABLE_MODEL_AUTOLOAD") == "1":
             return
+        with self._model_start_lock:
+            self._load_requested_models(write)
+
+    def _warm_search_model(self) -> None:
+        # A cold search must still honour the retrieval deadline even when a writer
+        # holds SQLite. Only this background thread may wait on model/DB locks.
+        if (not getattr(self, "_defer_models", False) or self.bge_holder.status != "unloaded"
+                or not self._auto_load_models or os.environ.get("EDCA_DISABLE_MODEL_AUTOLOAD") == "1"):
+            return
+        if self._model_start_lock.acquire(blocking=False):
+            def start() -> None:
+                try:
+                    if not self.shutdown_event.is_set():
+                        self._load_requested_models(False)
+                finally:
+                    self._model_start_lock.release()
+            try:
+                threading.Thread(target=start, name="edca-search-preload", daemon=True).start()
+            except RuntimeError:
+                self._model_start_lock.release()
+
+    def _load_requested_models(self, write: bool) -> None:
         st = self.main_db.get_settings()
         if self.bge_holder.status not in ("ready", "loading"):
-            bge_dir = st.get("bge_model_dir") or _discover_bundled_model("bge-small-zh-v1.5", self.paths.models_dir)
+            bge_dir = st.get("bge_model_dir")
+            if not bge_dir or not Path(bge_dir).is_dir():
+                bge_dir = _discover_bundled_model("bge-small-zh-v1.5", self.paths.models_dir)
             if bge_dir:
-                if not st.get("bge_model_dir"):
+                if st.get("bge_model_dir") != bge_dir:
                     self.main_db.update_settings({"bge_model_dir": bge_dir})
                 self.bge_holder.load_async(bge_dir)
-        if self.uie_holder.status not in ("ready", "loading"):
-            uie_dir = st.get("uie_model_dir") or _discover_bundled_model("uie-nano", self.paths.models_dir)
+        if write and self.uie_holder.status not in ("ready", "loading"):
+            uie_dir = st.get("uie_model_dir")
+            if not uie_dir or not Path(uie_dir).is_dir():
+                uie_dir = _discover_bundled_model("uie-nano", self.paths.models_dir)
             if uie_dir:
-                if not st.get("uie_model_dir"):
+                if st.get("uie_model_dir") != uie_dir:
                     self.main_db.update_settings({"uie_model_dir": uie_dir})
                 self.uie_holder.load_async(uie_dir)
 
@@ -443,6 +501,10 @@ class EDCACoreApp:
             return self._desktop_assistant
 
     def service(self, db_override: Optional[DesktopDB] = None) -> RetrievalAndMemoryService:
+        if db_override is None:
+            # Includes group chat and the desktop assistant. The recovery loop
+            # passes an explicit DB, so it does not preheat an idle installation.
+            self._warm_search_model()
         target = db_override if db_override is not None else self.active_db
         return RetrievalAndMemoryService(
             target,
@@ -501,11 +563,13 @@ class EDCACoreApp:
             self.memory_index.invalidate_db(self.main_db)
             if self._demo_db is not None:
                 self.memory_index.invalidate_db(self._demo_db)
-        self.main_db.close()
+        with self._model_start_lock:
+            self.main_db.close()
         if self._demo_db is not None:
             self._demo_db.close()
 
     def _build_memory_graph(self, space_filter: str, q_str: str) -> Dict[str, Any]:
+        from functools import lru_cache
         from .semantic import is_noise_tag
 
         db = self.active_db
@@ -516,10 +580,10 @@ class EDCACoreApp:
         state_tok = db.index_state_token(sp_key if sp_key != "all" else "personal")
         cache_sig: Optional[Tuple[int, int, int, int]] = None
         if not state_tok["in_transaction"] and not state_tok["total_changes_mismatch"]:
-            with db._lock:
-                sp_gen_sum = sum(db._space_generations.values()) if sp_key == "all" else state_tok["space_generation"]
-                total_ch = db.conn.total_changes
-            cache_sig = (state_tok["db_generation"], sp_gen_sum, state_tok["data_version"], total_ch)
+            # Read all four counters from the same lock-protected DB snapshot.
+            # total_changes covers every space, including raw updates and delivery changes.
+            cache_sig = (state_tok["db_generation"], state_tok["space_generation"],
+                         state_tok["data_version"], state_tok["total_changes"])
 
         cache_key = (state_tok["db_instance_id"], sp_key)
         base_graph: Optional[Dict[str, Any]] = None
@@ -528,13 +592,18 @@ class EDCACoreApp:
                 hit = self._graph_cache.get(cache_key)
                 if hit is not None and hit[0] == cache_sig:
                     base_graph = hit[1]
+                    # Refresh recency without rescanning other spaces.
+                    self._graph_cache[cache_key] = self._graph_cache.pop(cache_key)
+                elif hit is not None:
+                    self._graph_cache.pop(cache_key)
 
         if base_graph is None:
-            visible = db.list_memories(space_id=sp_key, include_superseded=False, include_vectors=False)
-            base_nodes: List[Dict[str, Any]] = []
+            # list_memories returns fresh row dictionaries. Enrich them in place
+            # instead of keeping a second full array of copied dictionaries.
+            base_nodes = db.list_memories(space_id=sp_key, include_superseded=False, include_vectors=False)
             tag_sets: List[set] = []
             hays: List[str] = []
-            for m in visible:
+            for m in base_nodes:
                 m.pop("_vector", None)
                 fus = m.get("fusion") or {}
                 cur = m.get("curation") or {}
@@ -544,10 +613,9 @@ class EDCACoreApp:
                 }
                 tag_sets.append(clean_tags)
                 hays.append(
-                    f"{m['summary']} {m['verbatim_quote']} {' '.join(clean_tags)} {m.get('category', '')} {fus.get('topic', '')} {cur.get('topic', '')}".lower()
+                    f"{m['summary']} {m['verbatim_quote']} {' '.join(sorted(clean_tags))} {m.get('category', '')} {fus.get('topic', '')} {cur.get('topic', '')}".lower()
                 )
-                base_nodes.append({
-                    **m,
+                m.update({
                     "is_fused": bool(m.get("is_fused") or (isinstance(fus, dict) and fus.get("source_ids")) or m.get("kind") == "fused"),
                     "match_score": 0.0,
                     "match_clues": [],
@@ -565,82 +633,112 @@ class EDCACoreApp:
                             edge_keys.add(key)
                             edges.append({"id": key, "source": src_id, "target": n["memory_id"], "kind": "fusion", "weight": 1.0, "shared_terms": list(fus.get("shared_clues") or [])})
 
-            # Inverted index over tags avoids O(N^2) empty pair comparisons with exact edge parity.
+            # A frequent tag may occur in every row. Keep one posting per tag
+            # occurrence, never a dict/list per possible pair (1.25B at 50k).
             tag_to_idxs: Dict[str, List[int]] = {}
+            space_to_idxs: Dict[str, List[int]] = {}
             for idx, tset in enumerate(tag_sets):
-                for tag in tset:
+                for tag in sorted(tset):
                     tag_to_idxs.setdefault(tag, []).append(idx)
+                if not base_nodes[idx]["is_fused"]:
+                    space_to_idxs.setdefault(base_nodes[idx]["space_id"], []).append(idx)
 
-            pair_tags: Dict[Tuple[int, int], List[str]] = {}
-            for tag, idxs in tag_to_idxs.items():
-                n_idx = len(idxs)
-                if n_idx < 2:
-                    continue
-                for a_pos in range(n_idx):
-                    ia = idxs[a_pos]
-                    for b_pos in range(a_pos + 1, n_idx):
-                        ib = idxs[b_pos]
-                        pair_tags.setdefault((ia, ib), []).append(tag)
+            # Cache at most ~8 MiB of dense bitmaps during construction. A tag
+            # that appears only once never needs a bitmap, even on sparse graphs.
+            bitmap_slots = max(1, min(2048, (8 << 20) // (len(base_nodes) // 7 + 64)))
 
-            sem_candidates = []
-            for (ia, ib), shared_list in pair_tags.items():
-                a, b = base_nodes[ia], base_nodes[ib]
-                aid, bid = a["memory_id"], b["memory_id"]
-                if f"fusion:{aid}->{bid}" in edge_keys or f"fusion:{bid}->{aid}" in edge_keys:
-                    continue
-                shared = sorted(shared_list)
-                is_cross = a.get("source_agent") != b.get("source_agent")
-                w = min(0.95, 0.36 + len(shared) * 0.22)
-                sem_candidates.append({
-                    "id": f"sem:{aid}-{bid}",
-                    "source": aid,
-                    "target": bid,
-                    "kind": "cross_agent" if (is_cross and len(shared) >= 2) else "semantic",
-                    "weight": round(w, 3),
-                    "shared_terms": shared[:5],
-                })
+            @lru_cache(maxsize=bitmap_slots)
+            def bitmap(key: str, space: bool = False) -> int:
+                ids = (space_to_idxs if space else tag_to_idxs)[key]
+                buf = bytearray(ids[-1] // 8 + 1)
+                for i in ids:
+                    buf[i >> 3] |= 1 << (i & 7)
+                return int.from_bytes(buf, "little")
 
-            sem_candidates.sort(key=lambda e: (e["weight"], len(e["shared_terms"])), reverse=True)
-            max_degree = 3
+            def neighbors(i: int, needed: int, anchor: Optional[str] = None) -> int:
+                """Later nodes sharing at least needed tags with i, optionally including anchor."""
+                if anchor is not None:
+                    needed -= 1
+                    if not needed:
+                        return bitmap(anchor) & (-1 << (i + 1))
+                others = [t for t in tag_sets[i] if t != anchor and tag_to_idxs[t][-1] > i]
+                if len(others) < needed:
+                    return 0
+                later = -1 << (i + 1)
+                if anchor is not None:
+                    later &= bitmap(anchor)
+                # hits[k] tracks nodes matching >= k tags encountered so far.
+                # Updating downwards prevents a tag from counting twice.
+                hits = [later] + [0] * needed
+                for pos, t in enumerate(others, 1):
+                    bits = bitmap(t)
+                    for k in range(min(needed, pos), 0, -1):
+                        hits[k] |= hits[k - 1] & bits
+                return hits[needed]
+
+            # Weight and the five-clue tiebreak form exactly five ranks. Stream
+            # ranks descending, respecting the original greedy degree and edge
+            # limits. Rejected pairs cannot become eligible at a lower rank.
             max_sem_edges = min(360, max(120, len(base_nodes) * 2))
-            deg: Dict[str, int] = {}
-            added_sem = 0
-            for edge in sem_candidates:
-                if added_sem >= max_sem_edges:
+            degrees = bytearray(len(base_nodes))
+            selected: set = set()
+            saturated = 0
+            for rank in range(5, 0, -1):
+                if len(selected) >= max_sem_edges:
                     break
-                s_id, t_id = edge["source"], edge["target"]
-                if deg.get(s_id, 0) >= max_degree or deg.get(t_id, 0) >= max_degree:
-                    continue
-                edges.append(edge)
-                deg[s_id] = deg.get(s_id, 0) + 1
-                deg[t_id] = deg.get(t_id, 0) + 1
-                added_sem += 1
+                for tag, idxs in tag_to_idxs.items():
+                    if len(selected) >= max_sem_edges:
+                        break
+                    if len(idxs) < 2:
+                        continue
+                    for ia in idxs:
+                        if ia == idxs[-1] or len(selected) >= max_sem_edges:
+                            break
+                        if degrees[ia] >= 3 or len(tag_sets[ia]) < rank:
+                            continue
+                        mask = neighbors(ia, rank, tag) & ~saturated
+                        while mask and degrees[ia] < 3 and len(selected) < max_sem_edges:
+                            bit = mask & -mask
+                            mask ^= bit
+                            ib = bit.bit_length() - 1
+                            if (ia, ib) in selected:
+                                continue
+                            a, b = base_nodes[ia], base_nodes[ib]
+                            aid, bid = a["memory_id"], b["memory_id"]
+                            if f"fusion:{aid}->{bid}" in edge_keys or f"fusion:{bid}->{aid}" in edge_keys:
+                                continue
+                            shared = sorted(tag_sets[ia] & tag_sets[ib])
+                            cross = a.get("source_agent") != b.get("source_agent")
+                            edges.append({
+                                "id": f"sem:{aid}-{bid}", "source": aid, "target": bid,
+                                "kind": "cross_agent" if cross and len(shared) >= 2 else "semantic",
+                                "weight": round(min(0.95, 0.36 + len(shared) * 0.22), 3),
+                                "shared_terms": shared[:5],
+                            })
+                            selected.add((ia, ib))
+                            for idx in (ia, ib):
+                                degrees[idx] += 1
+                                if degrees[idx] == 3:
+                                    saturated |= 1 << idx
 
-            # Build fusion suggestions using inverted pair counts (only pairs with >= 2 shared tags).
             suggestions = []
-            strong_neighbors: Dict[int, List[int]] = {}
-            for (ia, ib), shared_list in pair_tags.items():
-                if len(shared_list) >= 2:
-                    a, b = base_nodes[ia], base_nodes[ib]
-                    if not a["is_fused"] and not b["is_fused"] and a["space_id"] == b["space_id"]:
-                        strong_neighbors.setdefault(ia, []).append(ib)
             visited_idx: set[int] = set()
-            non_fused_indices = [idx for idx, n in enumerate(base_nodes) if not n["is_fused"]]
+            non_fused_indices = (idx for idx, n in enumerate(base_nodes) if not n["is_fused"])
             for pos_i, seed_idx in enumerate(non_fused_indices):
-                if seed_idx in visited_idx:
+                if seed_idx in visited_idx or len(tag_sets[seed_idx]) < 2:
                     continue
-                cands = strong_neighbors.get(seed_idx)
-                if not cands:
-                    continue
-                cands_sorted = sorted(cands)
                 seed = base_nodes[seed_idx]
+                mask = neighbors(seed_idx, 2) & bitmap(seed["space_id"], True)
                 group_idxs = [seed_idx]
                 shared_pool: set = set()
-                for c_idx in cands_sorted:
+                while mask:
+                    bit = mask & -mask
+                    mask ^= bit
+                    c_idx = bit.bit_length() - 1
                     if c_idx in visited_idx:
                         continue
                     group_idxs.append(c_idx)
-                    shared_pool.update(pair_tags[(seed_idx, c_idx)])
+                    shared_pool.update(tag_sets[seed_idx] & tag_sets[c_idx])
                     if len(group_idxs) >= 4:
                         break
                 if len(group_idxs) >= 2:
@@ -660,6 +758,7 @@ class EDCACoreApp:
                     })
                     if len(suggestions) >= 6:
                         break
+            bitmap.cache_clear()
 
             base_graph = {
                 "nodes": base_nodes,
@@ -676,10 +775,19 @@ class EDCACoreApp:
                     "suggestion_count": len(suggestions),
                 },
             }
-            if cache_sig is not None:
+            # A full-library graph plus many filtered copies can otherwise
+            # retain the same tens of thousands of large records eight times.
+            weight = (len(base_nodes) + sum(map(len, hays)) // 2048 +
+                      sum(len(n.get("deliveries") or ()) for n in base_nodes) // 2)
+            cache_budget = 60_000
+            if cache_sig is not None and weight <= cache_budget:
+                base_graph["_cache_weight"] = weight
                 with self._graph_cache_lock:
-                    if len(self._graph_cache) >= 8:
-                        self._graph_cache.clear()
+                    self._graph_cache.pop(cache_key, None)
+                    total = weight + sum(graph["_cache_weight"] for _, graph in self._graph_cache.values())
+                    while len(self._graph_cache) >= 8 or total > cache_budget:
+                        _, oldest = self._graph_cache.pop(next(iter(self._graph_cache)))
+                        total -= oldest["_cache_weight"]
                     self._graph_cache[cache_key] = (cache_sig, base_graph)
 
         if not q_clean:
@@ -703,7 +811,7 @@ class EDCACoreApp:
                 hits = [t for t in clean_tags if q_clean in t.lower() or t.lower() in q_clean]
                 if hits:
                     match_score = min(0.85, 0.4 + 0.2 * len(hits))
-                    match_clues = hits[:6]
+                    match_clues = sorted(hits)[:6]
             scored_nodes.append({
                 **n,
                 "match_score": round(match_score, 4),
@@ -812,6 +920,25 @@ class EDCACoreApp:
         *,
         url_encoded: bool = False,
     ) -> Any:
+        if getattr(self, "_defer_models", False):
+            write = method == "POST" and (
+                path in ("/api/agent/ingest", "/api/memories", "/api/memories/fuse",
+                         "/api/connections/history/import", "/api/connections/history/import-all")
+                or path.startswith("/api/memories/") and path.endswith("/revise")
+            )
+            read = (method == "POST" and path in ("/api/agent/retrieve", "/api/agent/verify-injection",
+                    "/api/agent/handshake", "/api/learn/retrieve", "/api/curation/prepare",
+                    "/api/curation/save", "/api/recuration/jobs", "/api/experience/run")) or (
+                method == "PATCH" and path.startswith("/api/memories/") and path.endswith("/metadata")
+                and bool(body.get("summary"))) or (
+                method == "GET" and path == "/api/memories" and bool(query.get("q", [""])[0].strip()))
+            if write and "unloaded" in (self.bge_holder.status, self.uie_holder.status):
+                self._ensure_local_models_loaded()
+            elif read:
+                self._warm_search_model()
+        if method == "POST" and path == "/api/models/warmup":
+            self._ensure_local_models_loaded()
+            return 200, {"bge": self.bge_holder.info(), "uie": self.uie_holder.info()}
         if method == "POST" and path.startswith("/api/curation/"):
             try:
                 return 200, self.curator.handle(path[len("/api/curation/"):], body)
@@ -835,7 +962,10 @@ class EDCACoreApp:
             enr_stats = self.enrichment_worker.stats() if hasattr(self, "enrichment_worker") else None
             enr_queue = self.main_db.get_enrichment_task_stats() if hasattr(self.main_db, "get_enrichment_task_stats") else None
             mirror_st = self.memory_sync.status() if hasattr(self, "memory_sync") else None
-            return (200, {"ok": True, "version": "0.9.1", "mobile_control_version": 2, "started_at": self.started_at, "device_role": "client" if is_client else "host", "remote_target_host": self.device_link.role_config.get("target_host", "") if hasattr(self, "device_link") else "", "mirror_sync": mirror_st, "active_db_mode": st.get("active_db_mode", "main"), "is_paused": st.get("is_paused", False), "private_mode": st.get("private_mode", False), "paused_until": st.get("paused_until"), "bge": self.bge_holder.info(), "uie": self.uie_holder.info(), "memory_index": idx_stats, "retrieval_stats": ret_stats, "enrichment_stats": enr_stats, "enrichment_queue": enr_queue, "migration_backup_path": self.main_db.last_migration_backup_path, "paths": {"data_dir": str(self.paths.root_data_dir), "main_db": str(self.paths.main_db_path), "models_dir": str(self.paths.models_dir)}})
+            return (200, {"ok": True, "version": "0.9.1", "mobile_control_version": 2, "started_at": self.started_at,
+                          "setup_ms": getattr(self, "setup_ms", None),
+                          "model_mode": "on_demand" if getattr(self, "_defer_models", False) and not st.get("preload_local_models") else "preload",
+                          "device_role": "client" if is_client else "host", "remote_target_host": self.device_link.role_config.get("target_host", "") if hasattr(self, "device_link") else "", "mirror_sync": mirror_st, "active_db_mode": st.get("active_db_mode", "main"), "is_paused": st.get("is_paused", False), "private_mode": st.get("private_mode", False), "paused_until": st.get("paused_until"), "bge": self.bge_holder.info(), "uie": self.uie_holder.info(), "memory_index": idx_stats, "retrieval_stats": ret_stats, "enrichment_stats": enr_stats, "enrichment_queue": enr_queue, "migration_backup_path": self.main_db.last_migration_backup_path, "paths": {"data_dir": str(self.paths.root_data_dir), "main_db": str(self.paths.main_db_path), "models_dir": str(self.paths.models_dir)}})
 
         if method == "POST" and path == "/api/demo/enter":
             if len(self.demo_db.list_memories()) == 0:
@@ -1538,7 +1668,7 @@ class EDCACoreApp:
             return (200, res_ing)
 
         if method == "GET" and path == "/api/settings":
-            return (200, {"settings": self.main_db.get_settings(), "bge": self.bge_holder.info(), "uie": self.uie_holder.info()})
+            return (200, {"settings": self.main_db.get_settings(), "bge": self.bge_holder.info(), "uie": self.uie_holder.info(), "setup_ms": self.setup_ms})
         if method == "PATCH" and path == "/api/settings":
             if any(key.startswith("desktop_assistant_") for key in body):
                 return 400, {"error": "请通过本机桌面助手设置修改。"}
@@ -1554,6 +1684,8 @@ class EDCACoreApp:
                 self.bge_holder.load_async(body["bge_model_dir"])
             if body.get("uie_model_dir"):
                 self.uie_holder.load_async(body["uie_model_dir"])
+            if body.get("preload_local_models") is True:
+                self._ensure_local_models_loaded()
             return (200, {"settings": st, "bge": self.bge_holder.info(), "uie": self.uie_holder.info(), "autostart": autostart_res})
         if method == "POST" and path == "/api/pause":
             return (200, {"settings": self.main_db.set_pause(body.get("mode", "resume"))})
@@ -2115,7 +2247,7 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
         raise ValueError("Security policy: EDCA daemon MUST bind strictly to 127.0.0.1!")
     app = EDCACoreApp(data_dir=data_dir)
 
-    static_cache: Dict[str, Tuple[int, bytes, str, bool]] = {}
+    static_cache: Dict[str, Tuple[int, bytes, str, bool, Optional[bytes]]] = {}
     static_cache_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -2131,14 +2263,34 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
         def log_message(self, fmt: str, *args: Any) -> None:
             return
 
-        def _send_json(self, code: int, obj: Dict[str, Any]) -> None:
-            raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            use_gzip = len(raw) >= 2048 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
-            if use_gzip:
-                raw = gzip.compress(raw, compresslevel=4)
+        def _send_json(self, code: int, obj: Dict[str, Any], *, graph: bool = False) -> None:
+            accepts_gzip = "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+            cached_graph = None
+            raw = None
+            # Only reuse bytes of the exact graph already validated for this request.
+            # Eviction and write invalidation follow the graph's own lifetime.
+            if graph and accepts_gzip and code == 200 and isinstance(obj, dict):
+                fields = ("nodes", "edges", "spaces", "suggestions", "stats")
+                with app._graph_cache_lock:
+                    for _, base in app._graph_cache.values():
+                        if all(k in obj and obj[k] is base.get(k) for k in fields) and len(obj) == len(fields):
+                            cached_graph = base
+                            raw = base.get("_wire_gzip")
+                            break
+            use_gzip = raw is not None
+            if raw is None:
+                raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                use_gzip = accepts_gzip and len(raw) >= 2048
+                if use_gzip:
+                    raw = gzip.compress(raw, compresslevel=4)
+                    if cached_graph is not None and len(raw) <= 2 * 1024 * 1024:
+                        with app._graph_cache_lock:
+                            cached_graph["_wire_gzip"] = raw
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             if use_gzip:
                 self.send_header("Content-Encoding", "gzip")
                 self.send_header("Vary", "Accept-Encoding")
@@ -2147,12 +2299,16 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
             self.wfile.write(raw)
 
         def _serve_ui_static(self, req_path: str) -> bool:
-            if not _DIST_DIR.exists():
-                return False
-            rel = req_path.lstrip("/") or "index.html"
-            target = (_DIST_DIR / rel).resolve()
-            if not str(target).startswith(str(_DIST_DIR.resolve())) or not target.exists() or target.is_dir():
-                target = (_DIST_DIR / "index.html").resolve()
+            rel = unquote(req_path).lstrip("/") or "index.html"
+            if "\\" in rel or ":" in rel or "\0" in rel or ".." in rel.split("/"):
+                self._send_json(403, {"error": "invalid_static_path"})
+                return True
+            target = (static_root / rel).resolve()
+            if not target.is_relative_to(static_root):
+                self._send_json(403, {"error": "invalid_static_path"})
+                return True
+            if not target.is_file():
+                target = static_root / "index.html"
                 if not target.exists():
                     return False
             t_str = str(target)
@@ -2160,6 +2316,7 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
                 mtime_ns = int(os.stat(t_str).st_mtime_ns)
             except OSError:
                 return False
+            compressed = None
             if target.name == "index.html":
                 html = target.read_text(encoding="utf-8")
                 inject = f'<script>window.__EDCA_TOKEN__={json.dumps(app.master_secret)};</script>'
@@ -2171,23 +2328,32 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
                 with static_cache_lock:
                     cached = static_cache.get(t_str)
                 if cached is not None and cached[0] == mtime_ns:
-                    _, raw, ctype, immutable = cached
+                    _, raw, ctype, immutable, compressed = cached
                 else:
                     raw = target.read_bytes()
                     ctype = mimetypes.guess_type(t_str)[0] or "application/octet-stream"
-                    rel_posix = target.relative_to(_DIST_DIR.resolve()).as_posix()
+                    rel_posix = target.relative_to(static_root).as_posix()
                     immutable = rel_posix.startswith(("assets/", "fonts/"))
                     with static_cache_lock:
-                        static_cache[t_str] = (mtime_ns, raw, ctype, immutable)
+                        static_cache[t_str] = (mtime_ns, raw, ctype, immutable, None)
             use_gzip = (
                 len(raw) >= 2048
                 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
                 and not ctype.startswith(("image/", "font/", "audio/", "video/"))
                 and not t_str.endswith((".woff2", ".png", ".jpg", ".jpeg", ".ico"))
             )
-            payload = gzip.compress(raw, compresslevel=4) if use_gzip else raw
+            if use_gzip and compressed is None:
+                compressed = gzip.compress(raw, compresslevel=4)
+                if immutable:
+                    with static_cache_lock:
+                        static_cache[t_str] = (mtime_ns, raw, ctype, immutable, compressed)
+            payload = compressed if use_gzip else raw
             self.send_response(200)
             self.send_header("Content-Type", ctype)
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
             if use_gzip:
                 self.send_header("Content-Encoding", "gzip")
                 self.send_header("Vary", "Accept-Encoding")
@@ -2198,33 +2364,50 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
             return True
 
         def _dispatch(self, method: str) -> None:
+            port = self.server.server_port
+            if self.headers.get("Host", "").lower() not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+                self.close_connection = True
+                self._send_json(403, {"error": "invalid_local_host"})
+                return
             parsed = urlparse(self.path)
+            lengths = self.headers.get_all("Content-Length") or ["0"]
+            if self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit() or len(lengths[0]) > 12:
+                self.close_connection = True
+                self._send_json(400, {"error": "invalid_request_size"})
+                return
+            clen = int(lengths[0])
+            limit = 8 * 1024 * 1024
+            if parsed.path.startswith(("/api/mobile/", "/api/study/")):
+                limit = 131072
+            elif parsed.path.startswith("/api/curation/"):
+                limit = 3000000
+            if clen > limit or (method == "GET" and clen):
+                self.close_connection = True
+                self._send_json(413, {"error": "invalid_request_size"})
+                return
             if method == "GET" and not parsed.path.startswith("/api/"):
                 if self._serve_ui_static(parsed.path):
                     return
             if not verify_token(self.headers.get("X-EDCA-Token"), app.master_secret):
+                self.close_connection = self.close_connection or bool(clen)
                 self._send_json(401, {"error": "unauthorized_local_ipc"})
                 return
             try:
-                clen = int(self.headers.get("Content-Length", "0"))
-                if parsed.path.startswith(("/api/mobile/", "/api/study/")) and not 0 <= clen <= 131072:
-                    self._send_json(413, {"error": "invalid_request_size"})
-                    return
-                if parsed.path.startswith("/api/curation/") and clen > 3000000:
-                    self._send_json(413, {"error": "本次请求过大，请缩小整理范围。"})
-                    return
                 body = json.loads(self.rfile.read(clen).decode("utf-8")) if clen > 0 else {}
+                if not isinstance(body, dict):
+                    raise ValueError("object required")
             except (ValueError, RecursionError):
                 self._send_json(400, {"error": "请求格式错误。"})
                 return
-            code, resp = app.handle_request(
-                method,
-                parsed.path,
-                parse_qs(parsed.query, keep_blank_values=True),
-                body,
-                url_encoded=True,
-            )
-            self._send_json(code, resp)
+            try:
+                code, resp = app.handle_request(
+                    method, parsed.path, parse_qs(parsed.query, keep_blank_values=True),
+                    body, url_encoded=True,
+                )
+            except Exception:
+                self._send_json(500, {"error": "internal_error", "request_id": os.urandom(8).hex()})
+                return
+            self._send_json(code, resp, graph=parsed.path == "/api/memories/graph")
             if app.shutdown_event.is_set():
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
 
@@ -2233,6 +2416,7 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
         def do_PATCH(self) -> None: self._dispatch("PATCH")
         def do_DELETE(self) -> None: self._dispatch("DELETE")
 
+    static_root = _DIST_DIR.resolve()
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     srv.daemon_threads = True
     actual_port = srv.server_address[1]

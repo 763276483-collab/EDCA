@@ -53,3 +53,8 @@ edca_desktop/skydive_executor/bin/
 edca_desktop/skydive_executor/target/
 edca_desktop/learn/artifacts/
 edca_desktop/third_party/harness2/
+
+/runtime/
+/edca_desktop/runtime/
+/edca_desktop/models/bge-small-zh-v1.5/bge-fp32.onnx
+/edca_desktop/models/uie-nano/uie-fp32.onnx

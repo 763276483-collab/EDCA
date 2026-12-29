@@ -100,6 +100,7 @@ class SkydiveExecutorClient:
                 return {"ok": False, "error": self._last_error}
 
             self._ready_event.clear()
+            self._frame_id = 0
             self._ready_payload = {}
             self._last_error = ""
 
@@ -132,7 +133,7 @@ class SkydiveExecutorClient:
             event_stream = self._proc.stdout if self._use_named_pipe else self._proc.stderr
             self._event_thread = threading.Thread(
                 target=self._read_events_loop,
-                args=(event_stream,),
+                args=(event_stream, self._proc),
                 daemon=True,
                 name="edca-skydive-events",
             )
@@ -164,9 +165,11 @@ class SkydiveExecutorClient:
                 self._last_error = "executor_ready_timeout"
                 return {"ok": False, "error": self._last_error}
 
+        if not self.running:
+            return {"ok": False, "error": "executor_disconnected"}
         return {"ok": True, "pipe_name": self._pipe_name, "sim_mode": self._sim_mode, **self.ready_info}
 
-    def _read_events_loop(self, stream: Any) -> None:
+    def _read_events_loop(self, stream: Any, proc: subprocess.Popen) -> None:
         if stream is None:
             return
         try:
@@ -180,6 +183,9 @@ class SkydiveExecutorClient:
                     continue
                 if not isinstance(ev, dict):
                     continue
+                with self._lock:
+                    if proc is not self._proc or not self._running:
+                        return
                 if ev.get("event") == "ready":
                     with self._lock:
                         self._ready_payload = ev
@@ -191,6 +197,17 @@ class SkydiveExecutorClient:
                         pass
         except Exception:
             pass
+        finally:
+            # Do not let a late EOF from an old executor shut down a replacement.
+            with self._lock:
+                disconnected = self._proc is proc and self._running
+                if disconnected:
+                    self._running = False
+                    self._ready_event.set()
+            if disconnected:
+                self.close(_expected=proc)
+                if self._on_event is not None:
+                    self._on_event({"event": "executor_disconnected"})
 
     def send_command(
         self,
@@ -201,6 +218,7 @@ class SkydiveExecutorClient:
         frame_id: Optional[int] = None,
         ttl_ms: int = 8000,
         action_id: Optional[str] = None,
+        expected_stop_gen: Optional[int] = None,
     ) -> Dict[str, Any]:
         if not self.running:
             return {"ok": False, "error_code": "executor_not_running"}
@@ -215,9 +233,26 @@ class SkydiveExecutorClient:
             "expires_at_ms": exp,
             "command": command,
         }
+        if expected_stop_gen is not None:
+            req["expected_stop_gen"] = int(expected_stop_gen)
         payload = (json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8")
 
-        with self._io_lock:
+        proc = self._proc
+        stopping = command.get("type") == "stop_all"
+        if not self._io_lock.acquire(timeout=0.08 if stopping else max(0.5, ttl_ms / 1000)):
+            if stopping and proc is not None:
+                self._abort_stuck_process(proc)
+            return {"ok": False, "error_code": "ipc_busy"}
+        try:
+            if proc is None or proc is not self._proc or not self.running:
+                return {"ok": False, "error_code": "executor_not_running"}
+            if exp and exp <= _now_unix_ms():
+                return {"ok": False, "error_code": "expired_request"}
+            # TTL alone cannot release a blocking OS pipe read when UIA hangs.
+            deadline = 0.5 if stopping else max(2.0, ttl_ms / 1000 + 1.0)
+            watchdog = threading.Timer(deadline, self._abort_stuck_process, args=(proc,))
+            watchdog.daemon = True
+            watchdog.start()
             try:
                 if self._use_named_pipe:
                     if self._pipe_file is None:
@@ -232,6 +267,10 @@ class SkydiveExecutorClient:
                     resp_line = self._proc.stdout.readline()
             except Exception as exc:
                 return {"ok": False, "error_code": f"ipc_io_error:{type(exc).__name__}"}
+            finally:
+                watchdog.cancel()
+        finally:
+            self._io_lock.release()
 
         if not resp_line:
             return {"ok": False, "error_code": "ipc_disconnected"}
@@ -239,26 +278,39 @@ class SkydiveExecutorClient:
             resp = json.loads(resp_line.decode("utf-8", errors="replace"))
         except Exception:
             return {"ok": False, "error_code": "ipc_invalid_json"}
+        if isinstance(resp, dict) and resp.get("action_id") not in (aid, ""):
+            return {"ok": False, "error_code": "ipc_mismatched_response"}
         if isinstance(resp, dict) and isinstance(resp.get("frame_id"), int):
             self._frame_id = max(self._frame_id, int(resp["frame_id"]))
         return resp if isinstance(resp, dict) else {"ok": False, "error_code": "ipc_bad_response"}
 
     @staticmethod
     def _readline_unbuffered(f: Any) -> bytes:
+        # The byte-mode pipe has exactly one response outstanding under _io_lock.
         chunks: List[bytes] = []
         while True:
-            b = f.read(1)
+            b = f.read(65536)
             if not b:
                 break
             chunks.append(b)
-            if b == b"\n":
+            if b.endswith(b"\n"):
                 break
         return b"".join(chunks)
 
-    def close(self) -> None:
+    def _abort_stuck_process(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            if self._proc is proc and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+
+    def close(self, *, _expected: Optional[subprocess.Popen] = None) -> None:
         proc = None
         pipe_file = None
         with self._lock:
+            if _expected is not None and self._proc is not _expected:
+                return
             was_running = self._running
             self._running = False
             proc = self._proc
@@ -294,12 +346,6 @@ class SkydiveExecutorClient:
                 pass
 
         if proc is not None:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
             try:
                 proc.wait(timeout=2.0)
             except Exception:
@@ -309,5 +355,12 @@ class SkydiveExecutorClient:
                 except Exception:
                     try:
                         proc.kill()
+                    except Exception:
+                        pass
+            # Waiting first avoids closing a BufferedReader locked by the event thread.
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
                     except Exception:
                         pass

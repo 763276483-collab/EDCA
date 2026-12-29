@@ -126,7 +126,16 @@ impl ExecutorEngine {
         let hold = to_hold(&self.ptt_hotkey);
         let ptt_name = self.ptt_hotkey.clone();
         let stop_gen = self.stop_gen.clone();
-        let sink = self.event_sink.clone();
+        let output = self.event_sink.clone();
+        // A slow IPC reader must never block the Windows low-level hook thread.
+        // Revocation stays synchronous; only event serialization runs off-thread.
+        let (tx, rx) = std::sync::mpsc::channel::<HostEvent>();
+        std::thread::spawn(move || {
+            for event in rx {
+                output(event);
+            }
+        });
+        let sink = move |event| { let _ = tx.send(event); };
         let res = HookGuard::start(
             stop_combo,
             hold,
@@ -142,11 +151,7 @@ impl ExecutorEngine {
                         hotkey: ptt_name.clone(),
                         ts_ms,
                     }),
-                    GuardEv::NoTalk => sink(HostEvent::TalkState {
-                        active: false,
-                        hotkey: ptt_name.clone(),
-                        ts_ms,
-                    }),
+                    GuardEv::NoTalk => sink(HostEvent::TalkCancelled { ts_ms }),
                     GuardEv::Stop => sink(HostEvent::EmergencyStop {
                         reason: "emergency_hotkey".into(),
                         ts_ms,
@@ -211,7 +216,7 @@ impl ExecutorEngine {
         match res {
             Ok(h) => {
                 self.hook = Some(h);
-                false // no conflict
+                hold.is_none()
             }
             Err(_) => true, // conflict / unavailable
         }
@@ -221,8 +226,15 @@ impl ExecutorEngine {
         let g = self.stop_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.lease.revoke();
         self.sink.release_all();
+        self.dock.clear(true);
         self.overlay.update(|m| {
             m.annotations.clear();
+            if m.reply_card.as_ref().is_some_and(|c| !c.pinned || c.confirm_action_id.is_some() || c.action_btn_id.is_some()) {
+                m.reply_card = None;
+            }
+            m.ball.transcript.clear();
+            m.ball.action_btn_id = None;
+            m.ball.action_btn_label = None;
             m.ball.state = "stopped".into();
             m.ball.action_label = if reason.starts_with("user_takeover_") {
                 "已交还控制，等待下一条指令".into()
@@ -241,12 +253,55 @@ impl ExecutorEngine {
         }
     }
 
+    fn verify_target(&self, req: &RequestEnvelope, gen: u64) -> Result<(), &'static str> {
+        let (hwnd, needs_hook) = match &req.command {
+            Command::FocusWindow { hwnd } => (*hwnd, true),
+            Command::MoveCursor { .. } | Command::ClickAt { .. } | Command::ScrollSteps { .. } => (req.window_hwnd, true),
+            Command::TypeUnicode { expect_hwnd, .. }
+            | Command::ReplaceLastUtterance { expect_hwnd, .. }
+            | Command::PressShortcut { expect_hwnd, .. } => {
+                if *expect_hwnd != req.window_hwnd {
+                    return Err("foreground_window_changed");
+                }
+                (*expect_hwnd, true)
+            }
+            Command::ReadFocusText { hwnd, .. } | Command::CaptureRegion { hwnd, authorized: true, .. } => (*hwnd, false),
+            _ => return Ok(()),
+        };
+        if req.expected_stop_gen.is_some_and(|expected| expected != gen) {
+            return Err("stale_stop_generation");
+        }
+        if needs_hook && !self.sim_mode && self.hook.is_none() {
+            return Err("input_guard_unavailable");
+        }
+        if hwnd == 0 {
+            return Err("invalid_target_hwnd");
+        }
+        if !self.allowed_hwnds.contains(&hwnd) {
+            let app = if self.sim_mode {
+                String::from("notepad.exe")
+            } else {
+                let h = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+                crate::uia_observe::window_process_info(h).1
+            };
+            if app.is_empty() || !self.allowed_apps.contains(&app) {
+                return Err("app_not_in_session_whitelist");
+            }
+        }
+        if self.stop_gen.load(Ordering::SeqCst) != gen {
+            return Err("stale_stop_generation");
+        }
+        Ok(())
+    }
+
     fn handle_request(&mut self, req: RequestEnvelope) -> (ResponseEnvelope, bool) {
         let t0 = Instant::now();
+        let gen = self.stop_gen.load(Ordering::SeqCst);
         let now = now_unix_ms();
         let fg = self.current_fg();
 
-        if let Err(code) = self.guard.validate(&req, now, fg, !self.sim_mode) {
+        if let Err(code) = self.guard.validate(&req, now, fg, !self.sim_mode)
+            .and_then(|_| self.verify_target(&req, gen)) {
             return (
                 ResponseEnvelope {
                     ok: false,
@@ -281,6 +336,8 @@ impl ExecutorEngine {
                 stop_hotkey,
                 continuous_watch,
             } => {
+                let reuse_hooks = self.hook.is_some() && self.ptt_hotkey == ptt_hotkey
+                    && self.stop_hotkey == stop_hotkey && self.guard.active_session_id == req.session_id;
                 self.guard.bind_session(&req.session_id);
                 self.allowed_hwnds = allowed_hwnds;
                 self.allowed_apps = allowed_apps.into_iter().map(|s| s.to_lowercase()).collect();
@@ -288,9 +345,10 @@ impl ExecutorEngine {
                 self.stop_hotkey = stop_hotkey;
                 self.continuous_watch = continuous_watch;
                 self.lease.reset_for_new_turn();
-                let hotkey_conflict = self.install_hooks();
+                let hotkey_conflict = if reuse_hooks { to_hold(&self.ptt_hotkey).is_none() } else { self.install_hooks() };
                 Ok(json!({
                     "bound": true,
+                    "stop_gen": self.stop_gen.load(Ordering::SeqCst),
                     "session_id": req.session_id,
                     "ptt_hotkey": self.ptt_hotkey,
                     "stop_hotkey": self.stop_hotkey,
@@ -322,6 +380,7 @@ impl ExecutorEngine {
                 if self.sim_mode {
                     let displays = list_displays();
                     let d = displays[0];
+                    let clicked = self.sim_state.as_ref().and_then(|s| s.lock().unwrap().clicks.last().copied());
                     Ok(json!({
                         "hwnd": if hwnd != 0 { hwnd } else { fg },
                         "pid": 4242,
@@ -345,7 +404,7 @@ impl ExecutorEngine {
                                 "hwnd": 2001,
                                 "is_password": false,
                                 "is_enabled": true,
-                                "has_focus": false,
+                                "has_focus": matches!(clicked, Some((860..=1220, 140..=184, _))),
                                 "is_sensitive": false,
                                 "risk_level": "safe",
                                 "value_preview_len": 0
@@ -359,7 +418,7 @@ impl ExecutorEngine {
                                 "hwnd": 2002,
                                 "is_password": false,
                                 "is_enabled": true,
-                                "has_focus": false,
+                                "has_focus": matches!(clicked, Some((700..=820, 140..=184, _))),
                                 "is_sensitive": false,
                                 "risk_level": "safe",
                                 "value_preview_len": 0
@@ -369,7 +428,10 @@ impl ExecutorEngine {
                 } else {
                     let snap = observe_window(hwnd, max_controls, self.frame_counter);
                     serde_json::to_value(snap).map_err(|_| "serialize_failed".into())
-                }
+                }.map(|mut data| {
+                    data["stop_gen"] = json!(gen);
+                    data
+                })
             }
             Command::CaptureRegion {
                 hwnd,
@@ -591,7 +653,6 @@ impl ExecutorEngine {
                     Err("continuous_watch_only_allows_point_and_move".into())
                 } else {
                     self.lease.reset_for_new_turn();
-                    let gen = self.stop_gen.load(Ordering::SeqCst);
                     execute_shortcut(
                         self.sink.as_mut(),
                         &self.lease,
@@ -616,7 +677,6 @@ impl ExecutorEngine {
                 keep_position,
             } => {
                 self.lease.reset_for_new_turn();
-                let gen = self.stop_gen.load(Ordering::SeqCst);
                 let step_ms = if self.sim_mode { 0 } else { 10 };
                 match execute_move(
                     self.sink.as_mut(),
@@ -656,7 +716,6 @@ impl ExecutorEngine {
                     Err("continuous_watch_only_allows_point_and_move".into())
                 } else {
                     self.lease.reset_for_new_turn();
-                    let gen = self.stop_gen.load(Ordering::SeqCst);
                     let btn = Button::from_name(&button);
                     let hold_ms = if self.sim_mode { 0 } else { 18 };
                     execute_click(
@@ -669,6 +728,7 @@ impl ExecutorEngine {
                         btn,
                         return_pointer,
                         hold_ms,
+                        req.window_hwnd,
                     )
                     .map(|_| {
                         json!({
@@ -690,7 +750,6 @@ impl ExecutorEngine {
                     Err("continuous_watch_only_allows_point_and_move".into())
                 } else {
                     self.lease.reset_for_new_turn();
-                    let gen = self.stop_gen.load(Ordering::SeqCst);
                     match execute_type_unicode(
                         self.sink.as_mut(),
                         &self.lease,
@@ -736,7 +795,9 @@ impl ExecutorEngine {
                         None => Err("readback_unavailable".into()),
                         Some(actual) => {
                             // Verify the previously written utterance is still intact before replacing!
-                            if !actual.contains(&old_text) {
+                            if self.stop_gen.load(Ordering::SeqCst) != gen {
+                                Err("stale_stop_generation".into())
+                            } else if old_text.is_empty() || old_text != self.last_written_text || actual.matches(&old_text).count() != 1 {
                                 Ok(json!({
                                     "replaced": false,
                                     "reason": "content_changed",
@@ -778,7 +839,6 @@ impl ExecutorEngine {
                     Err("continuous_watch_only_allows_point_and_move".into())
                 } else {
                     self.lease.reset_for_new_turn();
-                    let gen = self.stop_gen.load(Ordering::SeqCst);
                     match execute_scroll_steps(
                         self.sink.as_mut(),
                         &self.lease,
@@ -957,13 +1017,43 @@ fn main() -> Result<()> {
         }
     }
     engine.stop_everything("stdin_disconnected");
-    let _ = engine.handle_local_card_copy("");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_or_unauthorized_turn_never_restarts_input() {
+        let mut eng = ExecutorEngine::new(true, Arc::new(|_| {}));
+        eng.guard.bind_session("test");
+        let request = |id: &str, command, expected_stop_gen| RequestEnvelope {
+            session_id: "test".into(),
+            action_id: id.into(),
+            window_hwnd: 1001,
+            frame_id: 0,
+            expires_at_ms: now_unix_ms() + 5000,
+            expected_stop_gen,
+            command,
+        };
+        let click = || Command::ClickAt {
+            x: 908, y: 162, button: "left".into(), return_pointer: false
+        };
+        let observe = || Command::ObserveUia { hwnd: 1001, max_controls: 2 };
+        let denied = eng.handle_request(request("denied", click(), None)).0;
+        assert_eq!(denied.error_code.as_deref(), Some("app_not_in_session_whitelist"));
+        eng.allowed_apps.push("notepad.exe".into());
+        let snapshot = eng.handle_request(request("obs", observe(), None)).0.data.unwrap();
+        let before = snapshot["stop_gen"].as_u64().unwrap();
+        let after = eng.stop_everything("emergency_hotkey");
+        let stale = eng.handle_request(request("late", click(), Some(before))).0;
+        assert_eq!(stale.error_code.as_deref(), Some("stale_stop_generation"));
+        assert!(eng.sim_state.as_ref().unwrap().lock().unwrap().clicks.is_empty());
+        assert!(eng.handle_request(request("fresh", click(), Some(after))).0.ok);
+        let focused = eng.handle_request(request("updated", observe(), None)).0.data.unwrap();
+        assert_eq!(focused["controls"][0]["has_focus"], true);
+    }
 
     #[test]
     fn m0_isolation_zero_network_account_memory_or_autostart_crates() {
@@ -1004,6 +1094,7 @@ mod tests {
             window_hwnd: 1001,
             frame_id: 0,
             expires_at_ms: ttl,
+            expected_stop_gen: None,
             command: Command::SessionBind {
                 allowed_hwnds: vec![1001],
                 allowed_apps: vec!["notepad.exe".into()],
@@ -1021,6 +1112,7 @@ mod tests {
             window_hwnd: 1001,
             frame_id: 1,
             expires_at_ms: ttl,
+            expected_stop_gen: None,
             command: Command::MoveCursor {
                 x: 900,
                 y: 160,
@@ -1038,6 +1130,7 @@ mod tests {
             window_hwnd: 1001,
             frame_id: 2,
             expires_at_ms: ttl,
+            expected_stop_gen: None,
             command: Command::TypeUnicode {
                 text: "明天下午三点开会".into(),
                 expect_hwnd: 1001,
@@ -1054,6 +1147,7 @@ mod tests {
             window_hwnd: 1001,
             frame_id: 3,
             expires_at_ms: ttl,
+            expected_stop_gen: None,
             command: Command::ReplaceLastUtterance {
                 expect_hwnd: 1001,
                 control_hwnd: 2001,
@@ -1072,6 +1166,7 @@ mod tests {
             window_hwnd: 1001,
             frame_id: 4,
             expires_at_ms: ttl,
+            expected_stop_gen: None,
             command: Command::ReplaceLastUtterance {
                 expect_hwnd: 1001,
                 control_hwnd: 2001,

@@ -3,11 +3,10 @@
 Reuses EDCA's existing local Paraformer ASR model (`core/voice/engine.py`) and a single
 in-memory audio stream (zero disk audio writes, zero competing microphones).
 - Detects local ASR model availability explicitly and reports clear prompts when missing.
-- Push-to-talk (M1): hold F8 -> collect in-memory 16kHz audio; release F8 -> instant processing
-  callback (<5ms, well inside 300ms target) -> local Paraformer decode -> stop-priority dispatch.
+- Push-to-talk (M1): open on press, close on release and decode only this press's audio.
 - Continuous speech (M2): open once -> VAD segmentation with streaming partial preview ONLY
   (partial hypotheses are displayed on the top ball and NEVER typed into target apps until final).
-- Stop priority: "停"/"停下"/"停止"/"stop" immediately interrupts active queues within <100ms.
+- Drop stale reads, previews and final results after cancellation or a new press.
 """
 
 from __future__ import annotations
@@ -24,10 +23,30 @@ from .skydive_router import ends_in_stop, is_stop_phrase
 
 _SAMPLE_RATE = 16000
 _CHUNK_SAMPLES = 1600  # 100ms frames
+_PTT_BLOCK = 320  # 20ms, so releasing the hotkey loses at most one short read
 _VAD_SPEECH_RMS = 0.014
 _VAD_SILENCE_SEC = 0.65
 _MAX_UTTERANCE_SEC = 14.0
 _PARTIAL_INTERVAL_SEC = 0.45
+
+
+def _has_voice_activity(pcm: np.ndarray, *, continuous: bool) -> bool:
+    """Conservative local noise filter. It cannot identify who is speaking."""
+    n = pcm.size // _PTT_BLOCK
+    minimum = 9 if continuous else 6
+    if n < minimum or not np.isfinite(pcm).all():
+        return False
+    frames = pcm[:n * _PTT_BLOCK].reshape(n, _PTT_BLOCK)
+    # Ignore the DC offset and require sustained activity, not a few key clicks.
+    levels = frames.std(axis=1)
+    active = levels >= (0.007 if continuous else 0.002)
+    if np.count_nonzero(active) < minimum:
+        return False
+    if not np.any(np.convolve(active.astype(np.int8), np.ones(6, np.int8), "valid") >= 5):
+        return False
+    # A steady fan, static or test tone has very little envelope modulation.
+    quiet, loud = np.percentile(levels[active], (10, 90))
+    return bool(loud > quiet * 1.2)
 
 
 def discover_local_asr_model(override: str = "") -> Dict[str, Any]:
@@ -128,10 +147,10 @@ class LocalParaformerTranscriber:
         try:
             with self._lock:
                 rec = self._recognizer
-            stream = rec.create_stream()
-            stream.accept_waveform(_SAMPLE_RATE, np.asarray(pcm_f32, dtype=np.float32))
-            rec.decode_stream(stream)
-            text = (getattr(stream.result, "text", "") or "").strip()
+                stream = rec.create_stream()
+                stream.accept_waveform(_SAMPLE_RATE, np.asarray(pcm_f32, dtype=np.float32))
+                rec.decode_stream(stream)
+                text = (getattr(stream.result, "text", "") or "").strip()
             return (text, "")
         except Exception as exc:
             return ("", f"asr_decode_error:{type(exc).__name__}")
@@ -160,8 +179,13 @@ class SkydiveVoiceController:
         self._mic_device = mic_device
 
         self._lock = threading.RLock()
+        self._device_lock = threading.Lock()
+        self._decode_lock = threading.Lock()
+        self._generation = 0
+        self._decoding = False
         self._stop_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._warm_thread: Optional[threading.Thread] = None
         self._stream_active = False
         self._mic_error: str = ""
 
@@ -170,8 +194,13 @@ class SkydiveVoiceController:
         self._continuous_enabled: bool = False
         self._pre_roll: Deque[np.ndarray] = collections.deque(maxlen=4)
         self._ptt_chunks: List[np.ndarray] = []
+        self._ptt_samples = 0
         self._vad_chunks: List[np.ndarray] = []
         self._vad_has_speech: bool = False
+        self._vad_samples = 0
+        self._silence_samples = 0
+        self._voiced_samples = 0
+        self._discard_until_quiet = False
         self._vad_started_mono: float = 0.0
         self._vad_last_speech_mono: float = 0.0
         self._last_partial_mono: float = 0.0
@@ -184,70 +213,101 @@ class SkydiveVoiceController:
                 "stream_active": self._stream_active,
                 "mode": self._mode,
                 "continuous_enabled": self._continuous_enabled,
+                "decoding": self._decoding,
                 "mic_error": self._mic_error,
                 "mic_level": round(self._mic_level, 4),
                 "asr": self._transcriber.availability(),
             }
 
     def warm_asr_async(self) -> None:
-        threading.Thread(
-            target=self._transcriber.ensure_loaded,
-            daemon=True,
-            name="edca-skydive-asr-warm",
-        ).start()
+        with self._lock:
+            if self._warm_thread and self._warm_thread.is_alive():
+                return
+            self._warm_thread = threading.Thread(
+                target=self._transcriber.ensure_loaded,
+                daemon=True,
+                name="edca-skydive-asr-warm",
+            )
+            self._warm_thread.start()
+
+    def is_current(self, generation: Optional[int]) -> bool:
+        with self._lock:
+            return generation is None or generation == self._generation
+
+    def _reset_capture_locked(self) -> None:
+        self._generation += 1
+        self._decoding = False
+        self._pre_roll.clear()
+        self._ptt_chunks.clear()
+        self._ptt_samples = 0
+        self._vad_chunks.clear()
+        self._vad_has_speech = False
+        self._vad_samples = self._voiced_samples = self._silence_samples = 0
+        self._discard_until_quiet = False
+        self._last_partial_text = ""
+        self._mic_level = 0.0
+        self._mode = "continuous" if self._continuous_enabled else "idle"
+
+    def _request_close_locked(self) -> None:
+        # A stream gets its own event. A rapid second press cannot revive the old reader.
+        self._stop_ev.set()
+        self._stream_active = False
+        self._mic_level = 0.0
+
+    def cancel_pending(self) -> bool:
+        """Revoke audio without waiting for hardware. Return whether a voice UI was pending."""
+        with self._lock:
+            pending = self._mode == "ptt_holding" or self._decoding or bool(self._last_partial_text)
+            had_speech = self._vad_has_speech or self._mode == "ptt_holding" or self._discard_until_quiet
+            self._reset_capture_locked()
+            if not self._continuous_enabled:
+                self._request_close_locked()
+            elif had_speech:
+                # Do not interpret the tail of the cancelled phrase as a new command.
+                self._discard_until_quiet = True
+            return pending
 
     def start_stream(self) -> Dict[str, Any]:
-        """Start single shared audio stream (pausing legacy voice_assistant mic if active to avoid contention)."""
+        """Only a held key or explicit continuous mode may open the device."""
         with self._lock:
-            if self._stream_active and self._thread and self._thread.is_alive():
+            if self._mode == "idle":
+                return {"ok": True, "stream_active": False}
+            if not self._stop_ev.is_set() and self._thread and self._thread.is_alive():
                 return {"ok": True, "reused": True}
-            # Avoid dual microphone contention with legacy VoiceAssistantService
-            if self._shared_voice_service is not None:
-                try:
-                    if getattr(self._shared_voice_service, "_listening", False):
-                        self._shared_voice_service.stop_listening()
-                except Exception:
-                    pass
-            self._stop_ev.clear()
-            self._stream_active = True
+            self._stop_ev = threading.Event()
             self._mic_error = ""
             self._thread = threading.Thread(
                 target=self._audio_loop,
+                args=(self._stop_ev,),
                 daemon=True,
                 name="edca-skydive-mic",
             )
             self._thread.start()
-        self.warm_asr_async()
-        return {"ok": True, "stream_active": True}
+            return {"ok": True, "stream_active": self._stream_active, "starting": True}
 
     def stop_stream(self) -> None:
-        self._stop_ev.set()
         with self._lock:
-            self._stream_active = False
-            self._mode = "idle"
             self._continuous_enabled = False
-            self._vad_has_speech = False
-            self._pre_roll.clear()
-            self._ptt_chunks.clear()
-            self._vad_chunks.clear()
+            self._reset_capture_locked()
+            self._request_close_locked()
             t = self._thread
             self._thread = None
-        if t is not None and t.is_alive():
+        if t is not None and t is not threading.current_thread() and t.is_alive():
             t.join(timeout=2.0)
 
     def set_continuous(self, enabled: bool) -> Dict[str, Any]:
         with self._lock:
             self._continuous_enabled = bool(enabled)
-            self._pre_roll.clear()
-            self._vad_chunks.clear()
-            self._vad_has_speech = False
-            self._last_partial_text = ""
-            self._mode = "continuous" if enabled else "idle"
+            self._reset_capture_locked()
+            gen = self._generation
+            if not enabled:
+                self._request_close_locked()
         if enabled:
+            self.warm_asr_async()
             self.start_stream()
-            self._emit_state("continuous", "连续说话已开启（可直接讲话）")
+            self._emit_state("continuous", "连续说话已开启（可直接讲话）", gen)
         else:
-            self._emit_state("idle", "按住 F8 说话")
+            self._emit_state("idle", "按住说话键录音", gen)
         return {"ok": True, "continuous_enabled": self._continuous_enabled}
 
     # ------------------------------------------------------------------
@@ -255,42 +315,48 @@ class SkydiveVoiceController:
     # ------------------------------------------------------------------
 
     def on_ptt_press(self) -> None:
-        if not self._stream_active:
-            self.start_stream()
         with self._lock:
-            self._vad_chunks.clear()
-            self._vad_has_speech = False
+            if self._mode == "ptt_holding":
+                return
+            self._reset_capture_locked()
             self._mode = "ptt_holding"
-            self._ptt_chunks = []  # never include room audio captured before the hotkey
-            self._last_partial_text = ""
-        self._emit_state("listening", "聆听中… 松开执行")
+            gen = self._generation
+            active = self._stream_active
+        if not active:
+            self.start_stream()
+        else:
+            self._emit_state("listening", "聆听中… 松开执行", gen)
 
     def on_ptt_release(self) -> None:
-        with self._lock:
-            if self._mode != "ptt_holding":
-                return
         t_release = time.perf_counter()
-        # Immediately display visible "processing" feedback (<5ms, target <300ms!)
-        self._emit_state("processing", "处理中…")
-        feedback_ms = (time.perf_counter() - t_release) * 1000.0
-
         with self._lock:
             if self._mode != "ptt_holding":
                 return
             chunks = list(self._ptt_chunks)
-            self._ptt_chunks.clear()
-            self._mode = "continuous" if self._continuous_enabled else "idle"
+            self._reset_capture_locked()
+            gen = self._generation
+            if not self._continuous_enabled:
+                self._request_close_locked()
 
         if not chunks:
-            self._emit_state("idle", "未检测到语音")
+            self._emit_state("idle", "未检测到语音", gen)
             return
         pcm = np.concatenate(chunks, axis=0)
-        if not any(float(np.sqrt(np.mean(np.square(c)))) > 0.002 for c in chunks if c.size):
-            self._emit_state("idle", "未检测到语音")
+        if not _has_voice_activity(pcm, continuous=False):
+            self._emit_state("idle", "未检测到语音", gen)
             return
+        self._submit_final(pcm, t_release, gen)
+
+    def _submit_final(self, pcm: np.ndarray, t_release: float, gen: int) -> None:
+        with self._lock:
+            if gen != self._generation:
+                return
+            self._decoding = True
+        self._emit_state("processing", "处理中…", gen)
+        feedback_ms = (time.perf_counter() - t_release) * 1000.0
         threading.Thread(
             target=self._decode_and_dispatch,
-            args=(pcm, t_release, feedback_ms),
+            args=(pcm, t_release, feedback_ms, gen),
             daemon=True,
             name="edca-skydive-decode",
         ).start()
@@ -336,6 +402,7 @@ class SkydiveVoiceController:
         timings = {
             "release_to_feedback_ms": round(release_to_feedback_ms, 3),
             "asr_done_mono": time.perf_counter(),
+            "released_at": t_start,
         }
         if self._on_final:
             self._on_final(clean, timings)
@@ -345,27 +412,31 @@ class SkydiveVoiceController:
     # Internal audio loop & VAD
     # ------------------------------------------------------------------
 
-    def _emit_state(self, state: str, label: str) -> None:
-        if self._on_state:
+    def _emit_state(self, state: str, label: str, generation: Optional[int] = None) -> None:
+        if self._on_state and self.is_current(generation):
             try:
                 self._on_state(state, label)
             except Exception:
                 pass
 
-    def _decode_and_dispatch(self, pcm: np.ndarray, t_release: float, feedback_ms: float) -> None:
-        text, err = self._transcriber.transcribe(pcm)
+    def _decode_and_dispatch(
+        self, pcm: np.ndarray, t_release: float, feedback_ms: float, generation: int
+    ) -> None:
+        with self._decode_lock:
+            if not self.is_current(generation):
+                return
+            text, err = self._transcriber.transcribe(pcm)
         t_asr_done = time.perf_counter()
-        if err:
-            if err == "audio_too_short":
-                self._emit_state("idle", "录音过短，请重试")
-            else:
-                self._emit_state("idle", err)
-            return
-        if not text:
-            self._emit_state("idle", "未听清，请再说一次")
+        with self._lock:
+            if generation != self._generation:
+                return
+            self._decoding = False
+        if err or not text:
+            message = "录音过短，请重试" if err == "audio_too_short" else err or "未听清，请再说一次"
+            self._emit_state("idle", message, generation)
             return
         if is_stop_phrase(text):
-            if self._on_stop_detected:
+            if self._on_stop_detected and self.is_current(generation):
                 self._on_stop_detected("voice_stop", t_asr_done)
             return
         timings = {
@@ -373,115 +444,186 @@ class SkydiveVoiceController:
             "asr_ms": round((t_asr_done - t_release) * 1000.0, 3),
             "asr_done_mono": t_asr_done,
             "released_at": t_release,
+            "generation": generation,
         }
-        if self._on_final:
+        if self._on_final and self.is_current(generation):
             self._on_final(text, timings)
 
-    def _audio_loop(self) -> None:
+    def _audio_loop(self, stop: threading.Event) -> None:
+        # Never clear/reuse this event. Serializing device ownership also prevents
+        # contention between a closing read and a new, very fast hotkey press.
         try:
             import sounddevice as sd
         except Exception as exc:
-            with self._lock:
-                self._mic_error = f"音频模块不可用：{type(exc).__name__}"
-                self._stream_active = False
+            self._audio_failed(stop, f"音频模块不可用：{type(exc).__name__}")
             return
-
         backoff = 0.8
-        while not self._stop_ev.is_set():
+        while not stop.is_set():
             try:
-                with sd.InputStream(
-                    samplerate=_SAMPLE_RATE,
-                    channels=1,
-                    dtype="float32",
-                    blocksize=_CHUNK_SAMPLES,
-                    device=self._mic_device,
-                ) as stream:
-                    with self._lock:
-                        self._mic_error = ""
-                    backoff = 0.8
-                    while not self._stop_ev.is_set():
-                        data, _ = stream.read(_CHUNK_SAMPLES)
-                        chunk = np.asarray(data[:, 0], dtype=np.float32)
-                        self._process_chunk(chunk)
+                with self._device_lock:
+                    if stop.is_set():
+                        return
+                    if getattr(self._shared_voice_service, "_listening", False):
+                        self._shared_voice_service.stop_listening()
+                    if stop.is_set():
+                        return
+                    with sd.InputStream(
+                        samplerate=_SAMPLE_RATE, channels=1, dtype="float32",
+                        blocksize=_PTT_BLOCK, device=self._mic_device,
+                    ) as stream:
+                        self._read_stream(stream, stop)
+                return
             except Exception as exc:
-                if self._stop_ev.is_set():
-                    break
-                with self._lock:
-                    self._mic_error = f"麦克风异常（{type(exc).__name__}），正在重连…"
-                time.sleep(min(backoff, 6.0))
+                if stop.is_set():
+                    return
+                if not self._audio_failed(stop, f"麦克风异常（{type(exc).__name__}）", retry=True):
+                    return
+                if stop.wait(min(backoff, 6.0)):
+                    return
                 backoff *= 1.5
 
-    def _process_chunk(self, chunk: np.ndarray) -> None:
+    def _audio_failed(self, stop: threading.Event, label: str, *, retry: bool = False) -> bool:
+        with self._lock:
+            if stop.is_set() or self._stop_ev is not stop:
+                return False
+            retry = retry and self._continuous_enabled
+            self._stream_active = False
+            self._reset_capture_locked()
+            gen = self._generation
+            if not retry:
+                self._request_close_locked()
+            self._mic_error = label + ("，正在重连…" if retry else "，请检查麦克风后重试")
+        self._emit_state("idle", self._mic_error, gen)
+        return retry
+
+    def _read_stream(self, stream: Any, stop: threading.Event) -> None:
+        with self._lock:
+            if stop.is_set():
+                return
+            self._mic_error = ""
+            self._stream_active = True
+            gen = self._generation
+            holding = self._mode == "ptt_holding"
+        if holding:
+            self._emit_state("listening", "聆听中… 松开执行", gen)
+        while not stop.is_set():
+            with self._lock:
+                gen = self._generation
+                count = _PTT_BLOCK if self._mode == "ptt_holding" else _CHUNK_SAMPLES
+            data, overflow = stream.read(count)
+            if stop.is_set():
+                return
+            if overflow:
+                # A gap can turn a negated/dictated phrase into a different command.
+                with self._lock:
+                    if gen != self._generation:
+                        continue
+                    self.cancel_pending()
+                    gen = self._generation
+                    self._discard_until_quiet = self._continuous_enabled
+                self._emit_state("idle", "音频中断，本次未执行，请重试", gen)
+                continue
+            self._process_chunk(np.asarray(data[:, 0], dtype=np.float32), gen)
+
+    def _process_chunk(self, chunk: np.ndarray, generation: Optional[int] = None) -> None:
+        if not chunk.size:
+            return
+        chunk = chunk.reshape(-1)
         now_m = time.perf_counter()
-        rms = float(np.sqrt(np.mean(np.square(chunk)) + 1e-12))
+        rms = float(chunk.std())
         finalize_pcm: Optional[np.ndarray] = None
         partial_pcm: Optional[np.ndarray] = None
+        too_long = False
 
         with self._lock:
+            if not self.is_current(generation) or self._mode == "idle":
+                return
             self._mic_level = min(1.0, rms * 8.0)
-            mode = self._mode
-            if mode == "continuous":
+            if self._mode == "ptt_holding":
+                self._ptt_samples += chunk.size
+                if self._ptt_samples <= int(_MAX_UTTERANCE_SEC * _SAMPLE_RATE):
+                    self._ptt_chunks.append(chunk.copy())
+                    return
+                self.cancel_pending()
+                too_long = True
+            elif self._discard_until_quiet:
+                self._silence_samples = 0 if rms >= _VAD_SPEECH_RMS else self._silence_samples + chunk.size
+                if self._silence_samples >= int(_VAD_SILENCE_SEC * _SAMPLE_RATE):
+                    self._discard_until_quiet = False
+                    self._silence_samples = 0
+                return
+            else:
                 self._pre_roll.append(chunk.copy())
-            if mode == "ptt_holding":
-                self._ptt_chunks.append(chunk.copy())
-                return
-            if mode != "continuous":
-                return
-
-            # M2 continuous open-mic VAD with streaming partial preview
-            if rms >= _VAD_SPEECH_RMS:
+                if rms >= _VAD_SPEECH_RMS:
+                    if not self._vad_has_speech:
+                        self._vad_has_speech = True
+                        self._vad_started_mono = now_m
+                        self._vad_chunks = list(self._pre_roll)[:-1]
+                        self._voiced_samples = self._vad_samples = 0
+                        self._last_partial_mono = now_m
+                    self._voiced_samples += chunk.size
+                    self._vad_last_speech_mono = now_m
+                    self._silence_samples = 0
+                elif self._vad_has_speech:
+                    self._silence_samples += chunk.size
                 if not self._vad_has_speech:
-                    self._vad_has_speech = True
-                    self._vad_started_mono = now_m
-                    self._vad_chunks = list(self._pre_roll)[:-1]
-                    self._voiced_samples = 0
-                    self._last_partial_mono = now_m
-                self._voiced_samples += len(chunk)
-                self._vad_last_speech_mono = now_m
+                    return
                 self._vad_chunks.append(chunk.copy())
-            elif self._vad_has_speech:
-                self._vad_chunks.append(chunk.copy())
-
-            if self._vad_has_speech:
-                elapsed = now_m - self._vad_started_mono
-                silence = now_m - self._vad_last_speech_mono
-                if silence >= _VAD_SILENCE_SEC or elapsed >= _MAX_UTTERANCE_SEC:
-                    if self._voiced_samples >= int(0.18 * _SAMPLE_RATE):
-                        finalize_pcm = np.concatenate(self._vad_chunks, axis=0)
+                self._vad_samples += chunk.size
+                silence = self._silence_samples / _SAMPLE_RATE
+                voiced = self._voiced_samples >= int(0.18 * _SAMPLE_RATE)
+                if silence >= _VAD_SILENCE_SEC or now_m - self._vad_last_speech_mono >= _VAD_SILENCE_SEC:
+                    if voiced:
+                        pcm = np.concatenate(self._vad_chunks)
+                        if _has_voice_activity(pcm, continuous=True):
+                            finalize_pcm = pcm
+                            self._generation += 1
                     self._vad_chunks.clear()
+                    self._pre_roll.clear()
                     self._vad_has_speech = False
                     self._last_partial_text = ""
-                elif self._voiced_samples >= int(0.18 * _SAMPLE_RATE) and (now_m - self._last_partial_mono) >= _PARTIAL_INTERVAL_SEC and len(self._vad_chunks) >= 4:
+                elif self._vad_samples >= int(_MAX_UTTERANCE_SEC * _SAMPLE_RATE):
+                    # Never execute a truncated command, or its tail after a reset.
+                    self.cancel_pending()
+                    too_long = True
+                elif voiced and now_m - self._last_partial_mono >= _PARTIAL_INTERVAL_SEC:
                     self._last_partial_mono = now_m
-                    partial_pcm = np.concatenate(self._vad_chunks, axis=0)
+                    pcm = np.concatenate(self._vad_chunks)
+                    if _has_voice_activity(pcm, continuous=True):
+                        partial_pcm = pcm
+            gen = self._generation
+            started = self._vad_started_mono
 
-        if partial_pcm is not None:
+        if too_long:
+            self._emit_state("idle", "录音超过 14 秒，本次未执行，请分段说话", gen)
+        elif partial_pcm is not None:
             threading.Thread(
                 target=self._run_partial_preview,
-                args=(partial_pcm, self._vad_started_mono),
+                args=(partial_pcm, started, gen),
                 daemon=True,
                 name="edca-skydive-partial",
             ).start()
+        elif finalize_pcm is not None:
+            self._submit_final(finalize_pcm, now_m, gen)
 
-        if finalize_pcm is not None:
-            t_rel = time.perf_counter()
-            self._emit_state("processing", "处理中…")
-            fb_ms = (time.perf_counter() - t_rel) * 1000.0
-            threading.Thread(
-                target=self._decode_and_dispatch,
-                args=(finalize_pcm, t_rel, fb_ms),
-                daemon=True,
-                name="edca-skydive-decode",
-            ).start()
-
-    def _run_partial_preview(self, pcm: np.ndarray, started: float) -> None:
-        text, err = self._transcriber.transcribe(pcm)
+    def _run_partial_preview(self, pcm: np.ndarray, started: float, generation: int) -> None:
+        # Previews never queue up behind an in-flight decode.
+        if not self._decode_lock.acquire(blocking=False):
+            return
+        try:
+            if not self.is_current(generation):
+                return
+            text, err = self._transcriber.transcribe(pcm)
+        finally:
+            self._decode_lock.release()
         if err or not text:
             return
         with self._lock:
-            if self._mode != "continuous" or not self._vad_has_speech or self._vad_started_mono != started:
+            if (self._mode != "continuous" or not self._vad_has_speech
+                    or self._vad_started_mono != started or generation != self._generation):
                 return
             if text == self._last_partial_text:
                 return
             self._last_partial_text = text
-        self.inject_partial_preview(text)
+        if self.is_current(generation):
+            self.inject_partial_preview(text)

@@ -65,6 +65,7 @@ export function makeSky(nodes: MemoryItem[], edges: GraphEdge[]) {
   const stars: Star[] = [];
   const overlap = new Map<number, Star[]>();
   const cell = Math.max(5, Math.min(34, 345 / Math.sqrt(nodes.length || 1)));
+  const cellSq = cell * cell;
   const fused = groups.get("fused")!.length;
   const inner = fused ? Math.min(1, Math.sqrt(fused / nodes.length) + 0.128) : 0;
   let origin = -1.6;
@@ -85,15 +86,23 @@ export function makeSky(nodes: MemoryItem[], edges: GraphEdge[]) {
           Math.sqrt(inner ** 2 + (1 - inner ** 2) * u) * (0.88 + rand() * 0.18);
         const p = disk(r, origin + rand() * sweep + (1 - r) * 2.6 + (rand() - 0.5) * 0.48);
         const cx = Math.floor(p.x / cell), cy = Math.floor(p.y / cell);
-        let free = cell;
+        let freeSq = cellSq;
         for (let a = cx - 1; a <= cx + 1; a++) {
           for (let b = cy - 1; b <= cy + 1; b++) {
             const near = overlap.get(a * 1024 + b);
-            if (near) for (const n of near) free = Math.min(free, Math.hypot(n.x - p.x, n.y - p.y));
+            if (near) for (const n of near) {
+              const dx = n.x - p.x, dy = n.y - p.y;
+              freeSq = Math.min(freeSq, dx * dx + dy * dy);
+            }
           }
         }
-        const pull = neighbors.reduce((s, n) => s + Math.hypot(n.x - p.x, n.y - p.y), 0);
-        const score = free / cell - pull / (Math.max(1, neighbors.length) * 850);
+        let pull = 0;
+        for (const n of neighbors) {
+          const dx = n.x - p.x, dy = n.y - p.y;
+          pull += Math.sqrt(dx * dx + dy * dy);
+        }
+        const clearance = freeSq === cellSq ? 1 : Math.sqrt(freeSq) / cell;
+        const score = clearance - pull / (Math.max(1, neighbors.length) * 850);
         if (score > best) { best = score; pos = p; }
         if (score === 1) break;
       }
@@ -115,16 +124,19 @@ export function makeSky(nodes: MemoryItem[], edges: GraphEdge[]) {
   const sorted = [...edges].sort((a, b) => priority(b) - priority(a));
   const degree = new Map<string, number>();
   const overview: GraphEdge[] = [];
+  // Placement above uses source order. Reuse the one priority sort for every adjacency list.
+  for (const list of links.values()) list.length = 0;
   for (const e of sorted) {
+    links.get(e.source)!.push(e);
+    links.get(e.target)!.push(e);
+    if (overview.length >= 180) continue;
     const a = byId.get(e.source), b = byId.get(e.target);
     if (!a || !b || (degree.get(a.id) || 0) >= 3 || (degree.get(b.id) || 0) >= 3) continue;
     if (e.kind !== "fusion" && stars.length > 80 && Math.hypot(a.x - b.x, a.y - b.y) > 215) continue;
     overview.push(e);
     degree.set(a.id, (degree.get(a.id) || 0) + 1);
     degree.set(b.id, (degree.get(b.id) || 0) + 1);
-    if (overview.length >= 180) break;
   }
-  for (const list of links.values()) list.sort((a, b) => priority(b) - priority(a));
   return { stars, byId, overview, links };
 }
 

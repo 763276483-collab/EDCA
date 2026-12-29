@@ -44,6 +44,15 @@ impl Chord {
         bits(&self.seen)
     }
 
+    pub fn captured(&self) -> u8 {
+        bits(&self.own)
+    }
+
+    pub fn cancel(&mut self) -> bool {
+        self.spoilt |= !self.own.is_empty();
+        std::mem::take(&mut self.talking)
+    }
+
     fn gone(&mut self, now: Instant) -> Vec<GuardEv> {
         if self.own.is_empty() || self.last.is_some_and(|t| now - t < REPEATS) {
             return vec![];

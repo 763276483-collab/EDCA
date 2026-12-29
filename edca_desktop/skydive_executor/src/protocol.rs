@@ -23,6 +23,9 @@ pub struct RequestEnvelope {
     /// Unix epoch milliseconds; 0 is only allowed for ping/stop_all/shutdown.
     #[serde(default)]
     pub expires_at_ms: u64,
+    /// Native generation captured before planning; physical takeover invalidates it.
+    #[serde(default)]
+    pub expected_stop_gen: Option<u64>,
     pub command: Command,
 }
 
@@ -271,6 +274,9 @@ pub enum HostEvent {
         hotkey: String,
         ts_ms: u64,
     },
+    TalkCancelled {
+        ts_ms: u64,
+    },
     EmergencyStop {
         reason: String,
         ts_ms: u64,
@@ -416,7 +422,7 @@ impl EnvelopeGuard {
             if now_ms > req.expires_at_ms {
                 return Err("request_expired");
             }
-            if enforce_fg && req.window_hwnd != 0 && current_fg_hwnd != 0 && req.window_hwnd != current_fg_hwnd {
+            if enforce_fg && (req.window_hwnd == 0 || req.window_hwnd != current_fg_hwnd) {
                 return Err("foreground_window_changed");
             }
         }
@@ -435,6 +441,7 @@ mod tests {
             window_hwnd,
             frame_id: 1,
             expires_at_ms,
+            expected_stop_gen: None,
             command,
         }
     }
@@ -459,6 +466,9 @@ mod tests {
         // Focus mismatch
         let fg = mk_req("sess_1", "a3", 2000, 100, Command::MoveCursor { x: 10, y: 10, smooth: true, keep_position: true });
         assert_eq!(g.validate(&fg, 1000, 999, true), Err("foreground_window_changed"));
+
+        let missing = mk_req("sess_1", "a5", 2000, 100, Command::MoveCursor { x: 10, y: 10, smooth: true, keep_position: true });
+        assert_eq!(g.validate(&missing, 1000, 0, true), Err("foreground_window_changed"));
 
         // Valid
         let ok = mk_req("sess_1", "a4", 2000, 100, Command::MoveCursor { x: 10, y: 10, smooth: true, keep_position: true });

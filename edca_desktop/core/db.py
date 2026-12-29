@@ -166,6 +166,14 @@ def memory_version_sig(
 
 
 class DesktopDB:
+    # Shared by the wake deadline and the bounded recovery batch. A pending row
+    # with only unavailable modalities must not hide runnable rows behind it.
+    _ENRICHMENT_READY = """(
+        (? AND need_bge=1 AND bge_done=0)
+        OR (? AND need_uie=1 AND uie_done=0)
+        OR ((need_bge=0 OR bge_done=1) AND (need_uie=0 OR uie_done=1))
+    )"""
+
     _MEMORY_COLS_NO_VEC = (
         "memory_id, owner_id, space_id, source_message_id, source_agent, speaker, "
         "kind, modality, summary, verbatim_quote, span_start, span_end, keywords_json, "
@@ -179,6 +187,7 @@ class DesktopDB:
         self.last_migration_backup_path: Optional[str] = None
         self._lock = threading.RLock()
         self._closed = False
+        self._recovery_wake: Optional[threading.Event] = None
         self._db_instance_id = uuid.uuid4().hex
         self._memory_generation = 0
         self._space_generations: Dict[str, int] = {}
@@ -206,6 +215,16 @@ class DesktopDB:
 
     def is_closed(self) -> bool:
         return bool(self._closed)
+
+    def set_recovery_wake(self, event: Optional[threading.Event]) -> None:
+        """Only the live host DB has an automatic recovery worker."""
+        with self._lock:
+            self._recovery_wake = event
+
+    def _notify_recovery(self) -> None:
+        event = self._recovery_wake
+        if event is not None:
+            event.set()
 
     def is_in_transaction(self, *, deadline: Optional[float] = None) -> bool:
         with _acquire_lock_budget(self._lock, deadline):
@@ -2281,6 +2300,8 @@ class DesktopDB:
                     self.conn.commit()
                     started_tx = False
                     self._note_non_memory_commit(tc_before)
+                if task_spec is not None and ext_req:
+                    self._notify_recovery()
                 row = self.conn.execute("SELECT * FROM messages WHERE message_id = ?", (mid,)).fetchone()
                 return (_row_to_msg(row), True, None)
             except Exception:
@@ -3160,6 +3181,9 @@ class DesktopDB:
                 params.append(json.dumps(vector))
                 sets.append("vector_model = ?")
                 params.append(vector_model)
+            elif summary is not None and red_sum != existing["summary"]:
+                # Never reuse the previous summary's embedding during a cold start.
+                sets.extend(["vector_json = NULL", "vector_model = NULL"])
             if not sets:
                 return existing
             params.append(memory_id)
@@ -3704,6 +3728,8 @@ class DesktopDB:
 
                 self.conn.commit()
                 started_tx = False
+                if outcome in ("retried", "partial_retry", "partial_deferred", "deferred_not_ready"):
+                    self._notify_recovery()
                 if wrote_any:
                     self.mark_memories_dirty((str(row["space_id"]),), tc_before=tc_before, memory_ids=(memory_id,))
                 else:
@@ -3936,6 +3962,7 @@ class DesktopDB:
             if cur.rowcount == 1:
                 self.conn.commit()
                 self._note_non_memory_commit(tc_before)
+                self._notify_recovery()
                 return self.get_extraction_task(message_id)
             self.conn.rollback()
             return None
@@ -3975,6 +4002,7 @@ class DesktopDB:
             )
             self.conn.commit()
             self._note_non_memory_commit(tc_before)
+            self._notify_recovery()
             return "retry_wait"
 
     def mark_extraction_task_skipped(
@@ -4041,6 +4069,49 @@ class DesktopDB:
                     (now_s, now_s, int(limit)),
                 ).fetchall()
             return [str(r[0]) for r in rows]
+
+    def next_recovery_delays(
+        self, *, bge_ready: bool, uie_ready: bool
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """Read the two earliest runnable deadlines in one snapshot, without loading task rows.
+
+        None indicates no runnable tasks. The queues use canonical ISO timestamps
+        with a fixed offset and precision per table, so MIN preserves deadline order.
+        Expired final leases require cleanup even if a model is unavailable.
+        """
+        with self._lock:
+            if self._closed:
+                return None, None
+            if self.conn.in_transaction:
+                # Never recover another caller's uncommitted batch. If it commits outside
+                # this class there may be no second notification, so recheck shortly.
+                return 0.25, 0.25
+            ext, enr = self.conn.execute(
+                f"""
+                SELECT
+                  (SELECT MIN(COALESCE(CASE WHEN status='leased' THEN lease_until ELSE next_retry_at END, ''))
+                   FROM extraction_tasks
+                   WHERE status IN ('pending','retry_wait','leased')
+                     AND ((extract_required=1 AND attempt_count<max_attempts)
+                          OR (status='leased' AND attempt_count>=max_attempts))),
+                  (SELECT MIN(COALESCE(CASE WHEN status='leased' THEN lease_until ELSE next_retry_at END, ''))
+                   FROM enrichment_tasks
+                   WHERE status IN ('pending','retry_wait','leased')
+                     AND ((status='leased' AND attempt_count>=max_attempts)
+                          OR (attempt_count<max_attempts AND {self._ENRICHMENT_READY})))
+                """, (int(bge_ready), int(uie_ready))
+            ).fetchone()
+        now = datetime.now(TZ8)
+
+        def seconds(target: Optional[str]) -> Optional[float]:
+            if not target:
+                return None if target is None else 0.0
+            try:
+                return max(0.0, (datetime.fromisoformat(target) - now).total_seconds())
+            except (ValueError, TypeError):
+                return 0.0
+
+        return seconds(ext), seconds(enr)
 
     def next_extraction_wake_seconds(self, default_idle: float = 2.0, max_sleep: float = 5.0) -> float:
         """Return seconds until the next due retry/lease expiry (including final-attempt expired leases)."""
@@ -4204,7 +4275,10 @@ class DesktopDB:
                 "reason_counts": reason_counts,
             }
 
-    def list_recoverable_enrichment_tasks(self, limit: int = 32, *, include_future_backoff: bool = False) -> List[str]:
+    def list_recoverable_enrichment_tasks(
+        self, limit: int = 32, *, include_future_backoff: bool = False,
+        prefer_ready: Tuple[bool, bool] = (True, True),
+    ) -> List[str]:
         with self._lock:
             if self._closed:
                 return []
@@ -4223,8 +4297,8 @@ class DesktopDB:
                     "WHERE attempt_count < max_attempts "
                     "AND ((status IN ('pending', 'retry_wait') AND (next_retry_at IS NULL OR next_retry_at <= ?)) "
                     "     OR (status = 'leased' AND (lease_until IS NULL OR lease_until <= ?))) "
-                    "ORDER BY created_at ASC LIMIT ?",
-                    (now_ms, now_ms, int(limit)),
+                    f"ORDER BY {self._ENRICHMENT_READY} DESC, created_at ASC LIMIT ?",
+                    (now_ms, now_ms, *prefer_ready, int(limit)),
                 ).fetchall()
             return [str(r[0]) for r in rows]
 
@@ -4475,6 +4549,7 @@ class DesktopDB:
                 self.conn.commit()
                 started_tx = False
                 self._note_non_memory_commit(tc_l)
+                self._notify_recovery()
 
                 quote_text = str(mem_row["verbatim_quote"] or "")
                 summary_text = str(mem_row["summary"] or "")
@@ -4533,6 +4608,8 @@ class DesktopDB:
                 )
                 self.conn.commit()
                 self._note_non_memory_commit(tc_before)
+                if cur.rowcount:
+                    self._notify_recovery()
                 return int(cur.rowcount or 0) > 0
             except Exception:
                 if self.conn.in_transaction:
@@ -4569,6 +4646,8 @@ class DesktopDB:
                 )
                 self.conn.commit()
                 self._note_non_memory_commit(tc_before)
+                if cur.rowcount:
+                    self._notify_recovery()
                 return int(cur.rowcount or 0) > 0
             except Exception:
                 if self.conn.in_transaction:
@@ -5841,6 +5920,8 @@ class DesktopDB:
                         enrichment_task_created = True
                     self.conn.commit()
                     started_tx = False
+                    if enrichment_task_created:
+                        self._notify_recovery()
                     dirty_ids = [mid, *conflict_ids_out]
                     self.mark_memories_dirty((space_id,), tc_before=tc_before, memory_ids=dirty_ids)
                     return {

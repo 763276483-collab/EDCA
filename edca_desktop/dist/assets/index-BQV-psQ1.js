@@ -1,1 +1,0 @@
-import{i as o,g as t,j as i}from"./x-DTqvi7Rl.js";import n from"./ToolsPage-DvxuoI9Z.js";import"./paperclip-DBVQiJP-.js";import"./square-BqgMjK65.js";import"./refresh-cw-TnQbWyyt.js";o().then(()=>t(document.getElementById("root")).render(i.jsx(n,{onBack:()=>window.location.assign("/#tools")})));

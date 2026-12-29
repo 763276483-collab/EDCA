@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import threading
 import time
+from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -40,12 +42,41 @@ from .skydive_router import (
     ParsedCommand,
     compute_corrected_utterance,
     extract_partial_target_hint,
+    is_confirm_phrase,
     is_stop_phrase,
     is_turnaround_phrase,
     match_controls,
     parse_voice_command,
 )
 from .skydive_voice import SkydiveVoiceController
+
+
+@dataclass
+class _Turn:
+    generation: int
+    session_id: str
+    native_generation: Optional[int] = None
+
+
+class _Cancelled(Exception):
+    """The user took over or a new command superseded this worker."""
+
+
+_MUTATIONS = frozenset({
+    "focus_window", "move_cursor", "click_at", "scroll_steps", "press_shortcut",
+    "type_unicode", "replace_last_utterance", "capture_region",
+})
+
+
+def _window_identity(obs: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: deepcopy(obs.get(k)) for k in ("hwnd", "pid", "app_name", "window_class", "window_rect")}
+
+
+def _same_control(obs: Dict[str, Any], original: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    fields = ("control_id", "hwnd", "name", "role", "class_name", "rect")
+    matches = [ctrl for ctrl in obs.get("controls", []) if ctrl.get("is_enabled", True)
+               and all(ctrl.get(k) == original.get(k) for k in fields)]
+    return matches[0] if len(matches) == 1 else None
 
 
 @dataclass
@@ -76,6 +107,9 @@ class SkydiveSessionService:
         on_config_patch: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self._lock = threading.RLock()
+        # Device transitions can synchronously publish a ball update. Keep them
+        # serialized with shutdown without holding the main turn/stop lock.
+        self._voice_mode_lock = threading.RLock()
         self._sim_mode = bool(sim_mode)
         self._on_ui_event = on_ui_event
         self._on_config_patch = on_config_patch
@@ -100,9 +134,10 @@ class SkydiveSessionService:
         self._session_id: str = ""
         self._stop_event = threading.Event()
         self._stop_gen: int = 0
-        self._busy_turn = None
+        self._busy_turn: Optional[_Turn] = None
+        self._turn: ContextVar[Optional[_Turn]] = ContextVar("skydive_turn", default=None)
         self._model_dispatch = threading.Lock()
-        self._in_flight = 0
+        self._mic_enabled = False
         self._last_manual_input = 0.0
         self._stopped_reason: str = ""
         self._hotkey_conflict: bool = False
@@ -124,6 +159,7 @@ class SkydiveSessionService:
         self._last_written_span: Optional[WrittenSpan] = None
         self._disambiguation_candidates: List[Dict[str, Any]] = []
         self._disambiguation_pending_cmd: Optional[ParsedCommand] = None
+        self._candidate_window: Optional[Dict[str, Any]] = None
         self._active_card: Optional[Dict[str, Any]] = None
         self._partial_preview_text: str = ""
         self._last_transcript: str = ""
@@ -158,6 +194,8 @@ class SkydiveSessionService:
         start_mic: bool = True,
         bar_layout: Optional[Dict[str, int]] = None,
     ) -> Dict[str, Any]:
+        if self._active:
+            self.close()
         ok_arb, err_arb = GLOBAL_BACKEND_ARBITRATOR.acquire("skydive_voice")
         if not ok_arb:
             return {"ok": False, "error": err_arb}
@@ -174,6 +212,9 @@ class SkydiveSessionService:
             if isinstance(bar_layout, dict):
                 self._bar_layout = dict(bar_layout)
             self._session_id = anon_id("sky")
+            self._stop_gen += 1
+            self._busy_turn = None
+            self._mic_enabled = False
             self._last_manual_input = time.perf_counter()
             self._stop_event.clear()
             self._stopped_reason = ""
@@ -189,18 +230,9 @@ class SkydiveSessionService:
             GLOBAL_BACKEND_ARBITRATOR.release("skydive_voice")
             return {"ok": False, "error": started.get("error", "executor_start_failed")}
 
-        bind_resp = self._client.send_command(
-            self._session_id,
-            {
-                "type": "session_bind",
-                "allowed_hwnds": self._allowed_hwnds,
-                "allowed_apps": self._allowed_apps,
-                "ptt_hotkey": self._ptt_hotkey,
-                "stop_hotkey": self._stop_hotkey,
-                "continuous_watch": self._continuous_watch,
-            },
-            ttl_ms=8000,
-        )
+        asr_info = self._voice.status().get("asr", {})
+        enable_mic = bool(start_mic and not self._sim_mode and asr_info.get("available"))
+        bind_resp = self._bind_executor(self._allowed_apps, self._continuous_watch, enable_ptt=enable_mic)
         if not bind_resp.get("ok"):
             self._client.close()
             GLOBAL_BACKEND_ARBITRATOR.release("skydive_voice")
@@ -209,12 +241,14 @@ class SkydiveSessionService:
         bind_data = bind_resp.get("data") or {}
         with self._lock:
             self._active = True
-            self._hotkey_conflict = bool(bind_data.get("hotkey_conflict", False))
+            self._mic_enabled = enable_mic
+            self._hotkey_conflict = enable_mic and bool(bind_data.get("hotkey_conflict", False))
 
         # Check ASR availability explicitly and inform user clearly if missing
-        asr_info = self._voice.status().get("asr", {})
         if not asr_info.get("available"):
             idle_label = str(asr_info.get("reason") or "缺少本机语音模型，仅支持文字指令")
+        elif not self._mic_enabled:
+            idle_label = "Skydive · 仅文字指令，麦克风关闭"
         elif self._hotkey_conflict:
             idle_label = f"热键 {self._ptt_hotkey} 冲突，请在设置中更换"
         elif self._continuous_watch:
@@ -226,18 +260,17 @@ class SkydiveSessionService:
 
         self._update_ball(
             visible=True,
-            state="continuous" if self._continuous_voice else "idle",
+            state="continuous" if self._continuous_voice and self._mic_enabled else "idle",
             transcript="",
             action_label=idle_label,
-            compact_idle=not self._hotkey_conflict and not self._continuous_watch and not self._continuous_voice and bool(asr_info.get("available")),
+            compact_idle=not self._hotkey_conflict and not self._continuous_watch and not self._continuous_voice and self._mic_enabled,
         )
 
-        if start_mic and not self._sim_mode:
+        if self._mic_enabled:
             if self._continuous_voice:
-                self._voice.set_continuous(True)
+                self._change_continuous_voice(True)
             else:
-                self._voice.set_continuous(False)
-                self._voice.start_stream()
+                self._voice.warm_asr_async()
 
         if self._continuous_watch:
             self._start_continuous_watch_loop()
@@ -259,18 +292,25 @@ class SkydiveSessionService:
             self._stop_gen += 1
             self._stopped_reason = reason
             self._last_manual_input = time.perf_counter()
+            had_worker = self._busy_turn is not None
             self._busy_turn = None
             self._no_dispatch_until_new_turn = True
             self._disambiguation_candidates = []
             self._disambiguation_pending_cmd = None
+            self._candidate_window = None
+            self._partial_preview_text = ""
+            self._last_written_span = None
+            self._last_observation = None
+            self._last_action_label = "已交还控制" if reason.startswith("user_takeover_") else "已停止"
+            if self._active_card and (self._active_card.get("confirm_action_id") or self._active_card.get("streaming")):
+                self._active_card = None
             sid = self._session_id
-        self.policy.cancel_all_pending(reason=reason)
-        try:
-            self._model_client.interrupt_active_turn()
-        except Exception:
-            pass
+            self.policy.cancel_all_pending(reason=reason)
+            self._voice.cancel_pending()
         if self._client.running:
             self._client.send_command(sid, {"type": "stop_all", "reason": reason}, ttl_ms=2000)
+        if had_worker:
+            self._interrupt_model()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.policy.latency.record("stop_to_halt_ms", elapsed_ms)
         self.policy.audit(sid or "none", "emergency_stop", elapsed_ms=elapsed_ms, error_code=reason, result="stopped")
@@ -278,14 +318,21 @@ class SkydiveSessionService:
         return {"ok": True, "stopped": True, "reason": reason, "stop_elapsed_ms": round(elapsed_ms, 3)}
 
     def close(self) -> None:
-        self._stop_continuous_watch_loop()
-        if self._active:
+        with self._lock:
+            was_active = self._active
+            self._active = False
+            self._mic_enabled = False
+            self._continuous_voice = False
+            self._hotkey_conflict = False
+        if was_active:
             try:
                 self.stop_session(reason="session_closed")
             except Exception:
                 pass
+        self._stop_continuous_watch_loop()
         try:
-            self._voice.stop_stream()
+            with self._voice_mode_lock:
+                self._voice.stop_stream()
         except Exception:
             pass
         if self._client.running:
@@ -300,6 +347,7 @@ class SkydiveSessionService:
             self._last_observation = None
             self._last_written_span = None
             self._active_card = None
+            self._bar_visible = False
             self._disambiguation_candidates = []
             self._disambiguation_pending_cmd = None
         GLOBAL_BACKEND_ARBITRATOR.release("skydive_voice")
@@ -314,8 +362,13 @@ class SkydiveSessionService:
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
+            voice = self._voice.status()
+            active = self._active and self._client.running
+            mic_enabled = self._mic_enabled and active
             return {
-                "active": self._active,
+                "active": active,
+                "mic_enabled": mic_enabled,
+                "busy": self._busy_turn is not None,
                 "session_id": self._session_id,
                 "executor_running": self._client.running,
                 "executor_binary_available": find_executor_binary() is not None,
@@ -323,7 +376,9 @@ class SkydiveSessionService:
                 "ptt_hotkey": self._ptt_hotkey,
                 "stop_hotkey": self._stop_hotkey,
                 "hotkey_conflict": self._hotkey_conflict,
-                "continuous_voice": self._continuous_voice,
+                # Session mode is distinct from the saved preference and from
+                # stream_active (which can be false during device reconnect).
+                "continuous_voice": mic_enabled and bool(voice.get("continuous_enabled", self._continuous_voice)),
                 "external_vision_enabled": self._external_vision_enabled,
                 "continuous_watch": self._continuous_watch,
                 "allowed_apps": list(self._allowed_apps),
@@ -338,7 +393,7 @@ class SkydiveSessionService:
                 "disambiguation_count": len(self._disambiguation_candidates),
                 "pending_confirmations": self.policy.get_pending_cards(),
                 "active_card": dict(self._active_card) if self._active_card else None,
-                "voice": self._voice.status(),
+                "voice": voice,
                 "model": self._model_client.public_summary(),
                 "metrics": self.policy.latency.summary(),
                 "recent_traces": self.policy.recent_traces(15),
@@ -346,15 +401,35 @@ class SkydiveSessionService:
                 "arbitrator_owner": GLOBAL_BACKEND_ARBITRATOR.current_owner(),
             }
 
+    def _bind_executor(self, apps: List[str], watch: bool, *, enable_ptt: Optional[bool] = None) -> Dict[str, Any]:
+        # An omitted key defaults to F8. An explicit empty key produces no Hold
+        # in the Rust hook, leaving the emergency shortcut and takeover intact.
+        if enable_ptt is None:
+            enable_ptt = self._mic_enabled
+        return self._client.send_command(self._session_id, {
+            "type": "session_bind", "allowed_hwnds": self._allowed_hwnds, "allowed_apps": list(apps),
+            "ptt_hotkey": self._ptt_hotkey if enable_ptt else "",
+            "stop_hotkey": self._stop_hotkey, "continuous_watch": watch,
+        }, ttl_ms=8000)
+
     def authorize_app(self, app_name: str) -> Dict[str, Any]:
         """Explicitly authorize a non-forbidden desktop app in the active session scope."""
         low = (app_name or "").strip().lower()
         if not low or is_forbidden_app(low):
             return {"ok": False, "error": "forbidden_or_invalid_app"}
         with self._lock:
-            if low not in self._allowed_apps:
-                self._allowed_apps.append(low)
             apps = list(self._allowed_apps)
+            if low not in apps:
+                apps.append(low)
+            sid = self._session_id
+        if self._active:
+            bound = self._bind_executor(apps, self._continuous_watch)
+            if not bound.get("ok"):
+                return {"ok": False, "error": bound.get("error_code") or "session_bind_failed"}
+        with self._lock:
+            if sid != self._session_id:
+                return {"ok": False, "error": "session_changed"}
+            self._allowed_apps = apps
             self.policy.set_scope(allowed_apps=apps, allowed_hwnds=self._allowed_hwnds)
             self._last_diagnosis = None
         if self._on_config_patch is not None:
@@ -367,29 +442,24 @@ class SkydiveSessionService:
         return {"ok": True, "app_name": low, "allowed_apps": apps}
 
     def set_continuous_watch(self, enabled: bool) -> Dict[str, Any]:
+        if self._active and bool(enabled) != self._continuous_watch:
+            self.stop_session(reason="watch_mode_changed")
+            bound = self._bind_executor(self._allowed_apps, bool(enabled))
+            if not bound.get("ok"):
+                return {"ok": False, "error": bound.get("error_code") or "session_bind_failed"}
         with self._lock:
             self._continuous_watch = bool(enabled)
             self._last_diagnosis = None
         if not enabled:
             self._stop_continuous_watch_loop()
+        elif self._active and not self._watch_thread:
+            self._start_continuous_watch_loop()
         if self._on_config_patch is not None:
             try:
                 self._on_config_patch({"desktop_assistant_continuous_watch": bool(enabled)})
             except Exception:
                 pass
         if self._active and self._client.running:
-            self._client.send_command(
-                self._session_id,
-                {
-                    "type": "session_bind",
-                    "allowed_hwnds": self._allowed_hwnds,
-                    "allowed_apps": self._allowed_apps,
-                    "ptt_hotkey": self._ptt_hotkey,
-                    "stop_hotkey": self._stop_hotkey,
-                    "continuous_watch": self._continuous_watch,
-                },
-                ttl_ms=5000,
-            )
             self._update_ball(
                 visible=True,
                 state="idle",
@@ -411,13 +481,14 @@ class SkydiveSessionService:
         if not self._active or not self._client.running:
             return {"ok": False, "error": "skydive_session_not_active"}
         layout = self._bar_layout or {}
+        talk_hint = f" · {self._ptt_hotkey} 说话" if self._mic_enabled and not self._hotkey_conflict else ""
         resp = self._client.send_command(
             self._session_id,
             {
                 "type": "overlay_input_bar",
                 "visible": True,
                 "focus": bool(focus),
-                "placeholder": f"输入指令或提问（Enter 发送 · Shift+Enter 换行 · {self._ptt_hotkey} 说话）",
+                "placeholder": f"输入指令或提问（Enter 发送 · Shift+Enter 换行{talk_hint}）",
                 "saved_x": layout.get("x"),
                 "saved_y": layout.get("y"),
                 "saved_width": layout.get("width"),
@@ -449,6 +520,11 @@ class SkydiveSessionService:
     # M2 Streaming Partial Preview & M1/M2 Final Command Execution
     # ------------------------------------------------------------------
 
+    def _can_preview_voice(self) -> bool:
+        # Do not replace a pending decision with a transient ASR status.
+        return (self._active and self._client.running and self._busy_turn is None
+                and not self._disambiguation_candidates and not self.policy.get_pending_cards())
+
     def handle_partial_transcript(self, partial_text: str) -> Dict[str, Any]:
         """Streaming ASR intermediate text: live captions + safe pre-positioning ONLY (NEVER click/type/submit!)."""
         clean = (partial_text or "").strip()
@@ -457,8 +533,9 @@ class SkydiveSessionService:
         if is_stop_phrase(clean) or is_turnaround_phrase(clean):
             return self.stop_session(reason="voice_partial_stop")
         with self._lock:
-            if self._busy_turn is not None:
+            if not self._can_preview_voice():
                 return {"ok": True, "preview_only": True, "prepositioned": False, "typed": False}
+            sid, last_input = self._session_id, self._last_manual_input
             self._partial_preview_text = clean
         prepositioned = False
         if self._active and self._client.running:
@@ -484,10 +561,15 @@ class SkydiveSessionService:
                     )
                     ctrl = m.get("matched")
                     if ctrl and not ctrl.get("is_password") and not ctrl.get("is_sensitive"):
+                        # UIA can finish after takeover, stop, or a newer partial.
+                        with self._lock:
+                            if (not self._can_preview_voice() or self._session_id != sid
+                                    or self._last_manual_input != last_input or self._partial_preview_text != clean):
+                                return {"ok": True, "preview_only": True, "prepositioned": False, "typed": False}
                         r = ctrl["rect"]
                         cx, cy = (r["left"] + r["right"]) // 2, (r["top"] + r["bottom"]) // 2
                         self._client.send_command(
-                            self._session_id,
+                            sid,
                             {
                                 "type": "overlay_annotate",
                                 "annotations": [
@@ -509,117 +591,101 @@ class SkydiveSessionService:
         allow_auto_clear_stop: bool = True,
         source: str = "voice",
         target_hwnd: int = 0,
+        voice_generation: Optional[int] = None,
     ) -> Dict[str, Any]:
-        with self._lock:
-            self._in_flight += 1
-        try:
-            return self._dispatch_command(utterance, t_release_mono, asr_done_mono,
-                allow_auto_clear_stop, source, target_hwnd)
-        finally:
-            with self._lock:
-                self._in_flight -= 1
-
-    def _dispatch_command(self, utterance, t_release_mono, asr_done_mono,
-                          allow_auto_clear_stop, source, target_hwnd):
-        """Unified command pipeline shared identically by voice and keyboard input."""
+        """Admit a command once, before changing any feedback or pending action."""
         t_entry = time.perf_counter()
-        trace = TurnTrace(trace_id=anon_id("trc"), source=source or "voice")
-        if not self._active or not self._client.running:
-            diag = diagnose_skydive_error("skydive_session_not_active")
-            trace.blocked_reason = "skydive_session_not_active"
-            trace.result = "blocked"
-            self.policy.record_trace(trace)
-            return {"ok": False, "error": "skydive_session_not_active", "trace_id": trace.trace_id, "diagnosis": diag}
-
-        # A stray fragment on an open microphone must not cancel an in-flight
-        # action. Do not queue it either. Explicit actions and stop still preempt.
+        trace = TurnTrace(trace_id=anon_id("trc"), source=source if source in ("voice", "keyboard", "api") else "api")
         with self._lock:
-            if source == "voice" and self._continuous_voice and self._busy_turn is not None:
-                incoming = parse_voice_command(utterance, has_candidates=bool(self._disambiguation_candidates),
-                    has_pending_confirm=bool(self.policy.get_pending_cards()))
-                if incoming.kind in ("chat", "question") and not is_turnaround_phrase(utterance):
-                    trace.action_category = incoming.kind
+            if not self._active or not self._client.running:
+                trace.blocked_reason = "skydive_session_not_active"
+                trace.result = "blocked"
+                self.policy.record_trace(trace)
+                return {"ok": False, "error": trace.blocked_reason, "trace_id": trace.trace_id,
+                        "diagnosis": diagnose_skydive_error(trace.blocked_reason)}
+            if (t_release_mono is not None and t_release_mono < self._last_manual_input
+                    or voice_generation is not None and not self._voice.is_current(voice_generation)):
+                return self._cancelled(trace, "input_during_asr" if source == "voice" else "superseded")
+            if not utterance.strip():
+                return {"ok": True, "no_input": True, "status": "ignored_empty"}
+            has_pending = bool(self.policy.get_pending_cards())
+            has_candidates = bool(self._disambiguation_candidates)
+            # Recognize choices even when cancelled so "点2" can never become a fresh click.
+            parsed = parse_voice_command(utterance, has_candidates=True, has_pending_confirm=has_pending)
+            trace.stage_timings_ms["route_ms"] = (time.perf_counter() - t_entry) * 1000.0
+            trace.action_category = parsed.kind
+            if parsed.kind == "stop":
+                turn = None
+            else:
+                if has_pending and is_confirm_phrase(utterance):
+                    return {"ok": True, "no_input": True, "status": "pending_confirm", "requires_local_confirm": True}
+                if parsed.kind == "select_candidate" and not has_candidates:
+                    return {"ok": False, "no_input": True, "error": "invalid_candidate_index"}
+                if (source == "voice" and self._continuous_voice and
+                        (self._busy_turn is not None or has_candidates or has_pending) and
+                        parsed.kind in ("chat", "question") and not is_turnaround_phrase(utterance)):
                     trace.result = "ignored_while_busy"
                     self.policy.record_trace(trace)
                     return {"ok": True, "no_input": True, "status": trace.result, "trace_id": trace.trace_id}
+                if not allow_auto_clear_stop and self._no_dispatch_until_new_turn:
+                    trace.blocked_reason = "stopped_no_auto_resume"
+                    trace.result = "blocked"
+                    self.policy.record_trace(trace)
+                    return {"ok": False, "error": trace.blocked_reason, "trace_id": trace.trace_id}
+                if source != "voice":
+                    self._voice.cancel_pending()
+                self._last_manual_input = t_entry
+                self._stop_gen += 1
+                self._stop_event.clear()
+                self._no_dispatch_until_new_turn = False
+                self._stopped_reason = ""
+                self._partial_preview_text = ""
+                self._last_transcript = utterance
+                self._last_diagnosis = None
+                superseded = self._busy_turn is not None
+                turn = _Turn(self._stop_gen, self._session_id)
+                self._busy_turn = turn
+                if parsed.kind != "select_candidate":
+                    self._forget_candidates()
+                if has_pending:
+                    self.policy.cancel_all_pending(reason="superseded")
+                    self._active_card = None
 
-        # Record release -> visible feedback latency (<300ms SLA)
-        self._update_ball(
-            visible=True,
-            state="processing",
-            transcript=utterance[:48],
-            action_label="处理中…",
-            compact_idle=False,
-        )
-        t_feedback = time.perf_counter()
-        if t_release_mono is not None:
-            self.policy.latency.record("release_to_feedback_ms", (t_feedback - t_release_mono) * 1000.0)
-        else:
-            self.policy.latency.record("release_to_feedback_ms", (t_feedback - t_entry) * 1000.0)
-
-        with self._lock:
-            self._partial_preview_text = ""
-            self._last_transcript = utterance
-            self._last_diagnosis = None
-            has_cand = bool(self._disambiguation_candidates)
-            has_pending = bool(self.policy.get_pending_cards())
-
-        t_route0 = time.perf_counter()
-        parsed = parse_voice_command(
-            utterance,
-            has_candidates=has_cand,
-            has_pending_confirm=has_pending,
-        )
-        trace.stage_timings_ms["route_ms"] = (time.perf_counter() - t_route0) * 1000.0
-        trace.action_category = parsed.kind
-
-        # Priority 0: Stop NEVER clears stop flag; immediately halts everything!
-        if parsed.kind == "stop":
+        if turn is None:
             res = self.stop_session(reason="voice_stop")
             trace.result = "stopped"
             trace.stage_timings_ms["total_ms"] = (time.perf_counter() - t_entry) * 1000.0
             self.policy.record_trace(trace)
-            res["trace_id"] = trace.trace_id
-            return res
+            return {**res, "trace_id": trace.trace_id}
 
-        if parsed.kind == "refuse":
-            self.policy.cancel_all_pending(reason="voice_refused")
-            self._clear_overlay(keep_pinned=True)
-            self._update_ball(visible=True, state="idle", transcript="", action_label="已取消", compact_idle=True)
-            trace.result = "cancelled"
-            self.policy.record_trace(trace)
-            return {"ok": True, "kind": "refuse", "cancelled": True, "trace_id": trace.trace_id}
-
-        if parsed.kind == "finished":
-            self._clear_overlay(keep_pinned=True)
-            self._update_ball(visible=True, state="idle", transcript="", action_label="已待命", compact_idle=True)
-            trace.result = "finished"
-            self.policy.record_trace(trace)
-            return {"ok": True, "kind": "finished", "trace_id": trace.trace_id}
-
-        # A fresh explicit user utterance starts a new turn (unless explicitly disallowed for stop-guard tests)
-        with self._lock:
-            if source == "voice" and t_release_mono is not None and t_release_mono < self._last_manual_input:
-                trace.result = "cancelled"
-                trace.blocked_reason = "input_during_asr"
-                self.policy.record_trace(trace)
-                return {"ok": False, "error": "aborted", "discarded_stale": True}
-            if not allow_auto_clear_stop and self._no_dispatch_until_new_turn:
-                trace.blocked_reason = "stopped_no_auto_resume"
-                trace.result = "blocked"
-                self.policy.record_trace(trace)
-                return {"ok": False, "error": "stopped_no_auto_resume", "trace_id": trace.trace_id}
-            # Interrupt any lingering previous model turn so late results are discarded!
-            self._stop_gen += 1
-            self._stop_event.clear()
-            self._no_dispatch_until_new_turn = False
-            turn_gen = self._stop_gen
-            self._stopped_reason = ""
-            self._busy_turn = None
+        token = self._turn.set(turn)
         try:
-            self._model_client.interrupt_active_turn()
-        except Exception:
-            pass
+            if superseded:
+                self._interrupt_model()
+            if has_pending or (has_candidates and parsed.kind != "select_candidate"):
+                self._clear_overlay(keep_pinned=not has_pending)
+            if parsed.kind in ("refuse", "finished"):
+                self._clear_overlay(keep_pinned=True)
+                label = "已取消" if parsed.kind == "refuse" else "已待命"
+                self._update_ball(visible=True, state="idle", transcript="", action_label=label, compact_idle=True)
+                trace.result = "cancelled" if parsed.kind == "refuse" else "finished"
+                self.policy.record_trace(trace)
+                return {"ok": True, "kind": parsed.kind, trace.result: True, "trace_id": trace.trace_id}
+
+            self._update_ball(visible=True, state="processing", transcript=utterance[:48],
+                              action_label="处理中…", compact_idle=False)
+            self.policy.latency.record("release_to_feedback_ms", max(0.0, time.perf_counter() -
+                                       (t_release_mono or t_entry)) * 1000.0)
+            return self._dispatch_command(parsed, turn.generation, trace, t_entry, asr_done_mono, source, target_hwnd)
+        except _Cancelled:
+            return self._cancelled(trace, self._stopped_reason or "superseded")
+        finally:
+            self._turn.reset(token)
+            with self._lock:
+                if self._busy_turn is turn:
+                    self._busy_turn = None
+
+    def _dispatch_command(self, parsed, turn_gen, trace, t_entry, asr_done_mono, source, target_hwnd):
 
         # If command came from the floating input bar and will interact with the desktop,
         # restore and verify the original target window focus BEFORE observing/executing!
@@ -628,10 +694,17 @@ class SkydiveSessionService:
             "type_text", "scroll", "shortcut", "replace_last", "risky_action", "nl_action",
         )
         if target_hwnd and needs_desktop_focus and not self._sim_mode:
-            foc = self._client.send_command(self._session_id, {"type": "focus_window", "hwnd": int(target_hwnd)}, ttl_ms=3000)
+            target, err = self._observe(hwnd=target_hwnd)
+            allowed, reason = self.policy.check_window_allowed(target) if target else (False, err)
+            if not allowed or target.get("hwnd") != target_hwnd:
+                return self._finish_turn_with_error(trace, parsed, reason if not allowed else "target_changed", t_entry)
+            foc = self._send_command(self._session_id, {"type": "focus_window", "hwnd": int(target_hwnd)}, ttl_ms=3000)
             if not foc.get("ok"):
                 err_code = str(foc.get("error_code") or "focus_restore_failed")
                 return self._finish_turn_with_error(trace, parsed, err_code, t_entry)
+            current, err = self._observe()
+            if not current or _window_identity(current) != _window_identity(target):
+                return self._finish_turn_with_error(trace, parsed, err if not current else "foreground_window_changed", t_entry)
 
         t_asr_ref = asr_done_mono if asr_done_mono is not None else t_entry
 
@@ -654,25 +727,18 @@ class SkydiveSessionService:
         elif parsed.kind == "click":
             res = self._exec_click(parsed, turn_gen, trace=trace, t_speech_end=t_asr_ref, target_hwnd=target_hwnd)
         else:
-            with self._lock:
-                if self._stop_gen != turn_gen:
-                    return {"ok": False, "error": "aborted", "discarded_stale": True}
-                self._busy_turn = turn_gen
-            try:
-                # One bridge owns one stream. A cancelled reader must finish before reuse.
-                with self._model_dispatch:
-                    if self._is_stopped(turn_gen):
-                        res = {"ok": False, "error": "aborted"}
-                    elif parsed.kind == "nl_action":
-                        res = self._exec_nl_action(parsed, turn_gen, trace=trace, t_speech_end=t_asr_ref, target_hwnd=target_hwnd)
-                    else:
-                        res = self._exec_chat_fallback(parsed, turn_gen, target_hwnd=target_hwnd)
-            finally:
-                with self._lock:
-                    if self._busy_turn == turn_gen:
-                        self._busy_turn = None
+            # One bridge owns one stream. A cancelled reader must finish before reuse.
+            with self._model_dispatch:
+                self._check_turn()
+                if parsed.kind == "nl_action":
+                    res = self._exec_nl_action(parsed, turn_gen, trace=trace, t_speech_end=t_asr_ref, target_hwnd=target_hwnd)
+                else:
+                    res = self._exec_chat_fallback(parsed, turn_gen, target_hwnd=target_hwnd)
 
-        exec_ms = (time.perf_counter() - t_asr_ref) * 1000.0
+        if not res.get("stopped"):
+            self._check_turn()
+
+        exec_ms = max(0.0, time.perf_counter() - t_asr_ref) * 1000.0
         trace.stage_timings_ms["total_ms"] = (time.perf_counter() - t_entry) * 1000.0
         if not res.get("ok"):
             err_code = str(res.get("error") or "failed")
@@ -743,6 +809,7 @@ class SkydiveSessionService:
 
     def _present_diagnosis(self, diag: Dict[str, Any]) -> None:
         with self._lock:
+            self._check_turn()
             self._last_diagnosis = dict(diag)
         msg = str(diag.get("user_message") or diag.get("error_code") or "操作已拦截")
         res_act = diag.get("resolution") if isinstance(diag.get("resolution"), dict) else None
@@ -764,7 +831,7 @@ class SkydiveSessionService:
     # ------------------------------------------------------------------
 
     def _observe(self, hwnd: int = 0) -> Tuple[Optional[Dict[str, Any]], str]:
-        resp = self._client.send_command(
+        resp = self._send_command(
             self._session_id,
             {"type": "observe_uia", "hwnd": hwnd, "max_controls": 64},
             window_hwnd=hwnd,
@@ -774,7 +841,9 @@ class SkydiveSessionService:
             return (None, str(resp.get("error_code") or "observe_failed"))
         snap = resp.get("data") or {}
         with self._lock:
-            self._last_observation = snap
+            self._check_turn()
+            if self._turn.get() is not None:
+                self._last_observation = snap
         return (snap, "ok")
 
     def _resolve_target(
@@ -800,7 +869,7 @@ class SkydiveSessionService:
             return (match["matched"], None)
         if match.get("ambiguous") and len(match.get("candidates") or []) >= 2:
             cands = match["candidates"]
-            self._show_numbered_candidates(cands, parsed)
+            self._show_numbered_candidates(cands, parsed, obs)
             return (
                 None,
                 {
@@ -816,7 +885,7 @@ class SkydiveSessionService:
         if vision_fn is None and self._model_client.supports_vision():
             vision_fn = self._model_client.locate_vision_target
         if self._external_vision_enabled and vision_fn is not None:
-            cap = self._client.send_command(
+            cap = self._send_command(
                 self._session_id,
                 {
                     "type": "capture_region",
@@ -851,7 +920,7 @@ class SkydiveSessionService:
         # Ambiguous or multiple candidates -> show numbered badges (1..N) and ask user to pick!
         cands = match.get("candidates") or ([] if editable_only else controls[:6])
         if cands:
-            self._show_numbered_candidates(cands, parsed)
+            self._show_numbered_candidates(cands, parsed, obs)
             return (
                 None,
                 {
@@ -863,10 +932,12 @@ class SkydiveSessionService:
             )
         return (None, {"ok": False, "error": "input_not_found" if editable_only else "target_not_found"})
 
-    def _show_numbered_candidates(self, candidates: List[Dict[str, Any]], pending_cmd: ParsedCommand) -> None:
+    def _show_numbered_candidates(self, candidates: List[Dict[str, Any]], pending_cmd: ParsedCommand, obs: Dict[str, Any]) -> None:
         with self._lock:
-            self._disambiguation_candidates = list(candidates[:6])
+            self._check_turn()
+            self._disambiguation_candidates = deepcopy(candidates[:6])
             self._disambiguation_pending_cmd = pending_cmd
+            self._candidate_window = _window_identity(obs)
         anns = []
         for idx, c in enumerate(self._disambiguation_candidates, 1):
             anns.append({
@@ -876,7 +947,7 @@ class SkydiveSessionService:
                 "rect": c["rect"],
                 "label": str(c.get("name") or ""),
             })
-        self._client.send_command(
+        self._send_command(
             self._session_id,
             {"type": "overlay_annotate", "annotations": anns},
             ttl_ms=5000,
@@ -897,28 +968,26 @@ class SkydiveSessionService:
         t_speech_end: Optional[float] = None,
     ) -> Dict[str, Any]:
         with self._lock:
+            self._check_turn()
             cands = list(self._disambiguation_candidates)
             pending = self._disambiguation_pending_cmd
-            self._disambiguation_candidates = []
-            self._disambiguation_pending_cmd = None
+            previous = self._candidate_window
+            self._forget_candidates()
         idx = (parsed.candidate_index or 0) - 1
         if not pending or idx < 0 or idx >= len(cands):
             return {"ok": False, "error": "invalid_candidate_index"}
         chosen = cands[idx]
-        previous = self._last_observation or {}
         current, err = self._observe()
-        if not current or current.get("hwnd") != previous.get("hwnd"):
+        if not current or _window_identity(current) != previous:
             return {"ok": False, "error": err if not current else "foreground_window_changed"}
         allowed, reason = self.policy.check_window_allowed(current)
         if not allowed:
             return {"ok": False, "error": reason}
-        live = next((c for c in current.get("controls", []) if all(
-            c.get(k) == chosen.get(k) for k in ("control_id", "name", "role", "rect", "hwnd")
-        )), None)
+        live = _same_control(current, chosen)
         if live is None:
             return {"ok": False, "error": "target_changed"}
         chosen = live
-        self._client.send_command(self._session_id, {"type": "overlay_clear", "keep_pinned": True}, ttl_ms=3000)
+        self._send_command(self._session_id, {"type": "overlay_clear", "keep_pinned": True}, ttl_ms=3000)
         if pending.kind == "move_cursor":
             return self._do_move_to_control(chosen, turn_gen, trace=trace, t_speech_end=t_speech_end)
         if pending.kind == "explain_only":
@@ -930,7 +999,7 @@ class SkydiveSessionService:
                 chosen,
                 pending,
                 turn_gen,
-                obs=self._last_observation or {},
+                obs=current,
                 trace=trace,
                 t_speech_end=t_speech_end,
             )
@@ -1000,7 +1069,7 @@ class SkydiveSessionService:
         cy = (r["top"] + r["bottom"]) // 2
         hwnd = int((self._last_observation or {}).get("hwnd") or 0)
         self._update_ball(visible=True, state="executing", transcript="", action_label=f"移动到 {ctrl.get('name') or '目标'}")
-        self._client.send_command(
+        self._send_command(
             self._session_id,
             {
                 "type": "overlay_annotate",
@@ -1012,7 +1081,7 @@ class SkydiveSessionService:
             ttl_ms=4000,
         )
         self._record_first_action_latency(trace, t_speech_end)
-        resp = self._client.send_command(
+        resp = self._send_command(
             self._session_id,
             {"type": "move_cursor", "x": cx, "y": cy, "smooth": True, "keep_position": True},
             window_hwnd=hwnd,
@@ -1055,18 +1124,16 @@ class SkydiveSessionService:
             cx, cy = self._get_cursor_pos()
             if self._continuous_watch:
                 return {"ok": False, "error": "continuous_watch_restricted_to_point_and_move"}
-            if self._is_stopped(turn_gen):
-                return {"ok": False, "error": "aborted"}
-            self._record_first_action_latency(trace, t_speech_end)
-            resp = self._client.send_command(
-                self._session_id,
-                {"type": "click_at", "x": cx, "y": cy, "button": "left", "return_pointer": False},
-                window_hwnd=int(obs.get("hwnd") or 0),
-                ttl_ms=5000,
-            )
-            if resp.get("ok") and trace is not None:
-                trace.step_count += 1
-            return {"ok": bool(resp.get("ok")), "error": resp.get("error_code"), "data": resp.get("data")}
+            hits = [c for c in obs.get("controls", []) if c.get("rect")
+                    and c["rect"]["left"] <= cx < c["rect"]["right"]
+                    and c["rect"]["top"] <= cy < c["rect"]["bottom"]]
+            if not hits:
+                return {"ok": False, "error": "target_not_found"}
+            def area(c):
+                r = c["rect"]
+                return (r["right"] - r["left"]) * (r["bottom"] - r["top"])
+            return self._do_click_control(min(hits, key=area), turn_gen, parsed.raw_text,
+                                          trace=trace, t_speech_end=t_speech_end, point=(cx, cy))
 
         ctrl, alt_res = self._resolve_target(obs, parsed)
         if alt_res is not None:
@@ -1082,6 +1149,7 @@ class SkydiveSessionService:
         *,
         trace: Optional[TurnTrace] = None,
         t_speech_end: Optional[float] = None,
+        point: Optional[Tuple[int, int]] = None,
     ) -> Dict[str, Any]:
         decision, reason = self.policy.evaluate_control_action(
             "click", ctrl, continuous_watch=self._continuous_watch
@@ -1105,9 +1173,9 @@ class SkydiveSessionService:
             return {"ok": False, "error": "aborted"}
 
         r = ctrl["rect"]
-        cx, cy = (r["left"] + r["right"]) // 2, (r["top"] + r["bottom"]) // 2
+        cx, cy = point or ((r["left"] + r["right"]) // 2, (r["top"] + r["bottom"]) // 2)
         hwnd = int((self._last_observation or {}).get("hwnd") or 0)
-        self._client.send_command(
+        self._send_command(
             self._session_id,
             {
                 "type": "overlay_annotate",
@@ -1119,7 +1187,7 @@ class SkydiveSessionService:
             ttl_ms=4000,
         )
         self._record_first_action_latency(trace, t_speech_end)
-        resp = self._client.send_command(
+        resp = self._send_command(
             self._session_id,
             {"type": "click_at", "x": cx, "y": cy, "button": "left", "return_pointer": True},
             window_hwnd=hwnd,
@@ -1159,7 +1227,7 @@ class SkydiveSessionService:
         lbl = str((parsed.meta or {}).get("label") or sc)
         self._update_ball(visible=True, state="executing", transcript="", action_label=f"正在执行：{lbl}")
         self._record_first_action_latency(trace, t_speech_end)
-        resp = self._client.send_command(
+        resp = self._send_command(
             self._session_id,
             {"type": "press_shortcut", "keys": sc, "expect_hwnd": hwnd},
             window_hwnd=hwnd,
@@ -1241,10 +1309,14 @@ class SkydiveSessionService:
         trace: Optional[TurnTrace] = None,
         t_speech_end: Optional[float] = None,
     ) -> Dict[str, Any]:
+        if target_ctrl.get("source") == "vision_candidate" or not target_ctrl.get("is_enabled", True):
+            return {"ok": False, "error": "input_not_found"}
+        if not parsed.literal_text or any(ord(ch) < 32 or ord(ch) == 127 for ch in parsed.literal_text):
+            return {"ok": False, "error": "control_char_forbidden"}
         decision, reason = self.policy.evaluate_control_action(
             "click_and_type", target_ctrl, continuous_watch=self._continuous_watch
         )
-        if decision == "deny":
+        if decision != "allow":
             return {"ok": False, "error": reason}
         if self._is_stopped(turn_gen):
             return {"ok": False, "error": "aborted"}
@@ -1257,7 +1329,7 @@ class SkydiveSessionService:
         ctrl_label = str(target_ctrl.get("name") or "输入框")
 
         # Visual feedback: point to target control before clicking & typing!
-        self._client.send_command(
+        self._send_command(
             self._session_id,
             {
                 "type": "overlay_annotate",
@@ -1272,7 +1344,7 @@ class SkydiveSessionService:
         self._record_first_action_latency(trace, t_speech_end)
         if parsed.kind == "click_and_type" or not target_ctrl.get("has_focus"):
             self._update_ball(visible=True, state="executing", transcript="", action_label=f"点击 {ctrl_label}")
-            clk = self._client.send_command(
+            clk = self._send_command(
                 self._session_id,
                 {"type": "click_at", "x": cx, "y": cy, "button": "left", "return_pointer": False},
                 window_hwnd=hwnd,
@@ -1284,8 +1356,22 @@ class SkydiveSessionService:
         if self._is_stopped(turn_gen):
             return {"ok": False, "error": "aborted"}
 
+        # Focus can change inside one foreground window, even with no second keypress.
+        live, err = self._observe()
+        if not live or _window_identity(live) != _window_identity(obs):
+            return {"ok": False, "error": err if not live else "foreground_window_changed"}
+        allowed, reason = self.policy.check_window_allowed(live)
+        if not allowed:
+            return {"ok": False, "error": reason}
+        current = _same_control(live, target_ctrl)
+        if current is None or (not self._sim_mode and not current.get("has_focus") and
+                               (not ctrl_hwnd or any(c.get("has_focus") for c in live.get("controls", [])))):
+            return {"ok": False, "error": "target_changed"}
+        decision, reason = self.policy.evaluate_control_action("click_and_type", current, continuous_watch=self._continuous_watch)
+        if decision != "allow":
+            return {"ok": False, "error": reason}
         self._update_ball(visible=True, state="executing", transcript="", action_label="正在写入文本（不发送）")
-        ty = self._client.send_command(
+        ty = self._send_command(
             self._session_id,
             {
                 "type": "type_unicode",
@@ -1312,6 +1398,7 @@ class SkydiveSessionService:
             }
 
         with self._lock:
+            self._check_turn()
             self._last_written_span = WrittenSpan(
                 session_id=self._session_id,
                 hwnd=hwnd,
@@ -1322,7 +1409,7 @@ class SkydiveSessionService:
             )
         if trace is not None:
             trace.step_count += 1
-        self._client.send_command(
+        self._send_command(
             self._session_id,
             {
                 "type": "overlay_annotate",
@@ -1370,7 +1457,7 @@ class SkydiveSessionService:
 
         if parsed.stop_after:
             initial_steps = max(1, min(2, parsed.steps))
-            resp = self._client.send_command(
+            resp = self._send_command(
                 self._session_id,
                 {
                     "type": "scroll_steps",
@@ -1396,7 +1483,7 @@ class SkydiveSessionService:
             }
 
         self._update_ball(visible=True, state="executing", transcript="", action_label=f"分段滚动 {parsed.steps} 步")
-        resp = self._client.send_command(
+        resp = self._send_command(
             self._session_id,
             {
                 "type": "scroll_steps",
@@ -1421,6 +1508,9 @@ class SkydiveSessionService:
         obs, err = self._observe(hwnd=target_hwnd)
         if obs is None:
             return {"ok": False, "error": err}
+        allowed, reason = self.policy.check_window_allowed(obs)
+        if not allowed:
+            return {"ok": False, "error": reason}
         ctrl, alt_res = self._resolve_target(obs, parsed)
         if alt_res is not None:
             return alt_res
@@ -1428,6 +1518,9 @@ class SkydiveSessionService:
         return self._do_explain_control(ctrl)
 
     def _do_explain_control(self, ctrl: Dict[str, Any], *, extra_note: str = "") -> Dict[str, Any]:
+        decision, reason = self.policy.evaluate_control_action("annotate", ctrl)
+        if decision == "deny":
+            return {"ok": False, "error": reason}
         r = ctrl["rect"]
         cx = (r["left"] + r["right"]) // 2
         cy = (r["top"] + r["bottom"]) // 2
@@ -1446,7 +1539,7 @@ class SkydiveSessionService:
         if extra_note:
             body += f"\n{extra_note}"
 
-        self._client.send_command(
+        self._send_command(
             self._session_id,
             {
                 "type": "overlay_annotate",
@@ -1467,7 +1560,7 @@ class SkydiveSessionService:
             "pinned": False,
             "copyable": True,
         }
-        card_resp = self._client.send_command(self._session_id, card_payload, ttl_ms=5000)
+        card_resp = self._send_command(self._session_id, card_payload, ttl_ms=5000)
         with self._lock:
             self._active_card = {
                 "card_id": card_id,
@@ -1500,7 +1593,20 @@ class SkydiveSessionService:
         if self._is_stopped(turn_gen):
             return {"ok": False, "error": "aborted"}
 
-        resp = self._client.send_command(
+        current, err = self._observe()
+        if not current or current.get("hwnd") != span.hwnd:
+            return {"ok": False, "error": err if not current else "foreground_window_changed"}
+        allowed, reason = self.policy.check_window_allowed(current)
+        if not allowed:
+            return {"ok": False, "error": reason}
+        ctrl = next((c for c in current.get("controls", [])
+                     if c.get("hwnd") == span.control_hwnd and c.get("rect") == span.rect), None)
+        if not ctrl or (not self._sim_mode and not ctrl.get("has_focus") and not span.control_hwnd):
+            return {"ok": False, "error": "target_changed"}
+        decision, reason = self.policy.evaluate_control_action("click_and_type", ctrl, continuous_watch=self._continuous_watch)
+        if decision != "allow":
+            return {"ok": False, "error": reason}
+        resp = self._send_command(
             self._session_id,
             {
                 "type": "replace_last_utterance",
@@ -1525,7 +1631,7 @@ class SkydiveSessionService:
         # Content changed externally -> show diff card, DO NOT blindly overwrite!
         actual = str(data.get("actual_text") or "")
         card_id = anon_id("diff")
-        self._client.send_command(
+        self._send_command(
             self._session_id,
             {
                 "type": "overlay_reply_card",
@@ -1559,19 +1665,29 @@ class SkydiveSessionService:
         }
 
     def _exec_risky_action(self, parsed: ParsedCommand, turn_gen: int, *, target_hwnd: int = 0) -> Dict[str, Any]:
-        obs, _ = self._observe(hwnd=target_hwnd)
-        anchor = (obs or {}).get("window_rect") or {"left": 300, "top": 200, "right": 600, "bottom": 300}
-        ctrl = None
-        if obs:
-            match = match_controls(
-                list(obs.get("controls") or []),
-                target_hint=parsed.target_hint,
-                direction=parsed.direction,
-                role_hint="button",
-                window_rect=obs.get("window_rect"),
-            )
-            ctrl = match.get("matched")
-            if ctrl:
+        obs, err = self._observe(hwnd=target_hwnd)
+        if not obs:
+            return {"ok": False, "error": err}
+        ok, reason = self.policy.check_window_allowed(obs)
+        if not ok:
+            return {"ok": False, "error": reason}
+        if self._continuous_watch:
+            return {"ok": False, "error": "continuous_watch_restricted_to_point_and_move"}
+        anchor = obs.get("window_rect") or {"left": 300, "top": 200, "right": 600, "bottom": 300}
+        # A generic button score is insufficient evidence for a destructive action.
+        targets = []
+        for c in obs.get("controls", []):
+            label = str(c.get("name") or "").strip().lower().removesuffix("按钮")
+            if c.get("role") == "button" and label and label in parsed.target_hint.lower() and c.get("is_enabled", True):
+                targets.append(c)
+        ctrl = targets[0] if len(targets) == 1 else None
+        if ctrl:
+            decision, reason = self.policy.evaluate_control_action("click", ctrl)
+            if decision == "deny":
+                return {"ok": False, "error": reason}
+            if decision != "confirm_required":
+                ctrl = None
+            else:
                 anchor = ctrl["rect"]
         target_label = str((ctrl or {}).get("name") or parsed.target_hint or parsed.risk_type)
         return self._request_local_confirm(
@@ -1593,17 +1709,21 @@ class SkydiveSessionService:
         anchor_rect: Dict[str, int],
         payload: Dict[str, Any],
     ) -> Dict[str, Any]:
-        item = self.policy.create_confirmation(
-            session_id=self._session_id,
-            action_type=action_type,
-            risk_type=risk_type,
-            target_label=target_label,
-            content_preview=content_preview,
-            payload=payload,
-        )
+        with self._lock:
+            turn = self._check_turn()
+            if turn is None:
+                return {"ok": False, "error": "aborted"}
+            item = self.policy.create_confirmation(
+                session_id=self._session_id, action_type=action_type, risk_type=risk_type,
+                target_label=target_label, content_preview=content_preview,
+                payload={**deepcopy(payload), "generation": turn.generation, "native_generation": turn.native_generation,
+                         "window": _window_identity(self._last_observation or {})},
+            )
         card_id = item.confirm_id
         body = f"高风险操作（{risk_type}）需要本机确认。\n目标：{target_label}\n内容：{content_preview[:80]}"
-        self._client.send_command(
+        if not payload.get("control"):
+            body += "\n未找到唯一匹配的按钮，不能代为点击。请在目标窗口手动处理。"
+        shown = self._send_command(
             self._session_id,
             {
                 "type": "overlay_reply_card",
@@ -1617,7 +1737,11 @@ class SkydiveSessionService:
             },
             ttl_ms=5000,
         )
+        if not shown.get("ok"):
+            self.policy.reject_confirmation(card_id, reason="card_unavailable")
+            return {"ok": False, "error": "card_unavailable"}
         with self._lock:
+            self._check_turn()
             self._active_card = {
                 "card_id": card_id,
                 "title": "需要本机确认",
@@ -1635,40 +1759,88 @@ class SkydiveSessionService:
         }
 
     def confirm_local_action(self, confirm_id: str) -> Dict[str, Any]:
-        """Single-use local confirmation execution (ONLY callable via local overlay or local UI)."""
-        item, err = self.policy.consume_confirmation(confirm_id, self._session_id)
-        if item is None:
+        """Consume one local approval and revalidate its precise foreground target."""
+        with self._lock:
+            if not self._active or not self._client.running:
+                return {"ok": False, "error": "skydive_session_not_active"}
+            item, err = self.policy.consume_confirmation(confirm_id, self._session_id)
+            if item is None:
+                return {"ok": False, "error": err}
+            if (item.payload.get("generation") != self._stop_gen or self._stop_event.is_set()
+                    or (self._active_card or {}).get("confirm_action_id") != confirm_id):
+                return {"ok": False, "error": "aborted", "executed": False}
+            self._active_card = None
+            self._last_manual_input = time.perf_counter()
+            self._voice.cancel_pending()
+            self._stop_gen += 1
+            turn = _Turn(self._stop_gen, self._session_id, item.payload.get("native_generation"))
+            self._busy_turn = turn
+        token = self._turn.set(turn)
+        try:
+            self._clear_overlay(keep_pinned=False)
+            result = self._execute_confirmed_click(item)
+            result.update(confirm_id=confirm_id, executed=bool(result["ok"]))
+            self.policy.audit(confirm_id, "confirm_executed", result="ok" if result["ok"] else "blocked")
+            self._update_ball(visible=True, state="idle", transcript="",
+                              action_label="已执行确认操作" if result["ok"] else "目标已变化或不可用，未执行")
+            return result
+        except _Cancelled:
+            return {"ok": False, "error": "aborted", "executed": False}
+        finally:
+            self._turn.reset(token)
+            with self._lock:
+                if self._busy_turn is turn:
+                    self._busy_turn = None
+
+    def _execute_confirmed_click(self, item: Any) -> Dict[str, Any]:
+        original = item.payload.get("control")
+        if not original or not original.get("rect") or item.action_type not in ("click", "risky_action", "planned_confirm"):
+            return {"ok": False, "error": "target_not_found"}
+        live, err = self._observe()
+        if not live:
             return {"ok": False, "error": err}
-        self._clear_overlay(keep_pinned=False)
-        ctrl = (item.payload or {}).get("control")
-        hwnd = int((item.payload or {}).get("hwnd") or 0)
-        if ctrl and ctrl.get("rect"):
-            r = ctrl["rect"]
-            cx, cy = (r["left"] + r["right"]) // 2, (r["top"] + r["bottom"]) // 2
-            resp = self._client.send_command(
-                self._session_id,
-                {"type": "click_at", "x": cx, "y": cy, "button": "left", "return_pointer": True},
-                window_hwnd=hwnd,
-                ttl_ms=5000,
-            )
-            self.policy.audit(confirm_id, "confirm_executed", result="ok" if resp.get("ok") else "failed")
-            return {"ok": bool(resp.get("ok")), "confirm_id": confirm_id, "executed": bool(resp.get("ok")), "error": resp.get("error_code")}
-        self.policy.audit(confirm_id, "confirm_executed", result="ok")
-        return {"ok": True, "confirm_id": confirm_id, "executed": True}
+        if _window_identity(live) != item.payload["window"]:
+            return {"ok": False, "error": "foreground_window_changed"}
+        allowed, reason = self.policy.check_window_allowed(live)
+        if not allowed:
+            return {"ok": False, "error": reason}
+        ctrl = _same_control(live, original)
+        if ctrl is None:
+            return {"ok": False, "error": "target_changed"}
+        decision, reason = self.policy.evaluate_control_action("click", ctrl, continuous_watch=self._continuous_watch)
+        if decision != "confirm_required":
+            return {"ok": False, "error": reason if decision == "deny" else "target_changed"}
+        if time.monotonic() >= item.expires_at_mono:
+            return {"ok": False, "error": "confirm_expired"}
+        r = ctrl["rect"]
+        cx, cy = (r["left"] + r["right"]) // 2, (r["top"] + r["bottom"]) // 2
+        resp = self._send_command(
+            self._session_id,
+            {"type": "click_at", "x": cx, "y": cy, "button": "left", "return_pointer": True},
+            window_hwnd=live["hwnd"], ttl_ms=2000,
+        )
+        return {"ok": bool(resp.get("ok")), "error": resp.get("error_code")}
 
     def reject_local_action(self, confirm_id: str) -> Dict[str, Any]:
-        ok = self.policy.reject_confirmation(confirm_id)
+        with self._lock:
+            if not self.policy.reject_confirmation(confirm_id):
+                return {"ok": False, "confirm_id": confirm_id, "error": "confirm_not_found"}
+            if (self._active_card or {}).get("confirm_action_id") != confirm_id:
+                return {"ok": True, "confirm_id": confirm_id, "status": "rejected"}
+            self._active_card = None
         self._clear_overlay(keep_pinned=False)
         self._update_ball(visible=True, state="idle", transcript="", action_label="已拒绝高风险操作")
-        return {"ok": ok, "confirm_id": confirm_id, "status": "rejected"}
+        return {"ok": True, "confirm_id": confirm_id, "status": "rejected"}
 
     def preview_screen_typing(self, text: str = "") -> Dict[str, Any]:
         """Show a non-intrusive Skydive on-screen typing + arrow preview (zero mouse/keyboard input)."""
         if not self._active or not self._client.running:
             return {"ok": False, "error": "skydive_session_not_active"}
+        prompt = (f"按住 {self._ptt_hotkey} 说话，松开执行"
+                  if self._mic_enabled and not self._hotkey_conflict else "在悬浮打字条输入指令")
         demo_text = (text or "").strip() or (
-            "Skydive 屏幕实时打字已就绪：按住热键说话、松开执行；"
-            "仅指示不点击，碰键鼠或按 Ctrl+Alt+Esc 立即停止。"
+            f"Skydive 屏幕实时打字已就绪。{prompt}。"
+            "本次预览仅指示位置，按 Ctrl+Alt+Esc 立即停止。"
         )
         obs, _ = self._observe()
         wr = (obs or {}).get("window_rect") or {"left": 300, "top": 180, "right": 1100, "bottom": 760}
@@ -1679,9 +1851,9 @@ class SkydiveSessionService:
             visible=True,
             state="executing",
             transcript="Skydive 屏幕打字预览",
-            action_label=f"按住 {self._ptt_hotkey} 说话",
+            action_label=prompt,
         )
-        self._client.send_command(
+        self._send_command(
             self._session_id,
             {
                 "type": "overlay_annotate",
@@ -1693,7 +1865,7 @@ class SkydiveSessionService:
             ttl_ms=5000,
         )
         card_id = anon_id("preview")
-        resp = self._client.send_command(
+        resp = self._send_command(
             self._session_id,
             {
                 "type": "overlay_reply_card",
@@ -1729,7 +1901,7 @@ class SkydiveSessionService:
             return (None, None)
         wr = obs.get("window_rect") or {"left": 0, "top": 0, "right": 800, "bottom": 600}
         hwnd = int(obs.get("hwnd") or 0)
-        cap = self._client.send_command(
+        cap = self._send_command(
             self._session_id,
             {
                 "type": "capture_region",
@@ -1894,7 +2066,7 @@ class SkydiveSessionService:
                 _run_validated_step(raw_s, extractor.emitted_count)
 
         t_plan0 = time.perf_counter()
-        res = self._model_client.complete_prompt(
+        res = self._complete_prompt(
             user_prompt,
             system_prompt=sys_prompt,
             timeout_sec=MAX_PLAN_TIMEOUT_SEC,
@@ -1986,7 +2158,7 @@ class SkydiveSessionService:
         if op == "move_cursor":
             if ctrl is not None:
                 return self._do_move_to_control(ctrl, turn_gen)
-            resp = self._client.send_command(
+            resp = self._send_command(
                 self._session_id,
                 {"type": "move_cursor", "x": x, "y": y, "smooth": True, "keep_position": True},
                 window_hwnd=hwnd,
@@ -1997,7 +2169,7 @@ class SkydiveSessionService:
         if op == "click":
             if ctrl is not None:
                 return self._do_click_control(ctrl, turn_gen, step.get("reason") or "规划点击")
-            resp = self._client.send_command(
+            resp = self._send_command(
                 self._session_id,
                 {"type": "click_at", "x": x, "y": y, "button": "left", "return_pointer": True},
                 window_hwnd=hwnd,
@@ -2018,7 +2190,7 @@ class SkydiveSessionService:
 
         if op == "scroll":
             delta = -120 if step.get("direction") != "up" else 120
-            resp = self._client.send_command(
+            resp = self._send_command(
                 self._session_id,
                 {
                     "type": "scroll_steps",
@@ -2034,7 +2206,7 @@ class SkydiveSessionService:
             return {"ok": bool(resp.get("ok")), "error": resp.get("error_code")}
 
         if op == "shortcut":
-            resp = self._client.send_command(
+            resp = self._send_command(
                 self._session_id,
                 {"type": "press_shortcut", "keys": step["shortcut"], "expect_hwnd": hwnd},
                 window_hwnd=hwnd,
@@ -2066,7 +2238,7 @@ class SkydiveSessionService:
         cid = card_id or anon_id("reply")
         title = f"Skydive · {model_label}"
         badge = str(res_meta.get("service_tier") or "").strip()
-        card_resp = self._client.send_command(
+        card_resp = self._send_command(
             self._session_id,
             {
                 "type": "overlay_reply_card",
@@ -2207,7 +2379,7 @@ class SkydiveSessionService:
                     streaming=True,
                 )
 
-        res = self._model_client.complete_prompt(
+        res = self._complete_prompt(
             parsed.raw_text + obs_hint,
             system_prompt=sys_prompt,
             timeout_sec=timeout_s,
@@ -2228,7 +2400,7 @@ class SkydiveSessionService:
         if not res.get("ok"):
             err = str(res.get("error") or "model_call_failed")
             card_id = anon_id("err")
-            self._client.send_command(
+            self._send_command(
                 self._session_id,
                 {
                     "type": "overlay_reply_card",
@@ -2304,11 +2476,24 @@ class SkydiveSessionService:
 
     def _handle_executor_event(self, ev: Dict[str, Any]) -> None:
         kind = str(ev.get("event") or "")
+        if kind == "executor_disconnected":
+            if self._active and not self._client.running:
+                self.close()
+                self._stopped_reason = "executor_disconnected"
+                self._last_action_label = "执行器已断开，请重新开启 Skydive"
+            return
+        if not self._active:
+            return
         if kind == "talk_state":
-            if ev.get("active"):
-                self._voice.on_ptt_press()
-            else:
-                self._voice.on_ptt_release()
+            with self._voice_mode_lock:
+                if not self._mic_enabled or self._hotkey_conflict:
+                    return
+                if ev.get("active"):
+                    self._voice.on_ptt_press()
+                else:
+                    self._voice.on_ptt_release()
+        elif kind == "talk_cancelled":
+            self._cancel_capture()
         elif kind == "emergency_stop":
             self.stop_session(reason=str(ev.get("reason") or "executor_stop"))
         elif kind == "user_takeover":
@@ -2316,16 +2501,15 @@ class SkydiveSessionService:
             # idle must not send StopAll or overwrite the ball with a false alarm.
             with self._lock:
                 self._last_manual_input = time.perf_counter()
-                busy = self._in_flight or self._disambiguation_candidates or self.policy.get_pending_cards()
+                busy = self._busy_turn is not None or self._disambiguation_candidates or self.policy.get_pending_cards()
             if busy:
                 self.stop_session(reason=f"user_takeover_{ev.get('touch', 'input')}")
+            else:
+                self._cancel_capture()
         elif kind == "ball_action":
             act = str(ev.get("action") or "")
             if act == "toggle_mic":
-                with self._lock:
-                    self._continuous_voice = not self._continuous_voice
-                    cv = self._continuous_voice
-                self._voice.set_continuous(cv)
+                self._change_continuous_voice()
             elif act == "open_input":
                 self.open_input_bar(focus=True)
             elif act == "stop":
@@ -2341,7 +2525,7 @@ class SkydiveSessionService:
                 threading.Thread(
                     target=self.execute_voice_command,
                     args=(txt,),
-                    kwargs={"source": src, "target_hwnd": thwnd},
+                    kwargs={"source": src, "target_hwnd": thwnd, "t_release_mono": time.perf_counter()},
                     daemon=True,
                     name="edca-skydive-kbd-cmd",
                 ).start()
@@ -2369,7 +2553,11 @@ class SkydiveSessionService:
         elif kind == "card_action":
             act = str(ev.get("action") or "")
             cid = str(ev.get("card_id") or "")
-            if act == "pin" and self._active_card and self._active_card.get("card_id") == cid:
+            if not self._active_card or self._active_card.get("card_id") != cid:
+                return
+            if self._active_card.get("confirm_action_id") and act in ("pin", "copy"):
+                return
+            if act == "pin":
                 self._active_card["pinned"] = not bool(self._active_card.get("pinned"))
                 self._client.send_command(
                     self._session_id,
@@ -2388,30 +2576,72 @@ class SkydiveSessionService:
                 self._copy_text_non_activating(str(self._active_card.get("body") or ""))
                 self._update_ball(visible=True, state="idle", transcript="", action_label="已复制卡片内容")
             elif act == "close":
+                self.policy.reject_confirmation(cid, reason="card_closed")
                 self._active_card = None
                 self._clear_overlay(keep_pinned=False)
             elif act == "confirm":
                 self.confirm_local_action(cid)
             elif act == "reject":
                 self.reject_local_action(cid)
-        self._emit_ui({"type": "skydive_event", "event": ev})
+        if kind not in ("user_takeover", "talk_state", "talk_cancelled"):
+            self._emit_ui({"type": "skydive_event", "event": {k: v for k, v in ev.items() if k != "text"}})
+
+    def _change_continuous_voice(self, enabled: Optional[bool] = None) -> None:
+        """The floating microphone controls only this session, never future startup."""
+        with self._voice_mode_lock:
+            with self._lock:
+                if not self._active or not self._mic_enabled or not self._client.running:
+                    return
+                desired = not self._continuous_voice if enabled is None else enabled
+                self._continuous_voice = desired
+            try:
+                result = self._voice.set_continuous(desired)
+                if result.get("ok") and result.get("continuous_enabled", desired) == desired:
+                    return
+            except Exception:
+                pass
+            # A failed switch can leave the controller partially started. Revoke
+            # it in either direction, particularly when the user asked to mute.
+            with self._lock:
+                self._continuous_voice = False
+            self._voice.stop_stream()
+            self._on_voice_state("idle", "连续说话切换失败，已关闭收音")
+
+    def _cancel_capture(self) -> None:
+        with self._lock:
+            had_audio = self._voice.cancel_pending()
+            self._partial_preview_text = ""
+            restore_idle = (had_audio and self._busy_turn is None and not self._stop_event.is_set()
+                            and not self._disambiguation_candidates and not self.policy.get_pending_cards())
+        if restore_idle:
+            self._clear_overlay(keep_pinned=True)
+            self._update_ball(visible=True, state="continuous" if self._continuous_voice else "idle",
+                              transcript="", action_label="连续说话已开启" if self._continuous_voice
+                              else f"按住 {self._ptt_hotkey} 说话", compact_idle=not self._continuous_voice)
 
     def _on_voice_state(self, state: str, label: str) -> None:
-        if self._active and self._client.running and self._busy_turn is None:
-            self._update_ball(visible=True, state=state, transcript=self._partial_preview_text, action_label=label)
+        with self._lock:
+            if not self._can_preview_voice():
+                return
+            partial = self._partial_preview_text
+        self._update_ball(visible=True, state=state, transcript=partial, action_label=label)
 
     def _on_voice_partial(self, partial: str) -> None:
         self.handle_partial_transcript(partial)
 
     def _on_voice_final(self, text: str, timings: Dict[str, float]) -> None:
+        if not self._active or (timings.get("generation") is not None and not self._mic_enabled):
+            return
         self.execute_voice_command(
             text,
             t_release_mono=timings.get("released_at"),
             asr_done_mono=timings.get("asr_done_mono"),
+            voice_generation=timings.get("generation"),
         )
 
     def _on_voice_stop(self, reason: str, _t0: float) -> None:
-        self.stop_session(reason=reason)
+        if self._active and _t0 >= self._last_manual_input:
+            self.stop_session(reason=reason)
 
     # ------------------------------------------------------------------
     # Internal Helpers
@@ -2421,8 +2651,74 @@ class SkydiveSessionService:
         with self._lock:
             return self._stop_event.is_set() or self._stop_gen != turn_gen
 
+    def _forget_candidates(self) -> None:
+        self._disambiguation_candidates = []
+        self._disambiguation_pending_cmd = None
+        self._candidate_window = None
+
+    def _cancelled(self, trace: TurnTrace, reason: str) -> Dict[str, Any]:
+        trace.blocked_reason = reason
+        trace.result = "cancelled"
+        self.policy.record_trace(trace)
+        return {"ok": False, "error": "aborted", "discarded_stale": True, "trace_id": trace.trace_id}
+
+    def _interrupt_model(self) -> None:
+        try:
+            self._model_client.interrupt_active_turn()
+        except Exception:
+            pass  # A revoked turn is still blocked locally if the provider has disconnected.
+
+    def _check_turn(self) -> Optional[_Turn]:
+        turn = self._turn.get()
+        if turn is not None:
+            with self._lock:
+                if (turn is not self._busy_turn or turn.session_id != self._session_id
+                        or not self._active or self._is_stopped(turn.generation)):
+                    raise _Cancelled()
+        return turn
+
+    def _send_command(self, session_id: str, command: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
+        """Check both sides of each IPC wait without blocking the emergency-stop thread."""
+        turn = self._check_turn()
+        action = command["type"]
+        if turn and action in _MUTATIONS and turn.native_generation is not None:
+            kwargs["expected_stop_gen"] = turn.native_generation
+        result = self._client.send_command(session_id, command, **kwargs)
+        self._check_turn()
+        if turn:
+            if result.get("error_code") == "stale_stop_generation":
+                raise _Cancelled()
+            if action in ("observe_uia", "ping"):
+                generation = (result.get("data") or {}).get("stop_gen")
+                if generation is not None:
+                    if turn.native_generation is not None and turn.native_generation != generation:
+                        raise _Cancelled()
+                    turn.native_generation = generation
+        return result
+
+    def _complete_prompt(self, prompt: str, *, on_delta: Callable[[str], None], **kwargs: Any) -> Dict[str, Any]:
+        # The model bridge may emit callbacks from a different reader thread.
+        turn = self._check_turn()
+        finished = threading.Event()
+
+        def guarded_delta(chunk: str) -> None:
+            token = self._turn.set(turn)
+            try:
+                self._check_turn()
+                if not finished.is_set():
+                    on_delta(chunk)
+            except _Cancelled:
+                pass
+            finally:
+                self._turn.reset(token)
+
+        try:
+            return self._model_client.complete_prompt(prompt, on_delta=guarded_delta, **kwargs)
+        finally:
+            finished.set()
+
     def _get_cursor_pos(self) -> Tuple[int, int]:
-        resp = self._client.send_command(self._session_id, {"type": "ping"}, ttl_ms=2000)
+        resp = self._send_command(self._session_id, {"type": "ping"}, ttl_ms=2000)
         cur = (resp.get("data") or {}).get("cursor")
         if isinstance(cur, list) and len(cur) == 2:
             return (int(cur[0]), int(cur[1]))
@@ -2440,9 +2736,10 @@ class SkydiveSessionService:
         action_btn_label: Optional[str] = None,
     ) -> None:
         with self._lock:
+            self._check_turn()
             self._last_action_label = action_label
         if self._client.running:
-            self._client.send_command(
+            self._send_command(
                 self._session_id,
                 {
                     "type": "overlay_ball",
@@ -2451,7 +2748,7 @@ class SkydiveSessionService:
                     "transcript": transcript,
                     "action_label": action_label,
                     "show_stop": True,
-                    "continuous_mic": self._continuous_voice,
+                    "continuous_mic": self._continuous_voice and self._mic_enabled,
                     "display_index": 0,
                     "compact_idle": bool(compact_idle),
                     "action_btn_id": action_btn_id,
@@ -2462,7 +2759,7 @@ class SkydiveSessionService:
 
     def _clear_overlay(self, *, keep_pinned: bool) -> None:
         if self._client.running:
-            self._client.send_command(
+            self._send_command(
                 self._session_id,
                 {"type": "overlay_clear", "keep_pinned": keep_pinned},
                 ttl_ms=3000,

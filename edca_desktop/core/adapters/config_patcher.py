@@ -14,6 +14,12 @@ EDCA_SERVER_KEY = "edca-memory"
 EDCA_HOOK_MARKER = "--connection-id"
 
 
+def write_utf8_lf(path: Path, text: str) -> None:
+    """Keep LF endings on Windows, including Python 3.9."""
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(text)
+
+
 def _load_json_safe(path: Path) -> Dict[str, Any]:
     if not path.exists():
         return {}
@@ -73,7 +79,7 @@ def apply_config_patch(target_path: Path, snippet: Dict[str, Any], backup_dir: P
         backup_path = backup_dir / f"{target_path.stem}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.bak.json"
         shutil.copy2(target_path, backup_path)
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    target_path.write_text(json.dumps(after_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    write_utf8_lf(target_path, json.dumps(after_obj, ensure_ascii=False, indent=2) + "\n")
     return {"applied": True, "target_path": str(target_path), "backup_path": str(backup_path) if backup_path else None}
 
 
@@ -81,5 +87,5 @@ def rollback_config_patch(target_path: Path) -> Dict[str, Any]:
     if not target_path.exists():
         return {"rolled_back": False, "reason": "file_not_found"}
     stripped = _strip_edca_entries(_load_json_safe(target_path))
-    target_path.write_text(json.dumps(stripped, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    write_utf8_lf(target_path, json.dumps(stripped, ensure_ascii=False, indent=2) + "\n")
     return {"rolled_back": True, "target_path": str(target_path)}

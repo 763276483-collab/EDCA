@@ -103,7 +103,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           app_name?: string;
         } | null;
       } | null;
-      voice?: { asr?: { available: boolean; reason?: string } };
+      mic_enabled?: boolean;
+      continuous_voice?: boolean;
+      voice?: { stream_active?: boolean; decoding?: boolean; mic_error?: string;
+        asr?: { available: boolean; loaded?: boolean; error?: string; reason?: string } };
       metrics?: Record<string, { count: number; median_ms: number | null; p95_ms: number | null }>;
     };
   } | null>(null);
@@ -151,11 +154,42 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     void loadSkydiveModel(false);
     const onSync = () => {
       void loadAssistant();
-      void loadSkydiveModel(false);
     };
     window.addEventListener("edca:skydive-change", onSync);
     return () => window.removeEventListener("edca:skydive-change", onSync);
   }, []);
+
+  const sky = assistant?.skydive;
+  const voice = sky?.voice;
+  const micIssue = voice?.mic_error || voice?.asr?.error;
+  const modelsLoading = bge?.status === "loading" || uie?.status === "loading";
+  const modelStatus = (s?: string) => s === "ready" ? "已就绪" : s === "loading" ? "加载中" :
+    s === "unloaded" ? "按需加载" : "不可用";
+  useEffect(() => {
+    if (!sky?.active && !modelsLoading) return;
+    let closed = false;
+    let timer = 0;
+    const poll = async () => {
+      if (!document.hidden) {
+        try {
+          if (sky?.active) {
+            const fresh = await edcaApi.getDesktopAssistantStatus();
+            if (!closed) {
+              setAssistant(fresh);
+              if (!fresh.skydive?.active) window.dispatchEvent(new CustomEvent("edca:skydive-change"));
+            }
+          }
+          if (modelsLoading) {
+            const fresh = await edcaApi.getSettings();
+            if (!closed) { setBge(fresh.bge); setUie(fresh.uie); }
+          }
+        } catch { /* retry on the next visible interval */ }
+      }
+      if (!closed) timer = window.setTimeout(poll, 1500);
+    };
+    timer = window.setTimeout(poll, 1200);
+    return () => { closed = true; window.clearTimeout(timer); };
+  }, [sky?.active, modelsLoading]);
 
   const selectedProviderMeta =
     (modelCatalog?.providers || []).find((p: any) => p.id === modelProvider) || null;
@@ -311,8 +345,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         setAssistantNotice(
           !nextOn
             ? "已关闭 Skydive 并释放热键、麦克风与屏幕悬浮球。"
+            : r?.status?.mic_enabled === false
+            ? "Skydive 已开启，当前只能使用悬浮打字条。请检查语音模型和麦克风。"
             : r?.hotkey_conflict
             ? "Skydive 已开启，但当前按键热键有冲突，请在下方切换热键。"
+            : r?.status?.continuous_voice
+            ? "Skydive 已开启连续说话。按 Ctrl+Alt+Esc 中断操作。"
             : "Skydive 已开启 · 顶部小球已就绪，点击小球或下方按钮可打开底部悬浮打字条，按住热键说话，Ctrl+Alt+Esc 随时中断。"
         );
       } else if (action === "skydive_input_bar") {
@@ -353,10 +391,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         const nextApps = currentApps.filter((a) => a.toLowerCase() !== targetApp);
         const result = await edcaApi.patchDesktopAssistantConfig({ desktop_assistant_allowed_apps: nextApps });
         setAssistant(result.status);
-        if (result?.status?.skydive?.active) {
-          await edcaApi.skydiveStart();
-          await loadAssistant();
-        }
+        window.dispatchEvent(new CustomEvent("edca:skydive-change"));
         setAssistantNotice(`已移除授权应用：${targetApp}`);
       } else if (action === "legacy_open") {
         await edcaApi.patchDesktopAssistantConfig({
@@ -372,8 +407,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         setAssistant(result.status);
         // Live-rebind hotkey/modes seamlessly if Skydive is currently running
         if (result?.status?.skydive?.active && ["ptt_hotkey", "continuous_voice", "external_vision", "continuous_watch"].includes(action)) {
-          await edcaApi.skydiveStart();
-          await loadAssistant();
           setAssistantNotice("配置已实时生效并重新绑定到当前 Skydive 会话。");
         }
         window.dispatchEvent(new CustomEvent("edca:skydive-change"));
@@ -412,7 +445,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               <div>
                 <h3 className="settings-section-title">Skydive · 语音与屏幕操控</h3>
                 <p className="settings-section-desc">
-                  基于 SayHand 裁剪执行层：开启后在屏幕顶部显示悬浮球，支持屏幕逐字发光打字、箭头指示与本机语音操控（也可在最顶部导航栏一键开关）。
+                  开启后切到已授权应用，点选输入位置。按住 {assistant?.ptt_hotkey || "F8"} 说「帮我输入明天下午三点开会」，松开执行。按 Ctrl+Alt+Esc 随时停止。
                 </p>
               </div>
               {assistant && (
@@ -424,6 +457,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               )}
             </div>
             {assistant && <>
+              <div className="settings-row">
+                <div>
+                  <div className="settings-row-title">本机执行器与中文语音</div>
+                  <div className="settings-row-sub" role="status">
+                    {sky?.executor_binary_available === false ? "缺少执行器，请完整解压安装包" :
+                      sky?.executor_running ? "执行器运行中" : "执行器待机"}
+                    {" · "}{voice?.asr?.available ? (voice.asr.loaded ? "语音模型已加载" : "语音模型已安装") : "缺少语音模型，可用文字指令"}
+                    {" · "}{voice?.stream_active ? "正在收音" : voice?.decoding ? "正在识别" : "麦克风已关闭"}
+                  </div>
+                  {micIssue && <div className="settings-row-sub" role="alert">语音暂不可用，请检查输入设备和麦克风权限。可继续使用悬浮打字条。</div>}
+                  {sky?.hotkey_conflict && <div className="settings-row-sub" role="alert">热键已被占用，请在下方更换按键。</div>}
+                </div>
+                {sky?.active && <button className="btn" type="button" disabled={assistantBusy}
+                  onClick={() => void changeAssistant("skydive_toggle", false)}>退出并释放麦克风</button>}
+              </div>
               {(assistant.continuous_watch || assistant.skydive?.last_diagnosis) && (
                 <div className="skydive-diag-banner" role="alert">
                   <div>
@@ -842,10 +890,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </div>
               <div className="settings-row">
                 <div>
-                  <div className="settings-row-title">连续说话模式（M2）</div>
-                  <div className="settings-row-sub">打开一次后连续语音收音，流式中间结果仅在屏幕预览，稳定后才落字。</div>
+                  <div className="settings-row-title">连续说话模式</div>
+                  <div className="settings-row-sub">默认只在按住热键时收音。开启连续模式后，环境中的人声也可能触发操作。</div>
                 </div>
-                <ToggleSwitch checked={Boolean(assistant.continuous_voice)} ariaLabel="Skydive 连续说话"
+                <ToggleSwitch checked={Boolean(sky?.active ? sky.continuous_voice : assistant.continuous_voice)} ariaLabel="Skydive 连续说话"
                   onChange={(v) => void changeAssistant("continuous_voice", v)} />
               </div>
               <div className="settings-row">
@@ -1092,18 +1140,32 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </div>
             </div>
 
+            <div className="settings-row">
+              <div>
+                <div className="settings-row-title">启动时预加载两个模型</div>
+                <div className="settings-row-sub">关闭后，首次检索加载 BGE，写入时再加载 UIE。加载期间可用关键词检索。已加载的模型会保留到退出。</div>
+              </div>
+              <ToggleSwitch checked={Boolean(st.preload_local_models)} ariaLabel="启动时预加载两个模型"
+                onChange={(v) => void patch({preload_local_models: v}, v ? "正在预加载本地模型" : "下次启动时按需加载")} />
+            </div>
+            <div className="settings-row">
+              <span className="settings-row-sub">需要立即进行语义检索时，可以提前加载。</span>
+              <button type="button" className="btn" disabled={modelsLoading || (bge?.status === "ready" && uie?.status === "ready")}
+                onClick={() => void edcaApi.warmLocalModels().then(r => { setBge(r.bge); setUie(r.uie); })
+                  .catch(() => setNotice("加载失败，请检查本机模型目录。"))}>{modelsLoading ? "正在加载…" : "立即加载"}</button>
+            </div>
             <div className="settings-models">
               <div className="settings-model-row">
                 <span>语义向量检索模型（BAAI / bge-small-zh-v1.5）</span>
                 <span className={bge?.status === "ready" ? "chip chip-ok" : "chip chip-warn"}>
-                  {bge?.status === "ready" ? "已就绪" : bge?.status || "未就绪"} ·{" "}
-                  {bge?.retrieval_mode === "hybrid_bge_lexical" ? "语义 + 关键词混合检索" : bge?.retrieval_mode || "纯关键词回退"}
+                  {modelStatus(bge?.status)} ·{" "}
+                  {bge?.retrieval_mode === "hybrid_bge_lexical" ? "语义 + 关键词混合检索" : "关键词检索"}
                 </span>
               </div>
               <div className="settings-model-row">
                 <span>本地实体抽取模型（PaddleNLP UIE-nano · 仅写入期运行）</span>
                 <span className={uie?.status === "ready" ? "chip chip-ok" : "chip chip-warn"}>
-                  {uie?.status === "ready" ? "已就绪" : uie?.status || "未就绪"} · 写入调用 {uie?.write_calls ?? 0} 次
+                  {modelStatus(uie?.status)} · 写入调用 {uie?.write_calls ?? 0} 次
                 </span>
               </div>
             </div>
