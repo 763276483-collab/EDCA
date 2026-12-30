@@ -44,7 +44,7 @@ def trusted_login(url):
 
 
 class DeviceLink:
-    def __init__(self, root, dispatch=None, sync_mcp_peer=None, health_extra=None, mirror_sync=None):
+    def __init__(self, root, dispatch=None, sync_mcp_peer=None, health_extra=None, mirror_sync=None, mirror_host_id=None):
         self.root = Path(root)
         self.directory = self.root / "device-link"
         self.mirror_sync = mirror_sync
@@ -53,6 +53,7 @@ class DeviceLink:
             dispatch,
             sync_mcp_peer=sync_mcp_peer,
             health_extra=health_extra,
+            mirror_host_id=mirror_host_id,
         )
         self.flag = self.directory / "auto-start"
         self.role_file = self.directory / "role_config.json"
@@ -93,10 +94,10 @@ class DeviceLink:
                 pass
         return cfg
 
-    def _save_role_config(self) -> None:
+    def _save_role_config(self, pending=None) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
         tmp = self.role_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.role_config, ensure_ascii=False, indent=2) + "\n", "utf8")
+        tmp.write_text(json.dumps(pending if pending is not None else self.role_config, ensure_ascii=False, indent=2) + "\n", "utf8")
         tmp.replace(self.role_file)
 
     def is_client_mode(self) -> bool:
@@ -398,33 +399,42 @@ class DeviceLink:
                 if action == "role":
                     if not isinstance(body, dict):
                         return 400, {"error": "invalid_role_payload"}
+                    for field in ("target_host", "target_hostname", "local_hostname"):
+                        if field in body and (not isinstance(body[field], str) or
+                                              any(ord(c) < 32 for c in body[field])):
+                            return 400, {"error": "invalid_role_payload"}
                     prev_role = self.role_config.get("role", "host")
                     prev_hostname = self.effective_hostname()
+                    pending_role = dict(self.role_config)
                     if "role" in body:
                         if body["role"] not in ("host", "client"):
                             return 400, {"error": "role must be host or client"}
-                        self.role_config["role"] = body["role"]
+                        pending_role["role"] = body["role"]
                     if "client_transport" in body:
                         if body["client_transport"] not in ("tsnet", "direct"):
                             return 400, {"error": "client_transport must be tsnet or direct"}
-                        self.role_config["client_transport"] = body["client_transport"]
+                        pending_role["client_transport"] = body["client_transport"]
                     if "target_host" in body and isinstance(body["target_host"], str):
-                        self.role_config["target_host"] = body["target_host"].strip()
+                        pending_role["target_host"] = body["target_host"].strip()
                     if "target_hostname" in body and isinstance(body["target_hostname"], str):
-                        self.role_config["target_hostname"] = body["target_hostname"].strip() or "edca-desktop"
+                        pending_role["target_hostname"] = body["target_hostname"].strip() or "edca-desktop"
                     if "target_port" in body:
                         tp = body["target_port"]
                         if type(tp) is not int or not 1 <= tp <= 65535 or tp == 47821:
                             return 400, {"error": "invalid target_port"}
-                        self.role_config["target_port"] = tp
+                        pending_role["target_port"] = tp
                     if "local_hostname" in body and isinstance(body["local_hostname"], str) and body["local_hostname"].strip():
                         clean_hn = re.sub(r"[^a-zA-Z0-9-]+", "-", body["local_hostname"].strip()).strip("-").lower()[:40]
                         if clean_hn:
-                            self.role_config["local_hostname"] = clean_hn
-                    self._save_role_config()
+                            pending_role["local_hostname"] = clean_hn
+                    # Validate the entire change before any readers can see it.
+                    target_changed = any(self.role_config.get(k) != pending_role.get(k) for k in
+                                         ("target_host", "target_port", "client_transport"))
+                    self._save_role_config(pending_role)
+                    self.role_config = pending_role
                     role_changed = prev_role != self.role_config["role"]
                     hostname_changed = prev_hostname != self.effective_hostname()
-                    if role_changed:
+                    if role_changed or target_changed:
                         self.last_probe = None
                     if self.client and self.client.is_running() and (role_changed or hostname_changed):
                         self._stop()

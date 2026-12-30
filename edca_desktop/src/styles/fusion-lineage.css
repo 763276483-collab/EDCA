@@ -1,0 +1,44 @@
+.fus-lineage {
+  min-width: 0;
+  color: var(--ink-primary);
+  border-top: 1px solid var(--border-hairline);
+  font-size: 13px;
+}
+.fus-lineage summary, .fus-lineage :is(button, .fus-folded) span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.fus-lineage summary {
+  list-style: none;
+  padding: 12px 0 4px;
+  color: var(--accent);
+  cursor: pointer;
+}
+.fus-lineage summary::-webkit-details-marker { display: none; }
+.fus-lineage details[open] summary svg { transform: rotate(90deg); }
+.fus-lineage summary span { margin-left: auto; }
+.fus-lineage :is(button, .fus-folded) {
+  display: block;
+  width: 100%;
+  padding: 10px 12px;
+  margin-top: 7px;
+  text-align: left;
+  background: var(--bg-subtle);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: inherit;
+  font-size: inherit;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.fus-lineage button:hover { border-color: var(--border-accent); }
+.fus-lineage summary span, .fus-lineage :is(button, .fus-folded) span, .fus-lineage p {
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+.fus-lineage :is(button, .fus-folded) span { margin-bottom: 3px; }
+.fus-lineage button svg { flex: none; margin-left: auto; }
+.fus-lineage p { margin: 9px 0 2px; line-height: 1.6; }
+.fus-lineage small { display: block; margin-top: 4px; color: var(--ink-secondary); font-size: 11.5px; }
+.fus-lineage .fus-query-only, .fus-unverified { color: var(--status-warn); font-size: 12px; }

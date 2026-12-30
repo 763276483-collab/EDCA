@@ -937,8 +937,8 @@ class TestSkydiveM0M1M2M3(unittest.TestCase):
         self.assertTrue(svc.start_session(allowed_apps=["notepad.exe", "msedge.exe"], start_mic=False)["ok"])
         orig_observe = svc._observe
 
-        def _dual_observe(hwnd: int = 0):
-            obs, err = orig_observe(hwnd=hwnd)
+        def _dual_observe(hwnd: int = 0, **kwargs):
+            obs, err = orig_observe(hwnd=hwnd, **kwargs)
             if obs is not None:
                 obs = dict(obs)
                 obs["controls"] = [

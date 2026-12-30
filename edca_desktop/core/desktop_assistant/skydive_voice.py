@@ -3,7 +3,7 @@
 Reuses EDCA's existing local Paraformer ASR model (`core/voice/engine.py`) and a single
 in-memory audio stream (zero disk audio writes, zero competing microphones).
 - Detects local ASR model availability explicitly and reports clear prompts when missing.
-- Push-to-talk (M1): open on press, close on release and decode only this press's audio.
+- Push-to-talk (M1): short previews while held, one complete command on release.
 - Continuous speech (M2): open once -> VAD segmentation with streaming partial preview ONLY
   (partial hypotheses are displayed on the top ball and NEVER typed into target apps until final).
 - Drop stale reads, previews and final results after cancellation or a new press.
@@ -28,6 +28,10 @@ _VAD_SPEECH_RMS = 0.014
 _VAD_SILENCE_SEC = 0.65
 _MAX_UTTERANCE_SEC = 14.0
 _PARTIAL_INTERVAL_SEC = 0.45
+# Paraformer decodes the whole prefix. Limit speculative work to the beginning
+# of a command so a long dictation cannot stall release behind a long preview.
+_PTT_PREVIEW_INTERVAL = int(0.4 * _SAMPLE_RATE)
+_PTT_PREVIEW_LIMIT = int(2.4 * _SAMPLE_RATE)
 
 
 def _has_voice_activity(pcm: np.ndarray, *, continuous: bool) -> bool:
@@ -103,9 +107,20 @@ class LocalParaformerTranscriber:
         self._recognizer: Any = None
         self._error: str = ""
         self._model_dir: str = ""
+        self._availability_cache: Tuple[float, Dict[str, Any]] = (0, {})
+
+    @property
+    def failed(self) -> bool:
+        return bool(self._error)
 
     def availability(self) -> Dict[str, Any]:
-        info = discover_local_asr_model(self._override)
+        # An availability badge must not enumerate the model directory on
+        # every refresh. ensure_loaded() always verifies the files afresh.
+        until, cached = self._availability_cache
+        if time.monotonic() >= until:
+            cached = discover_local_asr_model(self._override)
+            self._availability_cache = (time.monotonic() + 5, cached)
+        info = cached.copy()
         info["loaded"] = self._recognizer is not None
         if self._error:
             info["error"] = self._error
@@ -116,6 +131,7 @@ class LocalParaformerTranscriber:
             if self._recognizer is not None:
                 return (True, "ok")
             info = discover_local_asr_model(self._override)
+            self._availability_cache = (time.monotonic() + 5, info)
             if not info.get("available"):
                 self._error = str(info.get("reason") or "asr_model_missing")
                 return (False, self._error)
@@ -166,14 +182,17 @@ class SkydiveVoiceController:
         shared_voice_service: Any = None,
         on_state: Optional[Callable[[str, str], None]] = None,
         on_partial: Optional[Callable[[str], None]] = None,
+        on_ptt_preview: Optional[Callable[[str, int], None]] = None,
         on_final: Optional[Callable[[str, Dict[str, float]], None]] = None,
         on_stop_detected: Optional[Callable[[str, float], None]] = None,
         mic_device: Optional[int] = None,
     ) -> None:
+        self._owns_transcriber = transcriber is None
         self._transcriber = transcriber or LocalParaformerTranscriber()
         self._shared_voice_service = shared_voice_service
         self._on_state = on_state
         self._on_partial = on_partial
+        self._on_ptt_preview = on_ptt_preview
         self._on_final = on_final
         self._on_stop_detected = on_stop_detected
         self._mic_device = mic_device
@@ -195,6 +214,9 @@ class SkydiveVoiceController:
         self._pre_roll: Deque[np.ndarray] = collections.deque(maxlen=4)
         self._ptt_chunks: List[np.ndarray] = []
         self._ptt_samples = 0
+        self._ptt_preview_at = _PTT_PREVIEW_INTERVAL
+        self._ptt_preview_pending = False
+        self._ptt_preview_worker: Optional[threading.Thread] = None
         self._vad_chunks: List[np.ndarray] = []
         self._vad_has_speech: bool = False
         self._vad_samples = 0
@@ -207,7 +229,8 @@ class SkydiveVoiceController:
         self._last_partial_text: str = ""
         self._mic_level: float = 0.0
 
-    def status(self) -> Dict[str, Any]:
+    def activity(self) -> Dict[str, Any]:
+        """Hot-path stream state, with no file lookups or recognizer lock."""
         with self._lock:
             return {
                 "stream_active": self._stream_active,
@@ -215,9 +238,26 @@ class SkydiveVoiceController:
                 "continuous_enabled": self._continuous_enabled,
                 "decoding": self._decoding,
                 "mic_error": self._mic_error,
+                "asr_issue": isinstance(self._transcriber, LocalParaformerTranscriber) and self._transcriber.failed,
                 "mic_level": round(self._mic_level, 4),
-                "asr": self._transcriber.availability(),
             }
+
+    def status(self) -> Dict[str, Any]:
+        return {**self.activity(), "asr": self._transcriber.availability()}
+
+    def close(self) -> None:
+        self.stop_stream()
+        # A warmup/decoder already in progress owns a reference to the old
+        # transcriber until it exits. It cannot publish into a new session.
+        with self._lock:
+            if self._owns_transcriber:
+                self._transcriber = LocalParaformerTranscriber()
+                self._warm_thread = None
+            self._mic_error = ""
+
+    def _decoder_for(self, generation: int) -> Optional[LocalParaformerTranscriber]:
+        with self._lock:
+            return self._transcriber if generation == self._generation else None
 
     def warm_asr_async(self) -> None:
         with self._lock:
@@ -240,6 +280,8 @@ class SkydiveVoiceController:
         self._pre_roll.clear()
         self._ptt_chunks.clear()
         self._ptt_samples = 0
+        self._ptt_preview_at = _PTT_PREVIEW_INTERVAL
+        self._ptt_preview_pending = False
         self._vad_chunks.clear()
         self._vad_has_speech = False
         self._vad_samples = self._voiced_samples = self._silence_samples = 0
@@ -305,7 +347,7 @@ class SkydiveVoiceController:
         if enabled:
             self.warm_asr_async()
             self.start_stream()
-            self._emit_state("continuous", "连续说话已开启（可直接讲话）", gen)
+            self._emit_state("continuous", "连续说话已开启", gen)
         else:
             self._emit_state("idle", "按住说话键录音", gen)
         return {"ok": True, "continuous_enabled": self._continuous_enabled}
@@ -345,18 +387,70 @@ class SkydiveVoiceController:
         if not _has_voice_activity(pcm, continuous=False):
             self._emit_state("idle", "未检测到语音", gen)
             return
-        self._submit_final(pcm, t_release, gen)
+        self._submit_final(pcm, t_release, gen, ptt=True)
 
-    def _submit_final(self, pcm: np.ndarray, t_release: float, gen: int) -> None:
+    def _schedule_ptt_preview_locked(self) -> None:
+        if self._on_ptt_preview is None or not self._ptt_preview_at <= self._ptt_samples <= _PTT_PREVIEW_LIMIT:
+            return
+        self._ptt_preview_at = self._ptt_samples + _PTT_PREVIEW_INTERVAL
+        # A single pending flag coalesces input while ASR or the UI is busy.
+        self._ptt_preview_pending = True
+        if self._ptt_preview_worker is None:
+            self._ptt_preview_worker = threading.Thread(
+                target=self._run_ptt_previews, daemon=True, name="edca-skydive-ptt-preview",
+            )
+            self._ptt_preview_worker.start()
+
+    def _run_ptt_previews(self) -> None:
+        while True:
+            with self._lock:
+                if not self._ptt_preview_pending or self._ptt_samples > _PTT_PREVIEW_LIMIT:
+                    self._ptt_preview_pending = False
+                    self._ptt_preview_worker = None
+                    return
+                self._ptt_preview_pending = False
+                generation = self._generation
+                chunks = tuple(self._ptt_chunks)
+            try:
+                pcm = np.concatenate(chunks)
+                if not _has_voice_activity(pcm, continuous=False):
+                    continue
+                # Never queue behind a final. Release/cancel invalidates all
+                # pending work and can only wait on one in-flight short decode.
+                if not self._decode_lock.acquire(blocking=False):
+                    continue
+                try:
+                    decoder = self._decoder_for(generation)
+                    if decoder is None:
+                        continue
+                    text, err = decoder.transcribe(pcm)
+                finally:
+                    self._decode_lock.release()
+                with self._lock:
+                    if (err or not text or self._mode != "ptt_holding" or generation != self._generation
+                            or self._ptt_preview_pending or text == self._last_partial_text):
+                        continue
+                    self._last_partial_text = text
+                # Unlike continuous partials this path never interprets stop
+                # words or commands. The UI rechecks generation after IPC waits.
+                if self._on_ptt_preview and self.is_current(generation):
+                    self._on_ptt_preview(text, generation)
+            except Exception:
+                # A failed speculative decode or display must not cancel speech.
+                continue
+
+    def _submit_final(self, pcm: np.ndarray, t_release: float, gen: int, ptt: bool = False) -> None:
         with self._lock:
             if gen != self._generation:
                 return
             self._decoding = True
-        self._emit_state("processing", "处理中…", gen)
+        # An open microphone must not announce every background sound as a task.
+        if ptt:
+            self._emit_state("processing", "处理中…", gen)
         feedback_ms = (time.perf_counter() - t_release) * 1000.0
         threading.Thread(
             target=self._decode_and_dispatch,
-            args=(pcm, t_release, feedback_ms, gen),
+            args=(pcm, t_release, feedback_ms, gen, ptt),
             daemon=True,
             name="edca-skydive-decode",
         ).start()
@@ -420,17 +514,20 @@ class SkydiveVoiceController:
                 pass
 
     def _decode_and_dispatch(
-        self, pcm: np.ndarray, t_release: float, feedback_ms: float, generation: int
+        self, pcm: np.ndarray, t_release: float, feedback_ms: float, generation: int, ptt: bool = False
     ) -> None:
         with self._decode_lock:
-            if not self.is_current(generation):
+            decoder = self._decoder_for(generation)
+            if decoder is None:
                 return
-            text, err = self._transcriber.transcribe(pcm)
+            text, err = decoder.transcribe(pcm)
         t_asr_done = time.perf_counter()
         with self._lock:
             if generation != self._generation:
                 return
             self._decoding = False
+        if not ptt and not text and not err:
+            return
         if err or not text:
             message = "录音过短，请重试" if err == "audio_too_short" else err or "未听清，请再说一次"
             self._emit_state("idle", message, generation)
@@ -445,6 +542,7 @@ class SkydiveVoiceController:
             "asr_done_mono": t_asr_done,
             "released_at": t_release,
             "generation": generation,
+            "ptt": ptt,
         }
         if self._on_final and self.is_current(generation):
             self._on_final(text, timings)
@@ -543,6 +641,7 @@ class SkydiveVoiceController:
                 self._ptt_samples += chunk.size
                 if self._ptt_samples <= int(_MAX_UTTERANCE_SEC * _SAMPLE_RATE):
                     self._ptt_chunks.append(chunk.copy())
+                    self._schedule_ptt_preview_locked()
                     return
                 self.cancel_pending()
                 too_long = True
@@ -572,7 +671,11 @@ class SkydiveVoiceController:
                 self._vad_samples += chunk.size
                 silence = self._silence_samples / _SAMPLE_RATE
                 voiced = self._voiced_samples >= int(0.18 * _SAMPLE_RATE)
-                if silence >= _VAD_SILENCE_SEC or now_m - self._vad_last_speech_mono >= _VAD_SILENCE_SEC:
+                # Only shorten the pause for complete, unambiguous short commands.
+                # Dictation, wake phrases and unfinished instructions retain the full pause.
+                fast_end = self._last_partial_text in ("全选", "复制", "撤销", "重做", "粘贴", "往下滚一页", "往上滚一页")
+                end_after = 0.4 if fast_end else _VAD_SILENCE_SEC
+                if silence >= end_after or now_m - self._vad_last_speech_mono >= end_after:
                     if voiced:
                         pcm = np.concatenate(self._vad_chunks)
                         if _has_voice_activity(pcm, continuous=True):
@@ -611,9 +714,10 @@ class SkydiveVoiceController:
         if not self._decode_lock.acquire(blocking=False):
             return
         try:
-            if not self.is_current(generation):
+            decoder = self._decoder_for(generation)
+            if decoder is None:
                 return
-            text, err = self._transcriber.transcribe(pcm)
+            text, err = decoder.transcribe(pcm)
         finally:
             self._decode_lock.release()
         if err or not text:

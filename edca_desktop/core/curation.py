@@ -235,10 +235,11 @@ class Curator:
         msgs = {m["id"]: m for m in batch.packet["messages"]}
         vectors, model = [None] * len(items), None
         bge = self.app.bge_holder
-        if bge.status == "ready" and bge.adapter is not None:
-            vectors, _ = bge.adapter.encode_memories([i["topic"] + " " + i["memory"] for i in items])
+        adapter = bge.adapter if bge.status == "ready" else None
+        if adapter is not None:
+            vectors, _ = adapter.encode_memories([i["topic"] + " " + i["memory"] for i in items])
             require(len(vectors) == len(items), "向量条数异常，本批次未保存，请重试。")
-            model = bge.adapter.model_path
+            model = adapter.model_path
         saved, skipped = [], []
         require(self._active() is batch.db, "数据库已切换。")
         with batch.db.curation_transaction() as db:

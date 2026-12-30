@@ -7,6 +7,7 @@ import gzip
 import json
 import mimetypes
 import os
+import secrets
 import signal
 import subprocess
 import threading
@@ -31,8 +32,11 @@ from .usage_ledger import UsageLedgerService
 from .remote_mcp_server import RemoteMCPManager
 from .device_link import DeviceLink
 from .memory_index import MemoryIndexManager
+from .memory_lineage import shareable, mirror_revision
+from .memory_claims import view_exclusions
+from .memory_clock import safe_parse_dt
 from .memory_sync import MemoryMirrorSync
-from .retrieval_service import AsyncEnrichmentWorker, RetrievalAndMemoryService, RetrievalTelemetry, SharedBGEHolder, SharedUIEHolder, seed_isolated_demo_db
+from .retrieval_service import AsyncEnrichmentWorker, RetrievalAndMemoryService, RetrievalTelemetry, SharedBGEHolder, SharedUIEHolder, seed_isolated_demo_db, _env_flag_enabled
 from .semantic import sanitize_semantic_tags
 
 _APP_ROOT = Path(__file__).resolve().parent.parent
@@ -68,11 +72,36 @@ def _sync_windows_autostart(enabled: bool, data_dir: Path) -> Dict[str, Any]:
         return {"supported": True, "enabled": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _manual_vector(app, text):
+    """Keep the input, model identity and embedding from one local adapter."""
+    from .memory_index import normalize_query
+    from .privacy import redact_sensitive_text
+    holder = getattr(app, "bge_holder", None)
+    adapter = holder.adapter if holder and holder.status == "ready" else None
+    if adapter is not None and isinstance(text, str) and text.strip():
+        try:
+            redacted, _ = redact_sensitive_text(text)
+            vectors, _ = adapter.encode_memories([redacted])
+            if normalize_query(vectors) is not None:
+                return list(map(float, vectors[0])), adapter.model_path
+        except Exception:
+            # Manual correction must also work while a model is unavailable.
+            pass
+    return None, None
+
+
 class EDCACoreApp:
     def __init__(self, data_dir: Optional[str | Path] = None, auto_load_models: bool = True) -> None:
         setup_started = time.perf_counter()
         self.paths: EDCAPaths = resolve_paths(data_dir)
         self.master_secret: str = load_or_create_ipc_secret(self.paths.secret_file)
+        from .mirror_identity import installation_id
+        self.mirror_host_id = installation_id(self.paths.root_data_dir)
+        self._role_lock = threading.Lock()
+        self._role_writes = 0
+        self._role_changing = False
+        self._role_ready = False
+        self._role_epoch = object()
         self.main_db = DesktopDB(self.paths.main_db_path)
         self._demo_db: Optional[DesktopDB] = None
         self._demo_db_lock = threading.Lock()
@@ -82,7 +111,7 @@ class EDCACoreApp:
         self.memory_index = MemoryIndexManager()
         self.retrieval_telemetry = RetrievalTelemetry()
         self._graph_cache_lock = threading.Lock()
-        self._graph_cache: Dict[Tuple[str, str], Tuple[Tuple[int, int, int, int], Dict[str, Any]]] = {}
+        self._graph_cache: Dict[Tuple[str, str], Tuple[tuple, Dict[str, Any]]] = {}
         self.pairing = PairingManager(ttl_seconds=600)
         self.remote_mcp = RemoteMCPManager(
             str(self.paths.root_data_dir),
@@ -92,6 +121,8 @@ class EDCACoreApp:
         )
         self.started_at = now_iso()
         self.shutdown_event = threading.Event()
+        self._prime_lock = threading.Lock()
+        self._prime_thread: Optional[threading.Thread] = None
         self.curator = Curator(self)
         self.recurator = HistoricalReCurator(self)
         self.group_chat = GroupChatService(self)
@@ -153,7 +184,13 @@ class EDCACoreApp:
             sync_mcp_peer=self._sync_device_link_mcp_peer,
             health_extra=self._gateway_health_extra,
             mirror_sync=self.memory_sync,
+            mirror_host_id=self.mirror_host_id,
         )
+        # The role has been loaded, but no inbound gateway may serve old
+        # mirror rows before the migration/ownership check is complete.
+        self.main_db.failover_blocked = self._failover_blocked
+        self.memory_sync.on_role_changed()
+        self._role_ready = True
         self.device_link.restore()
         self._recovery_stop = threading.Event()
         self._recovery_wake = threading.Event()
@@ -179,6 +216,7 @@ class EDCACoreApp:
             self._start_recovery_scheduler()
             if not self._defer_models or st.get("preload_local_models"):
                 self._ensure_local_models_loaded()
+            self._start_index_prime()
         elif self._auto_load_models and os.environ.get("EDCA_DISABLE_MIRROR_SYNC") != "1":
             self.memory_sync.start()
         self.setup_ms = round((time.perf_counter() - setup_started) * 1000, 2)
@@ -249,6 +287,55 @@ class EDCACoreApp:
         with self._model_start_lock:
             self._load_requested_models(write)
 
+    def _can_prime_personal(self) -> bool:
+        # The host has a local, user-facing read view even before an agent connects.
+        # Never open a demo/mirror, start a model, or deliver a memory from here.
+        if (self.shutdown_event.is_set() or self.device_link.is_client_mode()
+                or not self._auto_load_models or os.environ.get("EDCA_DISABLE_MODEL_AUTOLOAD") == "1"
+                or not _env_flag_enabled("EDCA_ENABLE_MEMORY_INDEX")
+                or not _env_flag_enabled("EDCA_PREWARM_PERSONAL_INDEX")):
+            return False
+        st = self.main_db.get_settings()
+        return (st.get("active_db_mode", "main") == "main"
+                and not st.get("private_mode") and not st.get("is_paused")
+                and any(s["space_id"] == "personal" and not s.get("excluded")
+                        for s in self.main_db.list_spaces()))
+
+    def _start_index_prime(self) -> None:
+        if not self._can_prime_personal():
+            return
+
+        def prime() -> None:
+            try:
+                db = self.main_db
+                with db._lock:
+                    if db.conn.in_transaction or not db.conn.execute(
+                        "SELECT 1 FROM memories WHERE space_id='personal' AND deleted_at IS NULL "
+                        "AND status<>'deleted' LIMIT 1 OFFSET 127"
+                    ).fetchone():
+                        return
+                for _ in range(2):  # A recovery write during the cold build can invalidate it.
+                    if not self._can_prime_personal():
+                        return
+                    snap = self.memory_index.get_snapshot(db, "personal", deadline=time.perf_counter()+5, prewarm=True)
+                    if not self._can_prime_personal():
+                        self.memory_index.invalidate_space(db, "personal")
+                        return
+                    if snap is not None:
+                        return
+            except Exception:
+                # The regular request path remains responsible for recovery. Never log row data.
+                self.memory_index.invalidate_space(self.main_db, "personal")
+
+        with self._prime_lock:
+            if self.shutdown_event.is_set() or (self._prime_thread is not None and self._prime_thread.is_alive()):
+                return
+            self._prime_thread = threading.Thread(target=prime, name="edca-personal-index", daemon=True)
+            try:
+                self._prime_thread.start()
+            except RuntimeError:
+                self._prime_thread = None
+
     def _warm_search_model(self) -> None:
         # A cold search must still honour the retrieval deadline even when a writer
         # holds SQLite. Only this background thread may wait on model/DB locks.
@@ -291,6 +378,8 @@ class EDCACoreApp:
         sync_st = self.memory_sync.status() if hasattr(self, "memory_sync") else {}
         return {
             "mobile_control_version": 2,
+            **({"mirror_host_id": self.mirror_host_id} if hasattr(self, "mirror_host_id") else {}),
+            **({"mirror_manual_replay": 1} if not is_client and getattr(self, "mirror_host_id", "") else {}),
             "device_role": "client" if is_client else "host",
             "failover_active": bool(is_client and sync_st.get("failover_active")),
             "host_online": sync_st.get("host_online") if is_client else True,
@@ -347,6 +436,10 @@ class EDCACoreApp:
 
         if hasattr(self, "memory_sync"):
             self.memory_sync.mark_host_reachable(True)
+            reason = (resp.get("error") or resp.get("status")) if isinstance(resp, dict) else ""
+            if (reason in ("device_not_authorized", "blocked_private_mode", "demo_isolated")
+                    or (is_memory_route and code in (401, 403) and reason != "space_excluded")):
+                self.memory_sync.block_failover()
 
         if is_agent_route:
             if code == 403 and isinstance(resp, dict) and resp.get("error") in ("device_not_authorized", "operation_not_allowed"):
@@ -477,15 +570,25 @@ class EDCACoreApp:
                     st = self.main_db.get_settings()
                     if st.get("private_mode") or st.get("is_paused"):
                         return ""
+                    db = self.active_db
                     if not any(row["space_id"] == space_id and not row.get("excluded")
-                               for row in self.active_db.list_spaces()):
+                               for row in db.list_spaces()):
                         return ""
-                    r = self.service().retrieve_k2_pack(
+                    service = self.service()
+                    if service.db is not db:
+                        return ""
+                    r = service.retrieve_k2_pack(
                         query=q, allowed_spaces=[space_id], max_k=2, budget_chars=256,
                         session_id=f"da_{space_id}", explicit_search=True, record_delivery=False,
+                        source_channel="local_assistant",
                     )
-                    if r.get("status") == "ok" and r.get("records_text"):
-                        return str(r["records_text"])[:256]
+                    if (r.get("status") == "ok" and r.get("records_text")
+                            and not r.get("has_unresolved_conflict")):
+                        live = self.main_db.get_settings()
+                        if (not live.get("private_mode") and not live.get("is_paused")
+                                and self.active_db is db and any(row["space_id"] == space_id
+                                    and not row.get("excluded") for row in db.list_spaces())):
+                            return str(r["records_text"])[:256]
                 except Exception:
                     return ""
                 return ""
@@ -540,6 +643,9 @@ class EDCACoreApp:
         except Exception:
             pass
         self.shutdown_event.set()
+        with self._prime_lock:
+            if self._prime_thread is not None:
+                self._prime_thread.join(timeout=2.0)
         if self.voice is not None:
             try:
                 self.voice.stop()
@@ -568,24 +674,33 @@ class EDCACoreApp:
         if self._demo_db is not None:
             self._demo_db.close()
 
-    def _build_memory_graph(self, space_filter: str, q_str: str) -> Dict[str, Any]:
+    def _build_memory_graph(self, space_filter: str, q_str: str, *, known: str = "", linked: bool = False,
+                            light: bool = False, db=None) -> Dict[str, Any]:
         from functools import lru_cache
         from .semantic import is_noise_tag
+        from .memory_fusion_math import suggest_fusions
 
-        db = self.active_db
+        db = self.active_db if db is None else db
         sp_key = space_filter or "all"
         q_clean = (q_str or "").strip().lower()
 
         # Generation-keyed cache for base graph (nodes, inverted-index edges, fusion suggestions).
         state_tok = db.index_state_token(sp_key if sp_key != "all" else "personal")
-        cache_sig: Optional[Tuple[int, int, int, int]] = None
-        if not state_tok["in_transaction"] and not state_tok["total_changes_mismatch"]:
+        cache_sig: Optional[tuple] = None
+        if light:
+            stamp = db.graph_state()
+            if not stamp[-1] and stamp[-3] is None:
+                cache_sig = stamp
+        elif not state_tok["in_transaction"] and not state_tok["total_changes_mismatch"]:
             # Read all four counters from the same lock-protected DB snapshot.
             # total_changes covers every space, including raw updates and delivery changes.
             cache_sig = (state_tok["db_generation"], state_tok["space_generation"],
                          state_tok["data_version"], state_tok["total_changes"])
 
-        cache_key = (state_tok["db_instance_id"], sp_key)
+        if cache_sig is not None:
+            # A scheduled replacement may take effect without a SQLite write.
+            cache_sig = (*cache_sig, view_exclusions(db, sp_key))
+        cache_key = (state_tok["db_instance_id"] + (":linked" if linked else "") + (":stars" if light else ""), sp_key)
         base_graph: Optional[Dict[str, Any]] = None
         if cache_sig is not None:
             with self._graph_cache_lock:
@@ -600,13 +715,20 @@ class EDCACoreApp:
         if base_graph is None:
             # list_memories returns fresh row dictionaries. Enrich them in place
             # instead of keeping a second full array of copied dictionaries.
-            base_nodes = db.list_memories(space_id=sp_key, include_superseded=False, include_vectors=False)
+            spaces = db.list_spaces()
+            if linked:
+                spaces = [s for s in spaces if not s.get("excluded")]
+            available = {s["space_id"] for s in spaces if not s.get("excluded")}
+            fetch_options = {"include_deliveries": False} if linked or light else {}
+            base_nodes = [m for m in db.list_memories(space_id=sp_key, include_superseded=False,
+                                                       include_vectors=False, **fetch_options)
+                          if m["space_id"] in available and (not linked or shareable(m))]
             tag_sets: List[set] = []
             hays: List[str] = []
             for m in base_nodes:
                 m.pop("_vector", None)
                 fus = m.get("fusion") or {}
-                cur = m.get("curation") or {}
+                cur = m.get("curation") if isinstance(m.get("curation"), dict) else {}
                 clean_tags = {
                     str(t).strip() for t in [*(m.get("keywords") or []), *(m.get("entities") or [])]
                     if isinstance(t, str) and t.strip() and not is_noise_tag(t)
@@ -621,14 +743,16 @@ class EDCACoreApp:
                     "match_clues": [],
                 })
 
-            node_ids = {n["memory_id"] for n in base_nodes}
+            node_spaces = {n["memory_id"]: n["space_id"] for n in base_nodes}
+            used_sources = set()
             edges = []
             edge_keys = set()
             for n in base_nodes:
                 fus = n.get("fusion")
                 if isinstance(fus, dict) and fus.get("source_ids"):
                     for src_id in fus["source_ids"]:
-                        if src_id in node_ids:
+                        used_sources.add(src_id)
+                        if node_spaces.get(src_id) == n["space_id"]:
                             key = f"fusion:{src_id}->{n['memory_id']}"
                             edge_keys.add(key)
                             edges.append({"id": key, "source": src_id, "target": n["memory_id"], "kind": "fusion", "weight": 1.0, "shared_terms": list(fus.get("shared_clues") or [])})
@@ -640,8 +764,7 @@ class EDCACoreApp:
             for idx, tset in enumerate(tag_sets):
                 for tag in sorted(tset):
                     tag_to_idxs.setdefault(tag, []).append(idx)
-                if not base_nodes[idx]["is_fused"]:
-                    space_to_idxs.setdefault(base_nodes[idx]["space_id"], []).append(idx)
+                space_to_idxs.setdefault(base_nodes[idx]["space_id"], []).append(idx)
 
             # Cache at most ~8 MiB of dense bitmaps during construction. A tag
             # that appears only once never needs a bitmap, even on sparse graphs.
@@ -697,6 +820,8 @@ class EDCACoreApp:
                         if degrees[ia] >= 3 or len(tag_sets[ia]) < rank:
                             continue
                         mask = neighbors(ia, rank, tag) & ~saturated
+                        if mask and len(space_to_idxs) > 1:
+                            mask &= bitmap(base_nodes[ia]["space_id"], True)
                         while mask and degrees[ia] < 3 and len(selected) < max_sem_edges:
                             bit = mask & -mask
                             mask ^= bit
@@ -721,43 +846,27 @@ class EDCACoreApp:
                                 if degrees[idx] == 3:
                                     saturated |= 1 << idx
 
-            suggestions = []
-            visited_idx: set[int] = set()
-            non_fused_indices = (idx for idx, n in enumerate(base_nodes) if not n["is_fused"])
-            for pos_i, seed_idx in enumerate(non_fused_indices):
-                if seed_idx in visited_idx or len(tag_sets[seed_idx]) < 2:
-                    continue
-                seed = base_nodes[seed_idx]
-                mask = neighbors(seed_idx, 2) & bitmap(seed["space_id"], True)
-                group_idxs = [seed_idx]
-                shared_pool: set = set()
-                while mask:
-                    bit = mask & -mask
-                    mask ^= bit
-                    c_idx = bit.bit_length() - 1
-                    if c_idx in visited_idx:
-                        continue
-                    group_idxs.append(c_idx)
-                    shared_pool.update(tag_sets[seed_idx] & tag_sets[c_idx])
-                    if len(group_idxs) >= 4:
-                        break
-                if len(group_idxs) >= 2:
-                    for gi in group_idxs:
-                        visited_idx.add(gi)
-                    group = [base_nodes[gi] for gi in group_idxs]
-                    terms = sorted(shared_pool)[:5]
-                    topic = terms[0] if terms else "主题记忆融合"
-                    suggestions.append({
-                        "id": f"sug_{pos_i}_{len(group)}",
-                        "topic": topic,
-                        "space_id": seed["space_id"],
-                        "reason": f"检测到 {len(group)} 条同空间记忆共享语义标签（{'、'.join(terms[:3])}），建议融合为一条精简记忆。",
-                        "shared_terms": terms,
-                        "memory_ids": [g["memory_id"] for g in group],
-                        "proposed_summary": f"【融合】{topic}：" + "；".join(g["summary"].rstrip("。！!") for g in group) + "。",
-                    })
-                    if len(suggestions) >= 6:
-                        break
+            # A shared tag is a navigation edge, not evidence of equivalence.
+            # A new suggestion cannot attach to an already reviewed summary.
+            disputed = set()
+            for sid in space_to_idxs:
+                disputed.update(db.get_space_unresolved_conflict_map(sid))
+            unavailable = used_sources | disputed
+            unavailable.update(n["memory_id"] for n in base_nodes if n.get("valid_to"))
+            suggestions = suggest_fusions(base_nodes, conflict_ids=unavailable, limit=6, now=now_iso())
+            for node in base_nodes:
+                if node["memory_id"] in disputed:
+                    node["has_unresolved_conflict"] = True
+                if light and not node["is_fused"]:
+                    # Search and fusion assessment used the complete original
+                    # above. Fetch a quote and the latest local audit only for
+                    # the open inspector, pinned to the exact committed row.
+                    node["revision"] = mirror_revision(node)
+                    node["detail_deferred"] = True
+                    if node.get("summary"):
+                        node["verbatim_quote"] = ""
+                    node["previous_version"] = None
+                    node.pop("curation", None)
             bitmap.cache_clear()
 
             base_graph = {
@@ -766,7 +875,7 @@ class EDCACoreApp:
                 "hays": hays,
                 "edges": edges,
                 "suggestions": suggestions,
-                "spaces": db.list_spaces(),
+                "spaces": spaces,
                 "stats": {
                     "memory_count": len(base_nodes),
                     "fused_count": sum(1 for n in base_nodes if n["is_fused"]),
@@ -781,6 +890,9 @@ class EDCACoreApp:
                       sum(len(n.get("deliveries") or ()) for n in base_nodes) // 2)
             cache_budget = 60_000
             if cache_sig is not None and weight <= cache_budget:
+                # Per-snapshot opaque identity. Never reuse across spaces, DB switches,
+                # invalidation, eviction or process restarts, even for identical counts.
+                base_graph["stats"]["revision"] = secrets.token_hex(12)
                 base_graph["_cache_weight"] = weight
                 with self._graph_cache_lock:
                     self._graph_cache.pop(cache_key, None)
@@ -790,7 +902,12 @@ class EDCACoreApp:
                         total -= oldest["_cache_weight"]
                     self._graph_cache[cache_key] = (cache_sig, base_graph)
 
+        # Older clients always receive the full graph. A known snapshot only needs
+        # new search matches; no node copies, reserialization of edges or graph layout.
+        compact = bool(known and known == base_graph["stats"].get("revision"))
         if not q_clean:
+            if compact:
+                return {"revision": known, "matches": []}
             return {
                 "nodes": base_graph["nodes"],
                 "edges": base_graph["edges"],
@@ -812,11 +929,15 @@ class EDCACoreApp:
                 if hits:
                     match_score = min(0.85, 0.4 + 0.2 * len(hits))
                     match_clues = sorted(hits)[:6]
+            if compact and not match_score:
+                continue
             scored_nodes.append({
-                **n,
+                **({"memory_id": n["memory_id"]} if compact else n),
                 "match_score": round(match_score, 4),
                 "match_clues": match_clues[:8],
             })
+        if compact:
+            return {"revision": known, "matches": scored_nodes}
         return {
             "nodes": scored_nodes,
             "edges": base_graph["edges"],
@@ -825,48 +946,9 @@ class EDCACoreApp:
             "stats": base_graph["stats"],
         }
 
-    def _fuse_memories(self, body: Dict[str, Any]) -> Any:
-        raw_ids = body.get("source_ids") or []
-        source_ids = list(dict.fromkeys(str(x) for x in raw_ids if x))
-        if len(source_ids) < 2:
-            return (400, {"error": "至少需要选择 2 条记忆才能执行融合。"})
-        sources = [m for sid in source_ids if (m := self.active_db.get_memory(sid)) is not None and m.get("status") != "deleted"]
-        if len(sources) < 2:
-            return (404, {"error": "所选源记忆不足 2 条或已被删除。"})
-        all_kws = sanitize_semantic_tags([k for s in sources for k in (s.get("keywords") or [])], max_count=7)
-        all_ents = sanitize_semantic_tags([e for s in sources for e in (s.get("entities") or [])], max_count=12)
-        topic = str(body.get("topic") or (all_kws[0] if all_kws else "多源记忆融合")).strip()
-        strategy = "supersede_sources" if body.get("strategy") == "supersede_sources" else "merge_keep_sources"
-        target_space = str(body.get("space_id") or sources[0]["space_id"] or "personal")
-        default_summary = f"【融合】{topic}：" + "；".join(s["summary"].replace("【融合】", "").rstrip("。！!") for s in sources) + "。"
-        summary = str(body.get("summary") or default_summary).strip()
-        ts = now_iso()
-        combined_quote = " / ".join(f"({idx + 1}) [{s['source_agent']}] {s['verbatim_quote']}" for idx, s in enumerate(sources))
-        if strategy == "supersede_sources":
-            with self.active_db._lock:
-                for s in sources:
-                    self.active_db.conn.execute("UPDATE memories SET status = 'superseded', valid_to = ? WHERE memory_id = ? AND deleted_at IS NULL", (ts, s["memory_id"]))
-                self.active_db.conn.commit()
-                self.active_db.mark_memories_dirty()
-        vec, v_model = None, None
-        if self.bge_holder.status == "ready" and self.bge_holder.adapter is not None:
-            try:
-                vecs, _ = self.bge_holder.adapter.encode_memories([summary])
-                vec, v_model = vecs[0], self.bge_holder.adapter.model_path
-            except Exception:
-                pass
-        fused = self.active_db.create_memory(
-            space_id=target_space, summary=summary, verbatim_quote=combined_quote,
-            source_agent="edca_fusion", speaker="user", kind="fused", modality="actual",
-            source_message_id=sources[0].get("source_message_id"),
-            keywords=list(dict.fromkeys([*all_kws, "融合记忆"]))[:8],
-            entities=all_ents, category=sources[0].get("category") or "项目决策",
-            curation_status="user_confirmed", recorded_at=ts, effective_at=ts,
-            status="active", pinned=bool(body.get("pinned", True)), vector=vec, vector_model=v_model,
-        )
-        if fused:
-            fused.pop("_vector", None)
-        return (201, {"memory": fused})
+    def _fuse_memories(self, body: Dict[str, Any], *, preview=False) -> Any:
+        from .fusion_store import fuse
+        return fuse(self.active_db, self.bge_holder, body, preview=preview)
 
     def handle_request(
         self,
@@ -878,6 +960,114 @@ class EDCACoreApp:
         url_encoded: bool = False,
         mobile_peer=None,
     ) -> Any:
+        if method == "POST" and path == "/api/device-link/role" and hasattr(self, "_role_lock"):
+            with self._role_lock:
+                if self._role_writes or self._role_changing:
+                    return 409, {"error": "记忆正在保存或设备正在切换，请稍后重试。"}
+                self._role_changing = True
+                self._role_ready = False
+                self._role_epoch = object()
+            if hasattr(self, "main_db"):
+                with self.main_db._lock:
+                    self.main_db._review_undo = None
+                    self.main_db._comparison_epoch = getattr(self.main_db, "_comparison_epoch", 0) + 1
+            try:
+                return self._route_request(method, path, query, body, url_encoded=url_encoded,
+                                           mobile_peer=mobile_peer)
+            finally:
+                with self._role_lock:
+                    self._role_changing = False
+
+        guarded = (path in ("/api/spaces", "/api/local/memory-review", "/api/local/conflict-review")
+                   or path.startswith(("/api/memories", "/api/agent/")))
+        if not guarded or not hasattr(self, "_role_lock"):
+            return self._route_request(method, path, query, body, url_encoded=url_encoded, mobile_peer=mobile_peer)
+        # Reads already in flight may finish after a peer change. Discard
+        # them. Do not allow a host switch to split a write and its journal.
+        writing = method != "GET" and path not in ("/api/memories/batch", "/api/memories/fuse/preview",
+                    "/api/agent/retrieve", "/api/agent/fragment", "/api/local/memory-review")
+        refused = (409, {"error": "设备的记忆范围已变化，请重新加载。", "code": "scope_changed"})
+        with self._role_lock:
+            if self._role_changing or not self._role_ready:
+                return refused
+            epoch = self._role_epoch
+            if writing:
+                self._role_writes += 1
+        try:
+            # Batch details and linked reads must not cross exclusion,
+            # deletion or private-mode changes. Delivery log inserts are
+            # harmless. The star map already has its own retryable fence.
+            linked_read = (not writing and query.get("_linked_memory") == ["1"]
+                           and (path == "/api/spaces" or path.startswith("/api/memories"))
+                           and path != "/api/memories/graph")
+            db = self.main_db if linked_read else (
+                self.active_db if path == "/api/memories/batch" else None)
+            token = db.graph_state() if db is not None else None
+            if token and token[-1]:
+                return refused
+            result = self._route_request(method, path, query, body, url_encoded=url_encoded,
+                                         mobile_peer=mobile_peer)
+            if epoch is not self._role_epoch:
+                return refused
+            if token and result[0] < 400 and (self.active_db is not db or db.graph_state() != token):
+                return refused
+            return result
+        finally:
+            if writing:
+                with self._role_lock:
+                    self._role_writes -= 1
+
+    def _failover_blocked(self) -> bool:
+        return (self._role_changing or not self._role_ready or self.memory_sync.failover_blocked())
+
+    def _route_request(
+        self,
+        method: str,
+        path: str,
+        query: Dict[str, Any],
+        body: Dict[str, Any],
+        *,
+        url_encoded: bool = False,
+        mobile_peer=None,
+    ) -> Any:
+        if (method == "POST" and path == "/api/memories"
+                and ("_mirror_operation" in body or "_mirror_cancel" in body)):
+            if not mobile_peer or query.get("_linked_memory") != ["1"]:
+                return 403, {"error": "memory_scope_missing"}
+            from .mirror_receipts import apply_manual
+            return apply_manual(self, mobile_peer, body)
+        if path == "/api/local/conflict-review":
+            if method != "POST":
+                return 405, {"error": "请求方式不支持。"}
+            if (mobile_peer is not None or query or
+                    (hasattr(self, "device_link") and self.device_link.is_client_mode())):
+                return 403, {"error": "请在主电脑本机核对。"}
+            from .memory_conflict_review import handle
+            db = self.main_db
+            with db._lock:
+                if db.get_settings().get("active_db_mode", "main") != "main":
+                    return 403, {"error": "请切回主记忆库后核对。"}
+                return handle(db, body)
+        if path == "/api/local/memory-review":
+            # Desktop read-only view. Never proxy a search or publish it to a
+            # peer, and never imply the local mirror is live host data.
+            if mobile_peer is not None or "_linked_memory" in query:
+                return 403, {"error": "请在桌面端本机回看。"}
+            if method != "POST":
+                return 405, {"error": "请求方式不支持。"}
+            from .memory_review import review_memories
+            deadline = time.perf_counter() + 4
+            try:
+                db = self._resolve_active_db_with_deadline(deadline)
+                code, result = review_memories(db, getattr(self, "memory_index", None), body)
+                if db is not self._resolve_active_db_with_deadline(deadline):
+                    return 409, {"error": "记忆库已切换，请刷新后重试。"}
+            except LockBudgetExceeded:
+                return 503, {"error": "记忆库正忙，请稍后再试。"}
+            if code == 200:
+                result["local_mirror"] = bool(db is self.main_db and hasattr(self, "device_link")
+                                              and self.device_link.is_client_mode())
+            return code, result
         if path.startswith("/api/desktop-assistant/"):
             if mobile_peer is not None:
                 return 403, {"error": "仅限桌面端"}
@@ -890,24 +1080,45 @@ class EDCACoreApp:
             return self.mobile_chat.handle(method, path, body, mobile_peer)
         if path.startswith("/api/device-link/"):
             action = path[len("/api/device-link/"):]
-            code, resp = self.device_link.handle(method, action, body)
+            if action == "role" and method == "POST" and hasattr(self, "_role_lock"):
+                try:
+                    code, resp = self.device_link.handle(method, action, body)
+                finally:
+                    # Outside DeviceLink.lock, even if a restart failed after
+                    # the new config was persisted. A failure stays closed.
+                    self.memory_sync.on_role_changed()
+                    self._role_ready = True
+                if code == 200 and isinstance(resp, dict) and "mirror_sync" in resp:
+                    resp["mirror_sync"] = self.memory_sync.status()
+            else:
+                code, resp = self.device_link.handle(method, action, body)
             if action == "role" and code == 200 and hasattr(self, "_auto_load_models"):
                 if not self.device_link.is_client_mode():
                     if hasattr(self, "memory_sync"):
                         self.memory_sync.stop()
                     self._ensure_local_models_loaded()
+                    self._start_index_prime()
                 elif self._auto_load_models and os.environ.get("EDCA_DISABLE_MIRROR_SYNC") != "1":
                     if hasattr(self, "memory_sync"):
                         self.memory_sync.start()
                         self.memory_sync.trigger_soon(1.0)
             return (code, resp)
         is_client = hasattr(self, "device_link") and self.device_link.is_client_mode()
-        if is_client:
+        demo_local = (is_client and (path == "/api/spaces" or path.startswith("/api/memories")
+                      or path.startswith("/api/agent/")) and self.main_db.get_settings().get("active_db_mode") == "demo")
+        if is_client and not demo_local:
             proxied = self._proxy_client_mode_request(method, path, query, body)
             if proxied is not None:
                 return proxied
+            if ((path == "/api/spaces" or path.startswith(("/api/memories", "/api/agent/")))
+                    and getattr(self.main_db, "failover_blocked", lambda: False)()):
+                return 403, {"ok": False, "error": "offline_memory_unavailable",
+                             "hint": "主电脑的可见范围已变化，请连接主电脑重新同步。"}
+            if method == "POST" and path in ("/api/memories/fuse", "/api/memories/fuse/preview"):
+                return 503, {"error": "请连接主电脑核对来源后再融合，原始记忆未改动。",
+                             "code": "fusion_requires_host"}
         result = self._handle_local_request(method, path, query, body, url_encoded=url_encoded)
-        if is_client and hasattr(self, "memory_sync"):
+        if is_client and not demo_local and hasattr(self, "memory_sync"):
             self._record_client_failover_mutation(method, path, body, result)
         return result
 
@@ -984,32 +1195,90 @@ class EDCACoreApp:
             self.main_db.update_settings({"active_db_mode": "main"})
             return (200, {"cleared": True, "mode": "main"})
 
+        linked = query.get("_linked_memory") == ["1"]
+        if linked and (path == "/api/spaces" or path.startswith("/api/memories")):
+            cfg = self.main_db.get_settings()
+            if cfg.get("private_mode") or cfg.get("active_db_mode") == "demo":
+                return 403, {"error": "blocked_private_mode" if cfg.get("private_mode") else "demo_isolated"}
+            if method == "POST" and path == "/api/memories":
+                if not any(s["space_id"] == body.get("space_id", "personal") and not s.get("excluded")
+                           for s in self.main_db.list_spaces()):
+                    return 403, {"error": "space_excluded"}
+            if path == "/api/memories/conflicts":
+                return 403, {"error": "local_review_required"}
+            if method in ("POST", "PATCH", "DELETE") and path.startswith("/api/memories/") and (
+                    method != "POST" or path.endswith("/pin")):
+                db = self.active_db
+                candidate = db.get_memory(path.split("/")[3], include_vectors=False)
+                if (not candidate or not shareable(candidate) or not any(
+                        s["space_id"] == candidate["space_id"] and not s.get("excluded") for s in db.list_spaces())):
+                    return 404, {"error": "memory_not_found"}
         if method == "GET" and path == "/api/spaces":
-            return (200, {"spaces": self.active_db.list_spaces()})
+            spaces = self.active_db.list_spaces()
+            if linked:
+                spaces = [s if not s.get("excluded") else {"space_id": s["space_id"], "excluded": True}
+                          for s in spaces]
+            return (200, {"spaces": spaces})
         if method == "POST" and path == "/api/spaces":
             return (201, {"space": self.active_db.create_space(body.get("name", "未命名项目"), body.get("kind", "project"), body.get("description", ""), body.get("space_id"))})
 
         if method == "GET" and path == "/api/memories/graph":
-            return (200, self._build_memory_graph(query.get("space", ["all"])[0], query.get("q", [""])[0].strip()))
+            db = self.active_db
+            light = query.get("view") == ["stars"]
+            for _ in range(2):
+                start = db.graph_state()
+                if start[-1]:
+                    break
+                graph = self._build_memory_graph(query.get("space", ["all"])[0],
+                    query.get("q", [""])[0].strip(), known=query.get("known", [""])[0],
+                    linked=linked, light=light, db=db)
+                if self.active_db is not db:
+                    break
+                if linked and self.main_db.get_settings().get("private_mode"):
+                    return 403, {"error": "blocked_private_mode"}
+                end = db.graph_state()
+                if start == end:
+                    return 200, graph
+                if start[-2] != end[-2]:
+                    break
+            return 409, {"error": "记忆范围已变化，请刷新。", "code": "scope_changed"}
 
-        if method == "POST" and path == "/api/memories/fuse":
-            return self._fuse_memories(body)
+        if method == "POST" and path in ("/api/memories/fuse", "/api/memories/fuse/preview"):
+            return self._fuse_memories(body, preview=path.endswith("/preview"))
 
         if method == "GET" and path == "/api/memories/manifest":
             space = query.get("space", ["all"])[0]
             tab = query.get("tab", ["all"])[0]
             agent = query.get("agent", ["all"])[0]
-            manifest = self.active_db.list_memory_manifest_filtered(space_id=space, tab=tab, source_agent=agent)
-            return (200, {"items": manifest, "total": len(manifest)})
+            mirror = (query.get("mirror") == ["1"] and space == tab == agent == "all")
+            try:
+                db = self.active_db
+                manifest = db.list_memory_manifest_filtered(space_id=space, tab=tab, source_agent=agent,
+                                                            include_superseded=mirror)
+            except RuntimeError as exc:
+                if str(exc) not in ("manifest_uncommitted", "manifest_changed"):
+                    raise
+                return 409, {"error": "manifest_changed", "retryable": True}
+            if self.active_db is not db or (linked and self.main_db.get_settings().get("private_mode")):
+                return 403, {"error": "blocked_private_mode"}
+            return (200, {"items": manifest, "total": len(manifest), "mirror": mirror,
+                          **({"mirror_host_id": self.mirror_host_id} if mirror and hasattr(self, "mirror_host_id") else {})})
 
         if method == "POST" and path == "/api/memories/batch":
             raw_ids = body.get("ids") if isinstance(body, dict) else None
             if not isinstance(raw_ids, list):
                 return (400, {"error": "ids must be a list"})
             ids = [str(x).strip() for x in raw_ids if isinstance(x, str) and x.strip()][:100]
-            found = self.active_db.get_memories_by_ids(ids, include_vectors=False)
+            db = self.active_db
+            with db._lock:
+                visible = {s["space_id"] for s in db.list_spaces() if not s.get("excluded")}
+                mask = view_exclusions(db) if linked else ()
+                found = [m for m in db.get_memories_by_ids(ids, include_vectors=False, include_deliveries=not linked)
+                         if m["space_id"] in visible and (not linked or
+                            (m["memory_id"] not in mask and shareable(m)))]
             for m in found:
                 m.pop("_vector", None)
+                m["revision"] = mirror_revision(m)
             return (200, {"memories": found})
 
         if method == "GET" and path == "/api/memories":
@@ -1037,6 +1306,7 @@ class EDCACoreApp:
                     "retryable": bool(res.get("retryable", status in ("timeout_busy", "busy_transaction"))),
                     "timed_out": bool(res.get("timed_out", status == "timeout_busy")),
                     "close_reason": res.get("close_reason"),
+                    **({"hint": res["hint"]} if res.get("hint") else {}),
                     "retrieval_mode": res.get("retrieval_mode"),
                     "semantic_executed": bool(res.get("semantic_executed", False)),
                     "degraded": bool(res.get("degraded", False)),
@@ -1053,27 +1323,47 @@ class EDCACoreApp:
                     return (403, {"memories": [], "error": status, **meta_out})
                 item_by_id = {it["memory_id"]: it for it in res["items"]}
                 mems = t_db.get_memories_by_ids([it["memory_id"] for it in res["items"]], include_vectors=False)
+                if linked:
+                    mems = [m for m in mems if shareable(m)]
                 for m in mems:
                     m.pop("_vector", None)
+                    if linked:
+                        m.pop("deliveries", None)
+                    m["revision"] = mirror_revision(m)
                     it = item_by_id.get(m["memory_id"])
                     if it:
                         m["search_clues"], m["raw_score"] = it["match_clues"], it["raw_score"]
                 return (200, {"memories": mems, **meta_out})
-            mems = self.active_db.list_memories(space_id=space, tab=tab, source_agent=agent, include_vectors=False)
+            db = self.active_db
+            with db._lock:
+                mems = db.list_memories(space_id=space, tab=tab, source_agent=agent,
+                                        include_vectors=False, include_deliveries=not linked)
+                if linked:
+                    visible = {s["space_id"] for s in db.list_spaces() if not s.get("excluded")}
+                    mems = [m for m in mems if m["space_id"] in visible and shareable(m)]
             for m in mems:
                 m.pop("_vector", None)
+                m["revision"] = mirror_revision(m)
             return (200, {"memories": mems, "retrieval_mode": self.bge_holder.info()["retrieval_mode"]})
 
         if method == "POST" and path == "/api/memories":
+            if body.get("kind") == "fused":
+                return 400, {"error": "fusion_preview_required"}
             raw_kw = body.get("keywords")
             clean_kw = sanitize_semantic_tags(raw_kw, max_count=8, drop_noise=False) if isinstance(raw_kw, list) else []
             raw_ent = body.get("entities")
             clean_ent = sanitize_semantic_tags(raw_ent, max_count=16, drop_noise=False) if isinstance(raw_ent, list) else []
-            m = self.active_db.create_memory(
+            summary = body.get("summary") or body.get("text", "")[:120]
+            quote = body.get("text") or body.get("verbatim_quote", "")
+            if not isinstance(summary, str) or not summary.strip() or not isinstance(quote, str):
+                return 400, {"error": "记忆内容不能为空。"}
+            db = self.active_db
+            vector, model = _manual_vector(self, quote or summary)
+            m = db.create_memory(
                 body.get("space_id", "personal"),
-                body.get("summary") or body.get("text", "")[:120],
-                body.get("text") or body.get("verbatim_quote", ""),
+                summary, quote,
                 "manual", "user", body.get("kind", "fact"),
+                vector=vector, vector_model=model,
                 keywords=clean_kw,
                 pinned=bool(body.get("pinned", False)),
                 category=str(body.get("category") or ""),
@@ -1082,8 +1372,12 @@ class EDCACoreApp:
                 entities=clean_ent,
                 curation_status=str(body.get("curation_status") or "user_confirmed"),
             )
-            if m:
-                m.pop("_vector", None)
+            if not m:
+                return 409, {"error": "space_or_source_unavailable"}
+            m.pop("_vector", None)
+            if linked:
+                m.pop("deliveries", None)
+            m["revision"] = mirror_revision(m)
             return (201, {"memory": m})
 
         if method == "PATCH" and path.startswith("/api/memories/") and path.endswith("/metadata"):
@@ -1091,12 +1385,12 @@ class EDCACoreApp:
             old = self.active_db.get_memory(mid)
             if not old:
                 return (404, {"error": "memory_not_found"})
+            if old.get("kind") == "fused":
+                return 409, {"error": "融合摘要需要重新核对来源，请在融合工坊操作。"}
             new_sum = body.get("summary")
             new_vec, new_vmodel = None, None
             if isinstance(new_sum, str) and new_sum.strip() and new_sum.strip() != old["summary"]:
-                if self.bge_holder.status == "ready" and self.bge_holder.adapter is not None:
-                    vecs, _ = self.bge_holder.adapter.encode_memories([new_sum.strip()])
-                    new_vec, new_vmodel = vecs[0], self.bge_holder.adapter.model_path
+                new_vec, new_vmodel = _manual_vector(self, new_sum.strip())
             else:
                 new_sum = None
             m = self.active_db.update_memory_metadata(
@@ -1113,6 +1407,9 @@ class EDCACoreApp:
             )
             if m:
                 m.pop("_vector", None)
+                if linked:
+                    m.pop("deliveries", None)
+                m["revision"] = mirror_revision(m)
             return (200 if m else 404, {"memory": m})
 
         if method == "GET" and path == "/api/memories/conflicts":
@@ -1173,21 +1470,49 @@ class EDCACoreApp:
             return (200, {"tasks": [dict(r) for r in rows]})
 
         if method == "POST" and path.startswith("/api/memories/") and path.endswith("/revise"):
-            m = self.active_db.revise_memory(
-                path.split("/")[3],
-                body.get("summary", ""),
-                body.get("verbatim_quote"),
-                body.get("effective_at"),
-                source_message_id=body.get("source_message_id"),
+            if body.get("effective_at") is not None and safe_parse_dt(body.get("effective_at")) is None:
+                return 400, {"error": "生效时间无效，请检查日期、时区和时间。"}
+            db = self.active_db
+            original = db.get_memory(path.split("/")[3], include_vectors=False)
+            if not original:
+                return 404, {"error": "memory_not_found"}
+            if original.get("kind") == "fused":
+                return 409, {"error": "融合摘要需重新核对来源，不能改写为原始记忆。"}
+            summary, quote = body.get("summary"), body.get("verbatim_quote")
+            if (not isinstance(summary, str) or not summary.strip() or
+                    (quote is not None and (not isinstance(quote, str) or not quote.strip()))):
+                return 400, {"error": "修正内容不能为空。"}
+            revision = mirror_revision(original)
+            if body.get("expected_revision", revision) != revision:
+                return 409, {"error": "记录已变化，请重新核对后修正。"}
+            vector, model = _manual_vector(self, quote or summary)
+            m = db.revise_memory(
+                path.split("/")[3], summary, quote, body.get("effective_at"),
+                source_message_id=body.get("source_message_id"), expected_revision=revision,
+                vector=vector, vector_model=model,
             )
+            if m is None:
+                return 409, {"error": "记录或来源已变化，请重新核对后修正。"}
             if m:
                 m.pop("_vector", None)
+                if linked:
+                    m.pop("deliveries", None)
+                m["revision"] = mirror_revision(m)
             return (200 if m else 404, {"memory": m})
 
         if method == "POST" and path.startswith("/api/memories/") and path.endswith("/pin"):
-            m = self.active_db.confirm_or_pin_memory(path.split("/")[3], pinned=body.get("pinned"), confirm=bool(body.get("confirm", False)))
+            confirm, pin = body.get("confirm", False), body.get("pinned")
+            if type(confirm) is not bool or (pin is not None and type(pin) is not bool) or (not confirm and pin is None):
+                return 400, {"error": "请选择固定或确认内容。"}
+            m = self.active_db.confirm_or_pin_memory(
+                path.split("/")[3], pinned=pin, confirm=confirm, expected_revision=body.get("expected_revision"))
+            if not m and (confirm or "expected_revision" in body):
+                return 409, {"error": "记录或关联已变化，请重新核对。"}
             if m:
                 m.pop("_vector", None)
+                if linked:
+                    m.pop("deliveries", None)
+                m["revision"] = mirror_revision(m)
             return (200 if m else 404, {"memory": m})
 
         if method == "DELETE" and path.startswith("/api/memories/"):
@@ -1553,6 +1878,15 @@ class EDCACoreApp:
             })
         if method == "POST" and path == "/api/agent/retrieve":
             t_r0 = time.perf_counter()
+            from .recall_rules import checked_as_of, checked_focus
+            try:
+                as_of = checked_as_of(body["as_of"]) if body.get("as_of") is not None else None
+                if "focus_tags" in body:
+                    if body["focus_tags"] is None:
+                        raise ValueError("范围标签不可为空")
+                    checked_focus(body["focus_tags"])
+            except ValueError as e:
+                return 400, {"error": str(e), "status": "invalid_search_scope"}
             rem_ms = body.get("remaining_budget_ms")
             rem_f = float(rem_ms) if isinstance(rem_ms, (int, float)) and not isinstance(rem_ms, bool) else None
             r_dl = t_r0 + (min(0.8, max(0.0, rem_f / 1000.0)) if rem_f is not None else 0.8)
@@ -1578,7 +1912,8 @@ class EDCACoreApp:
                 body.get("session_id", "default"),
                 body.get("recent_history", []),
                 body.get("query_time"),
-                body.get("as_of"),
+                as_of,
+                focus_tags=body.get("focus_tags"),
                 record_delivery=bool(body.get("record_delivery", True)),
                 explicit_search=bool(body.get("explicit_search", False)),
                 auto_inject=body.get("auto_inject") if "auto_inject" in body else None,
@@ -1699,6 +2034,8 @@ class EDCACoreApp:
         if path.startswith("/api/desktop-assistant/"):
             da = self._ensure_desktop_assistant()
             if method == "GET" and path == "/api/desktop-assistant/status":
+                if query.get("view") == ["panel"]:
+                    return (200, da.panel_status())
                 return (200, da.get_status(remote=False))
             if method == "PATCH" and path == "/api/desktop-assistant/config":
                 res = da.update_config(body if isinstance(body, dict) else {})
@@ -1740,6 +2077,17 @@ class EDCACoreApp:
             # Skydive trimmed SayHand Rust voice-control endpoints (localhost only)
             if method == "GET" and path == "/api/desktop-assistant/skydive/status":
                 return (200, da.get_skydive_status())
+            if method == "GET" and path == "/api/desktop-assistant/skydive/live":
+                return (200, da.get_skydive_live())
+            if method == "POST" and path == "/api/desktop-assistant/skydive/preview-command":
+                res = da.preview_command(body.get("text"))
+                return (200 if res["ok"] else 400, res)
+            if method == "POST" and path == "/api/desktop-assistant/skydive/screen-pause":
+                res = da.set_skydive_screen_pause(body.get("paused"), body.get("session_id"))
+                return (200 if res.get("ok") else 409, res)
+            if method == "POST" and path == "/api/desktop-assistant/skydive/quick-start":
+                res = da.quick_start_skydive(body.get("mode"), sim_mode=body.get("sim_mode") is True)
+                return (200 if res.get("ok") else 409, res)
             if method == "GET" and path == "/api/desktop-assistant/skydive/model":
                 refresh = query.get("refresh", ["0"])[0] in ("1", "true", "yes")
                 return (200, da.get_skydive_model_config(refresh=refresh))
@@ -1757,12 +2105,15 @@ class EDCACoreApp:
                 )
                 return (200 if res.get("ok") else 409, res)
             if method == "POST" and path == "/api/desktop-assistant/skydive/preview-effect":
-                res = da.preview_skydive_typing(str(body.get("text") or ""))
+                res = da.preview_skydive_typing(str(body.get("text") or ""),
+                                                 require_active=body.get("require_active") is True)
                 return (200 if res.get("ok") else 409, res)
             if method == "POST" and path == "/api/desktop-assistant/skydive/start":
                 res = da.start_skydive(
                     sim_mode=bool(body.get("sim_mode", False)),
                     start_mic=bool(body.get("start_mic", True)),
+                    continuous_voice=False if body.get("continuous_voice") is False else None,
+                    start_paused=body.get("start_paused") is True,
                 )
                 return (200 if res.get("ok") else 409, res)
             if method == "POST" and path == "/api/desktop-assistant/skydive/stop":
@@ -1773,7 +2124,7 @@ class EDCACoreApp:
                 return (200, res)
             if method == "POST" and path == "/api/desktop-assistant/skydive/command":
                 sky = da._skydive
-                if sky is None or not sky.get_status().get("active"):
+                if sky is None or not sky.active:
                     return (409, {"ok": False, "error": "skydive_session_not_active"})
                 res = sky.execute_voice_command(
                     str(body.get("text") or ""),
@@ -1785,6 +2136,7 @@ class EDCACoreApp:
                 res = da.open_skydive_input_bar(
                     visible=bool(body.get("visible", True)),
                     focus=bool(body.get("focus", True)),
+                    require_active=body.get("require_active") is True,
                 )
                 return (200 if res.get("ok") else 409, res)
             if method == "POST" and path == "/api/desktop-assistant/skydive/authorize-app":
@@ -2391,7 +2743,28 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
             if not verify_token(self.headers.get("X-EDCA-Token"), app.master_secret):
                 self.close_connection = self.close_connection or bool(clen)
                 self._send_json(401, {"error": "unauthorized_local_ipc"})
+                # Windows can abort the response when a loopback POST is
+                # closed with unread data. Discard a small, framed body only
+                # after replying, without parsing or extending the request.
+                if 0 < clen <= 131072:
+                    until = time.monotonic() + 0.10
+                    try:
+                        while clen:
+                            wait = until - time.monotonic()
+                            if wait <= 0:
+                                break
+                            self.connection.settimeout(wait)
+                            part = self.rfile.read1(min(clen, 16384))
+                            if not part:
+                                break
+                            clen -= len(part)
+                    except OSError:
+                        pass
                 return
+            # Bridges already running during an upgrade can cache a dead socket
+            # forever. Tell those clients to close after each agent response.
+            if parsed.path.startswith("/api/agent/") and self.headers.get("X-EDCA-Idle-Aware") != "1":
+                self.close_connection = True
             try:
                 body = json.loads(self.rfile.read(clen).decode("utf-8")) if clen > 0 else {}
                 if not isinstance(body, dict):

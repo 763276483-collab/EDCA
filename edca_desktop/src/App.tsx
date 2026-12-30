@@ -5,11 +5,9 @@ import {
   Check,
   Edit3,
   GitMerge,
-  Layers,
   PanelRightClose,
   Pin,
   Plus,
-  Search,
   Sparkles,
   Trash2,
   X,
@@ -17,16 +15,24 @@ import {
 import {
   CURATION_STATUS_LABELS,
   edcaApi,
+  type FusionSubmission,
   FusionSuggestion,
   GraphEdge,
+  type GraphMatch,
   initEndpoint,
   MemoryItem,
   RECOMMENDED_CATEGORIES,
 } from "./api/edcaClient";
 import { KindFilter, MemoryStarfield, getClusterKey, getKindLabel } from "./components/MemoryStarfield";
+import { MemoryIndex, initialIndex } from "./components/MemoryIndex";
+import { FusionLineage } from "./components/FusionLineage";
+import { assessmentLabel, fusionSelection, fusionSpaces, isFusionSource, MAX_FUSION_SOURCES } from "./components/fusion";
 import { kinds } from "./components/constellation";
 import type { SettingsToolKey } from "./pages/SettingsPage";
+import { SkydiveControl } from "./skydive/SkydiveControl";
+import { reloadAssistant, type SettingsTarget } from "./skydive/state";
 
+const ConflictReview = lazy(() => import("./components/ConflictReview").then(m => ({ default: m.ConflictReview })));
 const FusionModal = lazy(() => import("./components/FusionModal").then((m) => ({ default: m.FusionModal })));
 const FusionWorkbenchPage = lazy(() => import("./pages/FusionWorkbenchPage").then((m) => ({ default: m.FusionWorkbenchPage })));
 const ConnectionsPage = lazy(() => import("./pages/ConnectionsPage").then((m) => ({ default: m.ConnectionsPage })));
@@ -65,7 +71,7 @@ type NavKey = (typeof TOP_NAV)[number][0];
 const SETTINGS_TOOL_META: Record<SettingsToolKey, { title: string; hint: string }> = {
   fusion: {
     title: "融合工坊",
-    hint: "把分散在不同 AI 中的同类记忆合并成一条带完整原话谱系的综合记忆。",
+    hint: "核对同一空间的来源，保存可追溯的摘要。",
   },
   sessions: {
     title: "已归档会话（原文底稿）",
@@ -97,8 +103,11 @@ export const App: React.FC = () => {
   // Graph state
   const [nodes, setNodes] = useState<MemoryItem[]>([]);
   const [edges, setEdges] = useState<GraphEdge[]>([]);
-  const [suggestions, setSuggestions] = useState<FusionSuggestion[]>([]);
-  const [selected, setSelected] = useState<MemoryItem | null>(null);
+  const [graphSuggestions, setSuggestions] = useState<FusionSuggestion[]>([]);
+  const [selection, setSelected] = useState<MemoryItem | null>(null);
+  const [detail, setDetail] = useState<{ node: MemoryItem; row?: MemoryItem; error?: string } | null>(null);
+  const [detailAttempt, retryDetail] = useState(0);
+  const selected = (detail && detail.node === selection && detail.row) || selection;
 
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
   const [fusionView, setFusionView] = useState(false);
@@ -107,16 +116,23 @@ export const App: React.FC = () => {
   const graphRequest = useRef(0);
   const graphAbort = useRef<AbortController | null>(null);
   const hasLoadedGraph = useRef(false);
+  const graphRevision = useRef("");
+  const [matches, setMatches] = useState<Map<string, GraphMatch>>(new Map());
   const skipInitialScopeFetch = useRef(false);
   const scope = useRef({ space: activeSpace, q: query });
   // Inspector panel
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<"detail" | "list" | "suggestions">("detail");
-  const [listFilter, setListFilter] = useState<"all" | "fused" | "pinned" | "pending_semantic" | "pending_confirm">("all");
+  const [indexState, setIndexState] = useState(initialIndex);
   const [showWhy, setShowWhy] = useState(false);
-  const [revising, setRevising] = useState(false);
+  const [revising, setRevising] = useState<{ id: string; revision: string } | null>(null);
+  const mutationId = useRef(0);
+  const [mutating, setMutating] = useState(false);
+  const [actionError, setActionError] = useState("");
   const [reviseText, setReviseText] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<MemoryItem | null>(null);
+  const selectedFusion = selected && (!!selected.fusion || getClusterKey(selected) === "fused");
+  const removingFusion = deleteTarget && (!!deleteTarget.fusion || getClusterKey(deleteTarget) === "fused");
 
   // Inline semantic tags & metadata editor
   const [editingMeta, setEditingMeta] = useState(false);
@@ -130,12 +146,12 @@ export const App: React.FC = () => {
 
   // Memory Fusion interactive state
   const [fusionPickMode, setFusionPickMode] = useState(false);
-  const [fusionDraftIds, setFusionDraftIds] = useState<string[]>([]);
-  const [fusionModalConfig, setFusionModalConfig] = useState<{
-    sourceIds: string[];
-    topic?: string;
-    summary?: string;
-  } | null>(null);
+  const [draft, setDraft] = useState({ ids: [] as string[], note: "" });
+  const fusionDraftIds = draft.ids;
+  const setFusionDraftIds = (ids: string[]) => setDraft({ ids, note: "" });
+  const [comparison, setComparison] = useState<{ space: string; memory: string } | null>(null);
+  const canCompare = !!health && health.device_role !== "client" && health.active_db_mode !== "demo";
+  const [fusionModalIds, setFusionModalIds] = useState<string[] | null>(null);
   const [recentFusedId, setRecentFusedId] = useState<string | null>(null);
 
   // Quick Add Memory modal
@@ -146,104 +162,47 @@ export const App: React.FC = () => {
   const [newMemCategory, setNewMemCategory] = useState("其他事实");
   const [newMemTags, setNewMemTags] = useState("");
 
-  // Skydive top-bar 1-click toggle state
-  const [skydiveActive, setSkydiveActive] = useState(false);
-  const [skydiveHotkey, setSkydiveHotkey] = useState("F8");
-  const [skydiveModelLabel, setSkydiveModelLabel] = useState("本地规则（离线）");
-  const [skydiveBusy, setSkydiveBusy] = useState(false);
-  const [skydiveBanner, setSkydiveBanner] = useState<string>("");
-  const skydiveRefreshId = useRef(0);
-  const [skydiveMic, setSkydiveMic] = useState(false);
-
-  const refreshSkydive = useCallback(async () => {
-    const id = ++skydiveRefreshId.current;
-    try {
-      const st = await edcaApi.getDesktopAssistantStatus();
-      if (id !== skydiveRefreshId.current) return;
-      setSkydiveActive(Boolean(st?.skydive?.active));
-      setSkydiveMic(Boolean(st?.skydive?.mic_enabled));
-      if (!st?.skydive?.active) setSkydiveBanner(prev => prev.startsWith("Skydive 已开启") ? "" : prev);
-      setSkydiveHotkey(st?.ptt_hotkey || "F8");
-      setSkydiveModelLabel(st?.model?.display_label || st?.skydive?.model?.display_label || "本地规则（离线）");
-    } catch {
-      // keep previous UI state on transient error
-    }
+  const [settingsJump, setSettingsJump] = useState<{ target: SettingsTarget } | null>(null);
+  const openSkydiveSettings = useCallback((target: SettingsTarget) => {
+    setStudyOpen(false);
+    setNav("settings");
+    setSettingsTool(null);
+    setSettingsJump({target});
   }, []);
-
-  const handleToggleSkydive = async () => {
-    if (skydiveBusy) return;
-    setSkydiveBusy(true);
-    const next = !skydiveActive;
-    ++skydiveRefreshId.current;
-    try {
-      const res = await edcaApi.skydiveToggle(next);
-      ++skydiveRefreshId.current;
-      const isNowOn = Boolean(res?.active ?? next);
-      setSkydiveMic(Boolean(res?.status?.mic_enabled));
-      setSkydiveActive(isNowOn);
-      if (res?.assistant_status?.ptt_hotkey) {
-        setSkydiveHotkey(res.assistant_status.ptt_hotkey);
-      }
-      const mLabel = res?.assistant_status?.model?.display_label || skydiveModelLabel || "本地规则（离线）";
-      if (res?.assistant_status?.model?.display_label) {
-        setSkydiveModelLabel(res.assistant_status.model.display_label);
-      }
-      window.dispatchEvent(new CustomEvent("edca:skydive-change"));
-      if (isNowOn) {
-        const hk = res?.assistant_status?.ptt_hotkey || skydiveHotkey || "F8";
-        setSkydiveBanner(
-          res?.status?.mic_enabled === false
-            ? "Skydive 已开启，麦克风不可用。请使用悬浮打字条或在设置中检查语音模型。"
-            : res?.hotkey_conflict
-            ? `Skydive 已开启，但热键 ${hk} 冲突，请点右侧「热键与设置」更换。`
-            : res?.status?.continuous_voice
-            ? "Skydive 已开启连续说话。可在设置中关闭连续收音，按 Ctrl+Alt+Esc 中断操作。"
-            : `Skydive 已开启 · 当前模型：${mLabel} · 按住 ${hk} 说话、松开执行，Ctrl+Alt+Esc 随时中断。`
-        );
-      } else {
-        setSkydiveBanner("");
-      }
-    } catch {
-      setSkydiveBanner("Skydive 状态切换失败，请检查本机后台。");
-      void refreshSkydive();
-    } finally {
-      setSkydiveBusy(false);
-    }
-  };
-
-  const handleQuickStopSkydive = async () => {
-    if (skydiveBusy) return;
-    setSkydiveBusy(true);
-    try {
-      await edcaApi.skydiveStop("topbar_stop", false);
-      setSkydiveBanner("已立即停止当前 Skydive 动作队列（不自动恢复）。");
-    } finally {
-      setSkydiveBusy(false);
-    }
-  };
-
-  const handlePreviewSkydiveTyping = async () => {
-    try {
-      await edcaApi.skydivePreviewEffect();
-    } catch {
-      setSkydiveBanner("屏幕打字预览启动失败，请确认 Skydive 已开启。");
-    }
-  };
-
-  const handleOpenSkydiveInputBar = async () => {
-    try {
-      await edcaApi.skydiveInputBar({ visible: true, focus: true });
-    } catch {
-      setSkydiveBanner("悬浮打字条打开失败，请确认 Skydive 已开启。");
-    }
-  };
 
   const applyTheme = useCallback((t: string) => {
     const resolved = t === "light" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", resolved);
   }, []);
 
-  const refreshGraph = useCallback(async (opts?: { silent?: boolean }) => {
+  const changingHost = useRef(false);
+  const clearMemoryView = useCallback((reset: boolean) => {
+    graphRequest.current++;
+    graphAbort.current?.abort();
+    graphRevision.current = "";
+    hasLoadedGraph.current = false;
+    setMatches(new Map());
+    setNodes([]); setEdges([]); setSuggestions([]); setSelected(null);
+    setDetail(null); setDeleteTarget(null); setRevising(null); setReviseText("");
+    mutationId.current++; setMutating(false); setActionError("");
+    setInspectorOpen(false); setInspectorTab("detail"); setShowWhy(false);
+    setIndexState(initialIndex); setEditingMeta(false); setEditKeywords([]);
+    setNewTagInput(""); setEditEntitiesText(""); setMetaError("");
+    setDraft({ ids: [], note: "" }); setFusionPickMode(false);
+    setFusionModalIds(null); setRecentFusedId(null); setComparison(null);
+    setKindFilter("all"); setFusionView(false);
+    if (reset) {
+      setSpaces([]);
+      setShowAddModal(false); setNewMemText(""); setNewMemTags(""); setNewMemSpace("personal");
+      // Replace the ref in the same tick. React may render the old scope
+      // until the next commit, even after the backend has switched hosts.
+      scope.current = { space: "all", q: "" };
+      setQuery(""); setActiveSpace("all");
+    }
+  }, []);
+
+  const refreshGraph = useCallback(async (opts?: { silent?: boolean, afterRevision?: {oldId: string, newId: string, ticket: number} }) => {
+    if (changingHost.current) return;
     const params = scope.current;
     const request = ++graphRequest.current;
     graphAbort.current?.abort();
@@ -251,35 +210,64 @@ export const App: React.FC = () => {
     graphAbort.current = ctrl;
     if (!opts?.silent) setGraphState("loading");
     try {
-      const g = await edcaApi.getMemoryGraph(params, ctrl.signal);
+      const g = await edcaApi.refreshMemoryGraph(params, graphRevision.current, ctrl.signal);
       if (request !== graphRequest.current || params !== scope.current) return;
+      if ("matches" in g) {
+        if (!graphRevision.current || g.revision !== graphRevision.current) throw new Error("graph_revision_mismatch");
+        setMatches(new Map(g.matches.map(m => [m.memory_id, m])));
+        setGraphState("ready");
+        return;
+      }
       hasLoadedGraph.current = true;
+      graphRevision.current = g.stats.revision || "";
+      setMatches(new Map(g.nodes.filter(n => n.match_score).map(n => [n.memory_id, {
+        memory_id: n.memory_id, match_score: n.match_score || 0, match_clues: n.match_clues || [],
+      }])));
       setNodes(g.nodes);
       setEdges(g.edges);
       setSuggestions(g.suggestions);
-      if (g.spaces.length > 0) setSpaces(g.spaces);
-      setSelected(prev => prev ? g.nodes.find(n => n.memory_id === prev.memory_id) || null : null);
+      setSpaces(g.spaces);
+      const move = opts?.afterRevision;
+      const activeEdit = move && move.ticket === mutationId.current ? move : undefined;
+      setSelected(prev => {
+        if (!prev) return null;
+        const id = activeEdit?.oldId === prev.memory_id ? activeEdit.newId : prev.memory_id;
+        return g.nodes.find(n => n.memory_id === id) ?? null;
+      });
       setGraphState("ready");
+      return g.nodes;
     } catch (err: any) {
       if (err?.name === "AbortError" || ctrl.signal.aborted) return;
       if (request !== graphRequest.current || params !== scope.current) return;
-      if (!opts?.silent) {
+      const denied = [401, 403, 409].includes(err?.status) || err?.code === "scope_changed";
+      if (denied || !opts?.silent) {
+        clearMemoryView(denied);
         setGraphState("error");
-        setNodes([]); setEdges([]); setSuggestions([]); setSelected(null);
       }
     }
-  }, []);
+  }, [clearMemoryView]);
 
   const refreshStatus = useCallback(async () => {
     const [h, st] = await Promise.all([edcaApi.health(), edcaApi.getSettings()]);
     setHealth(h);
     applyTheme(st.settings?.theme || "dark");
-    void refreshSkydive();
-  }, [applyTheme, refreshSkydive]);
+  }, [applyTheme]);
 
   const refreshAll = useCallback(async () => {
     await Promise.all([refreshStatus(), refreshGraph()]);
   }, [refreshStatus, refreshGraph]);
+
+  const onDeviceChanged = useCallback((phase: "start" | "ready" | "sync") => {
+    if (phase === "start") {
+      changingHost.current = true;
+      clearMemoryView(true);
+      setGraphState("loading");
+      return;
+    }
+    if (phase === "ready") changingHost.current = false;
+    void refreshGraph();
+    void refreshStatus().catch(() => setHealth(null));
+  }, [clearMemoryView, refreshGraph, refreshStatus]);
 
   const connect = useCallback(async () => {
     setGraphState("loading");
@@ -297,31 +285,15 @@ export const App: React.FC = () => {
   useEffect(() => { void connect(); }, [connect]);
 
   useEffect(() => {
-    const onSync = () => { void refreshSkydive(); };
-    const onFocus = () => { if (!document.hidden && !skydiveBusy) onSync(); };
-    window.addEventListener("edca:skydive-change", onSync);
-    window.addEventListener("focus", onFocus);
-    return () => {
-      window.removeEventListener("edca:skydive-change", onSync);
-      window.removeEventListener("focus", onFocus);
-    };
-  }, [refreshSkydive, skydiveBusy]);
-
-  useEffect(() => {
     const w = window as unknown as {
       __EDCA_TRAY_ACTION__?: (mode: "15m" | "manual" | "private" | "resume" | "desktop_longlong") => void;
     };
     w.__EDCA_TRAY_ACTION__ = (mode) => {
       if (mode === "desktop_longlong") {
-        setNav("settings");
-        setSettingsTool(null);
-        setTimeout(() => {
-          document.getElementById("skydive-settings")?.scrollIntoView({ block: "nearest" });
-        }, 60);
-        void edcaApi.skydiveToggle(true).then(() => {
-          void refreshSkydive();
-          window.dispatchEvent(new CustomEvent("edca:skydive-change"));
-        }).catch(() => {});
+        openSkydiveSettings("skydive-settings");
+        void edcaApi.skydiveToggle(true).then(() => reloadAssistant()).catch(() => {
+          window.dispatchEvent(new CustomEvent("edca:skydive-open"));
+        });
         return;
       }
       edcaApi
@@ -332,7 +304,7 @@ export const App: React.FC = () => {
     return () => {
       delete w.__EDCA_TRAY_ACTION__;
     };
-  }, [refreshAll]);
+  }, [refreshAll, openSkydiveSettings]);
 
   useEffect(() => {
     const switched = activeSpace !== scope.current.space;
@@ -341,11 +313,7 @@ export const App: React.FC = () => {
     if (switched || prevQ !== query.trim()) {
       scope.current = { space: activeSpace, q: query.trim() };
     }
-    if (switched) {
-      setNodes([]); setEdges([]); setSuggestions([]); setSelected(null);
-      setFusionDraftIds([]); setFusionPickMode(false); setInspectorOpen(false);
-      setKindFilter("all"); setFusionView(false);
-    }
+    if (switched) clearMemoryView(false);
     if (!connected) return;
     if (skipInitialScopeFetch.current && !switched && prevQ === scope.current.q) {
       skipInitialScopeFetch.current = false;
@@ -353,12 +321,55 @@ export const App: React.FC = () => {
     }
     skipInitialScopeFetch.current = false;
     setGraphState("loading");
-    const timer = window.setTimeout(() => { void refreshGraph(); }, query.trim() && !switched ? 220 : 0);
-    return () => { window.clearTimeout(timer); graphRequest.current++; graphAbort.current?.abort(); };
-  }, [activeSpace, query, connected, refreshGraph]);
+    // MemorySearch only publishes a settled draft, Enter, or an explicit clear.
+    void refreshGraph();
+    return () => { graphRequest.current++; graphAbort.current?.abort(); };
+  }, [activeSpace, query, connected, refreshGraph, clearMemoryView]);
+
+  useEffect(() => {
+    setDetail(null);
+    if (nav !== "starfield" || !inspectorOpen || inspectorTab !== "detail" || !selection?.detail_deferred) return;
+    const ctrl = new AbortController();
+    void edcaApi.memoryDetail(selection.memory_id, ctrl.signal).then(({ memories }) => {
+      if (ctrl.signal.aborted) return;
+      const row = memories?.length === 1 ? memories[0] : null;
+      if (!row || row.memory_id !== selection.memory_id || row.space_id !== selection.space_id ||
+          !selection.revision || row.revision !== selection.revision) {
+        // Deletion, changed permissions, or edits between the graph and the
+        // on-demand detail. An old node is not authority to present a quote.
+        graphRevision.current = "";
+        setSelected(prev => prev === selection ? null : prev);
+        void refreshGraph();
+        return;
+      }
+      setDetail({ node: selection, row: { ...selection, ...row, deliveries: row.deliveries ?? [],
+        detail_deferred: false } });
+    }).catch(err => {
+      if (ctrl.signal.aborted) return;
+      if ([401, 403, 409].includes(err?.status)) {
+        clearMemoryView(true); setGraphState("error");
+      } else {
+        setDetail({ node: selection, error: "原文暂时不可用" });
+      }
+    });
+    return () => ctrl.abort();
+  }, [selection, inspectorTab, inspectorOpen, nav, detailAttempt, clearMemoryView, refreshGraph]);
+
+  // A secondary computer may have had its grant revoked while out of focus.
+  useEffect(() => {
+    if (health?.device_role !== "client" || !connected ||
+        (nav !== "starfield" && !(nav === "settings" && settingsTool === "fusion"))) return;
+    const recheck = () => { if (!document.hidden) void refreshGraph({ silent: hasLoadedGraph.current }); };
+    window.addEventListener("focus", recheck);
+    return () => window.removeEventListener("focus", recheck);
+  }, [health?.device_role, connected, nav, settingsTool, refreshGraph]);
 
   const spaceNameMap = useMemo(() => new Map(spaces.map((s) => [s.space_id, s.name])), [spaces]);
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.memory_id, n])), [nodes]);
+  const allowedFusionSpaces = useMemo(() => fusionSpaces(spaces), [spaces]);
+  const suggestions = useMemo(() => graphSuggestions.filter(s =>
+    allowedFusionSpaces.has(s.space_id) && fusionSelection(s.memory_ids, nodeMap, s.space_id).length > 0
+  ), [graphSuggestions, allowedFusionSpaces, nodeMap]);
 
   const neighborNodes = useMemo(() => {
     if (!selected) return [];
@@ -384,29 +395,62 @@ export const App: React.FC = () => {
       const key = getClusterKey(n);
       if (kindFilter !== "all" && key !== kindFilter) return false;
       if (fusionView && key !== "fused" && !fusionIds.has(n.memory_id)) return false;
-      return !searching || (graphState === "ready" && (n.match_score || 0) > 0);
-    }).sort((a, b) => (searching ? (b.match_score || 0) - (a.match_score || 0) : 0) ||
+      return !searching || (graphState === "ready" && matches.has(n.memory_id));
+    }).sort((a, b) => (searching ? (matches.get(b.memory_id)?.match_score || 0) - (matches.get(a.memory_id)?.match_score || 0) : 0) ||
       b.recorded_at.localeCompare(a.recorded_at));
-  }, [nodes, kindFilter, query, fusionView, edges, suggestions, fusionDraftIds, graphState]);
+  }, [nodes, kindFilter, query, fusionView, edges, suggestions, fusionDraftIds, graphState, matches]);
 
-  const filteredListNodes = useMemo(() => {
-    return graphResults.filter((n) => {
-      if (listFilter === "fused") return Boolean(n.is_fused || n.kind === "fused" || n.fusion);
-      if (listFilter === "pinned") return n.pinned;
-      if (listFilter === "pending_semantic") {
-        return n.curation_status === "pending_semantic" || n.curation_status === "local_auto";
+  useEffect(() => {
+    setIndexState(state => state.page === 0 ? state : {...state, page:0});
+  }, [kindFilter, fusionView, activeSpace]);
+
+  useEffect(() => {
+    mutationId.current++;
+    setMutating(false);
+    setRevising(null);
+    setReviseText("");
+    setActionError("");
+  }, [selection?.memory_id]);
+
+  const changeSelected = async (action: "pin" | "confirm" | "revise") => {
+    if (!selected || mutating || changingHost.current) return;
+    if (action === "revise" && (!revising || revising.id !== selected.memory_id ||
+        revising.revision !== selected.revision || !reviseText.trim())) return;
+    const originalScope = scope.current;
+    const ticket = ++mutationId.current;
+    setMutating(true);
+    setActionError("");
+    try {
+      const result = action === "revise"
+        ? await edcaApi.reviseMemory(selected.memory_id, reviseText.trim(), selected.revision)
+        : await edcaApi.pinMemory(selected.memory_id, action === "pin" ? !selected.pinned : undefined,
+            action === "confirm", selected.revision);
+      if (ticket !== mutationId.current || scope.current !== originalScope || changingHost.current) {
+        if (scope.current === originalScope && !changingHost.current) void refreshGraph({ silent: true });
+        return;
       }
-      if (listFilter === "pending_confirm") return n.status === "pending_confirm";
-      return true;
-    });
-  }, [graphResults, listFilter]);
+      setRevising(null);
+      setReviseText("");
+      graphRevision.current = "";
+      await refreshGraph(action === "revise" ? {
+        afterRevision: { oldId: selected.memory_id, newId: result.memory.memory_id, ticket },
+      } : undefined);
+    } catch (err: any) {
+      if (ticket === mutationId.current) {
+        setActionError(err?.status === 409 ? "记录或关联已变化，请重新核对。" : "未能保存，请检查连接后重试。");
+        if (err?.status === 409) void refreshGraph({ silent: true });
+      }
+    } finally {
+      if (ticket === mutationId.current) setMutating(false);
+    }
+  };
 
   const inspectNode = (node: MemoryItem) => {
     setSelected(node);
     setInspectorTab("detail");
     setInspectorOpen(true);
     setShowWhy(false);
-    setRevising(false);
+    setRevising(null);
     setEditingMeta(false);
     setDeleteTarget(null);
   };
@@ -438,7 +482,7 @@ export const App: React.FC = () => {
   };
 
   const handleSaveEditMeta = async () => {
-    if (!selected) return;
+    if (!selected || selectedFusion) return;
     setMetaSaving(true);
     setMetaError("");
     try {
@@ -456,8 +500,8 @@ export const App: React.FC = () => {
         curation_status: "user_confirmed",
       });
       setEditingMeta(false);
-      await refreshGraph();
-      if (res.memory) setSelected(res.memory);
+      const fresh = await refreshGraph();
+      if (fresh && res.memory) setSelected(fresh.find(m => m.memory_id === res.memory.memory_id) ?? null);
     } catch (err) {
       setMetaError(err instanceof Error ? err.message : "保存语义标签失败");
     } finally {
@@ -466,34 +510,35 @@ export const App: React.FC = () => {
   };
 
   const toggleFusionPick = (id: string) => {
-    setFusionDraftIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-  };
-
-  const openFusionModal = (ids?: string[], preset?: { topic?: string; summary?: string }) => {
-    const targetIds = ids && ids.length >= 2 ? ids : fusionDraftIds;
-    if (targetIds.length < 2) return;
-    setFusionModalConfig({
-      sourceIds: targetIds,
-      topic: preset?.topic,
-      summary: preset?.summary,
+    setDraft(({ ids }) => {
+      if (ids.includes(id)) return { ids: ids.filter(x => x !== id), note: "" };
+      const m = nodeMap.get(id);
+      if (!isFusionSource(m) || !allowedFusionSpaces.has(m.space_id)) {
+        return { ids, note: "请选择有效的原始记录" };
+      }
+      if (ids.length && m.space_id !== nodeMap.get(ids[0])?.space_id) {
+        return { ids, note: "只能选择同一空间" };
+      }
+      if (ids.length >= MAX_FUSION_SOURCES) return { ids, note: "最多选择 32 条" };
+      return { ids: [...ids, id], note: "" };
     });
   };
 
-  const handleConfirmFusion = async (payload: {
-    source_ids: string[];
-    topic: string;
-    summary: string;
-    space_id: string;
-    strategy: "merge_keep_sources" | "supersede_sources";
-  }) => {
+  const openFusionModal = (ids = fusionDraftIds) => setFusionModalIds(ids);
+  const handleConfirmFusion = async (payload: FusionSubmission) => {
     const res = await edcaApi.fuseMemories(payload);
-    setFusionModalConfig(null);
+    setFusionModalIds(null);
     setFusionDraftIds([]);
     setFusionPickMode(false);
     setRecentFusedId(res.memory.memory_id);
-    await refreshGraph();
-    inspectNode(res.memory);
-    setNav("starfield");
+    // Re-resolve from the visible graph after saving. A stale response alone
+    // cannot reveal a source if its access was revoked during submission.
+    const fresh = await refreshGraph();
+    const saved = fresh?.find(m => m.memory_id === res.memory.memory_id && m.space_id === payload.space_id);
+    if (saved) {
+      inspectNode(saved);
+      setNav("starfield");
+    }
   };
 
   const handleJumpToStar = (memoryId: string) => {
@@ -521,25 +566,24 @@ export const App: React.FC = () => {
     setNewMemText("");
     setNewMemTags("");
     setShowAddModal(false);
-    await refreshGraph();
-    if (res.memory) {
-      inspectNode(res.memory);
+    const fresh = await refreshGraph();
+    const saved = fresh?.find(m => m.memory_id === res.memory?.memory_id && m.space_id === newMemSpace);
+    if (saved) {
+      inspectNode(saved);
       setNav("starfield");
     }
   };
 
-  const modalSourceMemories = useMemo(() => {
-    if (!fusionModalConfig) return [];
-    return fusionModalConfig.sourceIds
-      .map((id) => nodeMap.get(id))
-      .filter((m): m is MemoryItem => Boolean(m));
-  }, [fusionModalConfig, nodeMap]);
+  const modalSourceMemories = useMemo(() => fusionModalIds
+    ? fusionSelection(fusionModalIds, nodeMap) : [], [fusionModalIds, nodeMap]);
 
   return (
     <div className="obs-root">
       {/* Strict 3-Zone Top Navigation Bar */}
       <header className="obs-topbar">
-        <button className="obs-brand" onClick={() => setNav("starfield")}>
+        <button className="obs-brand" onClick={() => {
+          setNav("starfield"); void refreshGraph({ silent: hasLoadedGraph.current });
+        }}>
           <img src="/icon.svg" alt="EDCA" width={28} height={28} style={{ borderRadius: 8, flexShrink: 0 }} />
           <span>EDCA</span>
           <span className="obs-brand-tag">R6</span>
@@ -553,7 +597,7 @@ export const App: React.FC = () => {
               onClick={() => {
                 setStudyOpen(false);
                 setNav(key);
-                if (key === "settings") setSettingsTool(null);
+                if (key === "settings") { setSettingsTool(null); setSettingsJump(null); }
                 setDeleteTarget(null);
                 if (key === "starfield") {
                   void refreshGraph({ silent: hasLoadedGraph.current });
@@ -565,38 +609,9 @@ export const App: React.FC = () => {
           ))}
         </nav>
 
-        <div className="obs-topbar-action" style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <div className={`obs-skydive-pill ${skydiveActive ? "active" : ""}`}>
-            <button
-              type="button"
-              className="obs-skydive-toggle"
-              aria-label="Skydive 语音操控开关"
-              aria-pressed={skydiveActive}
-              disabled={skydiveBusy}
-              title={
-                skydiveActive
-                  ? `Skydive 运行中 · 模型：${skydiveModelLabel}（按住 ${skydiveHotkey} 说话，点击关闭）`
-                  : `一键开启 Skydive 屏幕语音操控 · 当前模型：${skydiveModelLabel}`
-              }
-              onClick={() => void handleToggleSkydive()}
-            >
-              <span className="obs-skydive-orb" />
-              <span>Skydive</span>
-              {skydiveActive && <span className="obs-skydive-kbd">{skydiveMic ? skydiveHotkey : "文字"}</span>}
-              <span className="obs-skydive-switch" aria-hidden="true" />
-            </button>
-            {skydiveActive && (
-              <button
-                type="button"
-                className="obs-skydive-stop"
-                disabled={skydiveBusy}
-                title="立即停止当前动作 (Ctrl+Alt+Esc)"
-                onClick={() => void handleQuickStopSkydive()}
-              >
-                停止
-              </button>
-            )}
-          </div>
+        <div className="obs-topbar-action">
+          <SkydiveControl connected={connected} settings={nav === "settings" && !settingsTool}
+            onSettings={openSkydiveSettings} />
           {health?.device_role === "client" ? (
             <button
               type="button"
@@ -618,7 +633,8 @@ export const App: React.FC = () => {
             </span>
           )}
           <button
-            className="btn btn-primary"
+            className="btn btn-primary obs-add"
+            aria-label="记录记忆" title="记录记忆"
             style={{ height: 34, fontSize: 13 }}
             onClick={() => {
               setNewMemSpace(activeSpace === "all" ? spaces[0]?.space_id || "personal" : activeSpace);
@@ -626,57 +642,10 @@ export const App: React.FC = () => {
             }}
           >
             <Plus size={15} />
-            记录记忆
+            <span className="obs-add-text">记录记忆</span>
           </button>
         </div>
       </header>
-      {skydiveBanner && (
-        <div className="obs-skydive-banner" role="status">
-          <span>{skydiveBanner}</span>
-          <div className="obs-skydive-banner-actions">
-            {skydiveActive && (
-              <>
-                <button type="button" className="obs-skydive-banner-btn" onClick={() => void handleOpenSkydiveInputBar()}>
-                  打开悬浮打字条
-                </button>
-                <button type="button" className="obs-skydive-banner-btn" onClick={() => void handlePreviewSkydiveTyping()}>
-                  体验屏幕打字
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              className="obs-skydive-banner-btn"
-              onClick={() => {
-                setNav("settings");
-                setSettingsTool(null);
-                setTimeout(() => document.getElementById("skydive-model-config")?.scrollIntoView({ behavior: "smooth" }), 80);
-              }}
-            >
-              切换模型（{skydiveModelLabel}）
-            </button>
-            <button
-              type="button"
-              className="obs-skydive-banner-btn"
-              onClick={() => {
-                setNav("settings");
-                setSettingsTool(null);
-                setTimeout(() => document.getElementById("skydive-settings")?.scrollIntoView({ behavior: "smooth" }), 80);
-              }}
-            >
-              热键与设置
-            </button>
-            <button
-              type="button"
-              className="obs-skydive-banner-btn"
-              aria-label="关闭提示"
-              onClick={() => setSkydiveBanner("")}
-            >
-              ×
-            </button>
-          </div>
-        </div>
-      )}
       {health&&<BriefNotice show={nav!=="experience"} open={()=>setNav("experience")}/>}
 
       <div className="obs-workspace">
@@ -689,6 +658,7 @@ export const App: React.FC = () => {
               spaces={spaces}
               selectedId={selected?.memory_id || null}
               fusionDraftIds={fusionDraftIds}
+              fusionPickNote={draft.note}
               fusionPickMode={fusionPickMode}
               recentFusedId={recentFusedId}
               searchQuery={query}
@@ -705,15 +675,16 @@ export const App: React.FC = () => {
               onSearch={value => {
                 setQuery(value);
                 setSelected(null);
-                if (inspectorOpen) { setInspectorTab("list"); setListFilter("all"); }
+                if (inspectorOpen) { setInspectorTab("list"); setIndexState(initialIndex); }
               }}
               paused={!!health?.is_paused}
               onTogglePause={async () => {
                 await edcaApi.setPause(health?.is_paused ? "resume" : "manual");
                 await refreshAll();
               }}
+              onCompare={canCompare ? () => setComparison({ space: activeSpace, memory: "" }) : undefined}
               onInspect={tab => {
-                if (tab) { setInspectorTab(tab); setListFilter("all"); }
+                if (tab) { setInspectorTab(tab); setIndexState(initialIndex); }
                 setInspectorOpen(!!tab);
                 setSelected(null);
               }}
@@ -767,10 +738,22 @@ export const App: React.FC = () => {
                             {selected.category || getKindLabel(selected)}
                           </span>
                           <span className="chip">{spaceNameMap.get(selected.space_id) || selected.space_id}</span>
-                          <span className="chip">{selected.source_agent}</span>
+                          <span className="chip">{selectedFusion ? "融合摘要" : selected.source_agent || "来源未知"}</span>
+                          {selected.modality === "planned" && <span className="chip">计划</span>}
+                          {selected.modality === "speculated" && <span className="chip">推测</span>}
+                          {selected.has_unresolved_conflict && (canCompare ?
+                            <button className="chip sky-compare-node" type="button"
+                              onClick={() => setComparison({ space: activeSpace, memory: selected.memory_id })}>
+                              核对冲突 ↗
+                            </button> : <span className="chip">请在主电脑核对冲突</span>)}
+                          {selected.status === "pending_confirm" && <span className="chip">待确认</span>}
                           <span className="mono" style={{ color: "var(--ink-muted)" }}>{selected.recorded_at.slice(0, 10)}</span>
                         </div>
                         <div className="meta-line" style={{ marginBottom: 8, fontSize: 11.5 }}>
+                          {selected.effective_at && selected.effective_at !== selected.recorded_at && (
+                            <span>{selected.effective_at.slice(0, 16).replace("T", " ")} 生效</span>
+                          )}
+                          {selected.valid_to && <span>截至 {selected.valid_to.slice(0, 16).replace("T", " ")}</span>}
                           <span>
                             {selected.curation_status_label ||
                               (selected.curation_status && CURATION_STATUS_LABELS[selected.curation_status]) ||
@@ -782,7 +765,7 @@ export const App: React.FC = () => {
                               <span className="mono">重要度 {Math.round(selected.importance * 100)}%</span>
                             </>
                           )}
-                          {selected.confidence != null && (
+                          {!selectedFusion && selected.confidence != null && (
                             <>
                               <span className="meta-sep">·</span>
                               <span className="mono">置信度 {Math.round(selected.confidence * 100)}%</span>
@@ -795,13 +778,25 @@ export const App: React.FC = () => {
                         </h3>
                       </div>
 
-                      <div className="quote-box">
-                        <div className="obs-section-title" style={{ marginBottom: 6 }}>
-                          <span>原话出处</span>
-                          <span className="mono">{selected.recorded_at.slice(0, 16).replace("T", " ")}</span>
+                      {selectedFusion ? (
+                        <div className="quote-box">
+                          <div className="obs-section-title" style={{ marginBottom: 6 }}>核对原记录</div>
+                          <div>修改摘要前，请先核对来源。需要重写时，删除这条摘要后再用原记录融合。</div>
                         </div>
-                        <div>{selected.verbatim_quote}</div>
-                      </div>
+                      ) : (
+                        <div className="quote-box">
+                          <div className="obs-section-title" style={{ marginBottom: 6 }}>
+                            <span>原话出处</span>
+                            <span className="mono">{selected.recorded_at.slice(0, 16).replace("T", " ")}</span>
+                          </div>
+                          {selected.detail_deferred ? (
+                            detail?.node === selected && detail.error
+                              ? <div role="alert">{detail.error} <button type="button" className="btn"
+                                  onClick={() => retryDetail(n => n + 1)}>重试</button></div>
+                              : <div role="status">正在核对原文…</div>
+                          ) : <div>{selected.verbatim_quote}</div>}
+                        </div>
+                      )}
 
                       {selected.entities && selected.entities.length > 0 && (
                         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -820,7 +815,7 @@ export const App: React.FC = () => {
                       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                         <div className="obs-section-title">
                           <span>语义标签</span>
-                          {!editingMeta && (
+                          {!editingMeta && !selectedFusion && (
                             <button
                               className="btn btn-ghost"
                               style={{ height: 24, padding: "0 6px", fontSize: 11.5 }}
@@ -831,7 +826,7 @@ export const App: React.FC = () => {
                             </button>
                           )}
                         </div>
-                        {!editingMeta ? (
+                        {!editingMeta || selectedFusion ? (
                           selected.keywords.length > 0 ? (
                             <div className="chip-row">
                               {selected.keywords.map((k) => (
@@ -930,33 +925,8 @@ export const App: React.FC = () => {
                         )}
                       </div>
 
-                      {/* Fusion Lineage Section (if fused memory) */}
-                      {selected.fusion && selected.fusion.sources.length > 0 && (
-                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                          <div className="obs-section-title">
-                            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--accent)" }}>
-                              <Layers size={13} />
-                              融合谱系（来自 {selected.fusion.sources.length} 条原话）
-                            </span>
-                            <span className="mono">{selected.fusion.fused_at.slice(0, 10)}</span>
-                          </div>
-                          {selected.fusion.sources.map((src) => (
-                            <div
-                              key={src.memory_id}
-                              className="lineage-item"
-                              onClick={() => handleJumpToStar(src.memory_id)}
-                            >
-                              <div className="meta-line" style={{ marginBottom: 3 }}>
-                                <span>{src.source_agent}</span>
-                                <span className="meta-sep">·</span>
-                                <span className="mono">{src.recorded_at.slice(0, 10)}</span>
-                              </div>
-                              <div style={{ fontSize: 12.5, color: "var(--ink-primary)", lineHeight: 1.5 }}>
-                                {src.verbatim_quote}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
+                      {selectedFusion && allowedFusionSpaces.has(selected.space_id) && (
+                        <FusionLineage key={selected.memory_id} memory={selected} nodes={nodeMap} onJump={handleJumpToStar} />
                       )}
 
                       {/* Revision History */}
@@ -974,56 +944,71 @@ export const App: React.FC = () => {
 
                       {/* Primary Node Actions */}
                       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                        <button
-                          className={`btn ${fusionDraftIds.includes(selected.memory_id) ? "btn-primary" : ""}`}
-                          style={{ height: 32, fontSize: 12.5 }}
-                          onClick={() => {
-                            toggleFusionPick(selected.memory_id);
-                            setFusionPickMode(true);
-                          }}
-                        >
-                          <GitMerge size={13} />
-                          {fusionDraftIds.includes(selected.memory_id) ? "已选入融合" : "选入融合"}
-                        </button>
+                        {!selectedFusion && (
+                          <button
+                            className={`btn ${fusionDraftIds.includes(selected.memory_id) ? "btn-primary" : ""}`}
+                            disabled={mutating || !!revising || !isFusionSource(selected) || !allowedFusionSpaces.has(selected.space_id)}
+                            style={{ height: 32, fontSize: 12.5 }}
+                            onClick={() => {
+                              toggleFusionPick(selected.memory_id);
+                              setFusionPickMode(true);
+                            }}
+                          >
+                            <GitMerge size={13} />
+                            {fusionDraftIds.includes(selected.memory_id) ? "已选入融合" : "选入融合"}
+                          </button>
+                        )}
                         <button
                           className="btn"
                           style={{ height: 32, fontSize: 12.5 }}
-                          onClick={async () => {
-                            await edcaApi.pinMemory(
-                              selected.memory_id,
-                              !selected.pinned,
-                              selected.status === "pending_confirm"
-                            );
-                            await refreshGraph();
-                          }}
+                          disabled={mutating || !!revising}
+                          title="固定只调整展示位置，不会确认内容"
+                          onClick={() => void changeSelected("pin")}
                         >
                           <Pin size={13} />
                           {selected.pinned ? "取消固定" : "固定"}
                         </button>
-                        <button
-                          className="btn"
-                          style={{ height: 32, fontSize: 12.5 }}
-                          onClick={() => {
-                            setRevising(true);
-                            setReviseText(selected.summary);
-                          }}
-                        >
-                          修正
-                        </button>
+                        {!selectedFusion && selected.status === "pending_confirm" && !selected.has_unresolved_conflict && (
+                          <button className="btn" disabled={mutating || !!revising || selected.detail_deferred}
+                            style={{ height: 32, fontSize: 12.5 }} onClick={() => void changeSelected("confirm")}>
+                            确认内容
+                          </button>
+                        )}
+                        {!selectedFusion && ["active", "pending_confirm"].includes(selected.status) && (
+                          <button
+                            className="btn"
+                            style={{ height: 32, fontSize: 12.5 }}
+                            disabled={mutating || !!revising || !selected.revision || selected.detail_deferred}
+                            onClick={() => {
+                              setActionError("");
+                              setRevising({ id: selected.memory_id, revision: selected.revision! });
+                              setReviseText(selected.summary);
+                            }}
+                          >
+                            修正
+                          </button>
+                        )}
                         <button
                           className="btn btn-danger"
                           style={{ height: 32, fontSize: 12.5 }}
+                          disabled={mutating || !!revising}
                           onClick={() => setDeleteTarget(selected)}
                         >
                           <Trash2 size={13} />
-                          删除
+                          {selectedFusion ? "删除摘要" : "删除"}
                         </button>
                       </div>
 
-                      {revising && (
+                      {actionError && <div role="alert" style={{ color: "var(--status-err)" }}>{actionError}</div>}
+                      {revising?.id === selected.memory_id && !selectedFusion && (
                         <div className="quote-box" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          {selected.has_unresolved_conflict && <small>仅修正这一条。其他记忆不变，冲突会保留到你重新核对。</small>}
+                          {revising.revision !== selected.revision && <small role="alert">内容已变化，请取消后重新打开修正。</small>}
                           <textarea
                             rows={3}
+                            autoFocus
+                            aria-label="修正记忆内容"
+                            disabled={mutating}
                             value={reviseText}
                             onChange={(e) => setReviseText(e.target.value)}
                             style={{
@@ -1040,16 +1025,12 @@ export const App: React.FC = () => {
                             <button
                               className="btn btn-primary"
                               style={{ height: 30, fontSize: 12 }}
-                              onClick={async () => {
-                                const r = await edcaApi.reviseMemory(selected.memory_id, reviseText);
-                                setRevising(false);
-                                await refreshGraph();
-                                if (r.memory) setSelected(r.memory);
-                              }}
+                              disabled={mutating || !reviseText.trim() || revising.revision !== selected.revision}
+                              onClick={() => void changeSelected("revise")}
                             >
                               保存新版本
                             </button>
-                            <button className="btn" style={{ height: 30, fontSize: 12 }} onClick={() => setRevising(false)}>
+                            <button className="btn" style={{ height: 30, fontSize: 12 }} disabled={mutating} onClick={() => { setRevising(null); setReviseText(""); setActionError(""); }}>
                               取消
                             </button>
                           </div>
@@ -1058,9 +1039,12 @@ export const App: React.FC = () => {
 
                       {deleteTarget && (
                         <div className="quote-box" style={{ borderColor: "var(--status-err)", display: "flex", flexDirection: "column", gap: 8 }}>
-                          <strong style={{ color: "var(--status-err)", fontSize: 13 }}>确认删除方式</strong>
+                          <strong style={{ color: "var(--status-err)", fontSize: 13 }}>
+                            {removingFusion ? "删除这条融合摘要？" : "确认删除方式"}
+                          </strong>
                           <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                            仅移除记忆会保留原始消息并阻止再生成；同时删除原文会彻底抹除对应对话记录。
+                            {removingFusion ? "原记录会保留。此前收起的重复来源会恢复显示。"
+                              : "仅移除记忆会保留原始消息并阻止再生成。同时删除原文会彻底抹除对应对话记录。"}
                           </div>
                           <button
                             className="btn"
@@ -1072,20 +1056,22 @@ export const App: React.FC = () => {
                               await refreshGraph();
                             }}
                           >
-                            仅移除记忆（保留原文）
+                            {removingFusion ? "仅删除摘要" : "仅移除记忆（保留原文）"}
                           </button>
-                          <button
-                            className="btn btn-danger"
-                            style={{ height: 32, fontSize: 12 }}
-                            onClick={async () => {
-                              await edcaApi.deleteMemory(deleteTarget.memory_id, "memory_and_source");
-                              setDeleteTarget(null);
-                              setSelected(null);
-                              await refreshGraph();
-                            }}
-                          >
-                            同时删除原文并禁止再生成
-                          </button>
+                          {!removingFusion && (
+                            <button
+                              className="btn btn-danger"
+                              style={{ height: 32, fontSize: 12 }}
+                              onClick={async () => {
+                                await edcaApi.deleteMemory(deleteTarget.memory_id, "memory_and_source");
+                                setDeleteTarget(null);
+                                setSelected(null);
+                                await refreshGraph();
+                              }}
+                            >
+                              同时删除原文并禁止再生成
+                            </button>
+                          )}
                           <button className="btn btn-ghost" style={{ height: 28, fontSize: 12 }} onClick={() => setDeleteTarget(null)}>
                             取消
                           </button>
@@ -1122,14 +1108,14 @@ export const App: React.FC = () => {
                       )}
 
                       {/* Cross-Agent Delivery Audit */}
-                      {selected.deliveries.length > 0 && (
+                      {!!selected.deliveries?.length && (
                         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                           <button
                             className="btn"
                             style={{ width: "100%", justifyContent: "space-between", height: 34 }}
                             onClick={() => setShowWhy((v) => !v)}
                           >
-                            <span>跨 Agent 交付记录（{selected.deliveries.length} 次）</span>
+                            <span>最近的记忆引用（{selected.deliveries.length} 次）</span>
                             <span style={{ color: "var(--ink-muted)" }}>{showWhy ? "收起" : "展开"}</span>
                           </button>
                           {showWhy &&
@@ -1155,77 +1141,20 @@ export const App: React.FC = () => {
                   ))}
 
                 {inspectorTab === "list" && (
-                  <>
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      {(
-                        [
-                          ["all", "全部"],
-                          ["fused", "已融合"],
-                          ["pinned", "已固定"],
-                          ["pending_semantic", "待整理"],
-                          ["pending_confirm", "待确认"],
-                        ] as const
-                      ).map(([k, lbl]) => (
-                        <button
-                          key={k}
-                          className={`filter-chip ${listFilter === k ? "active" : ""}`}
-                          onClick={() => setListFilter(k)}
-                        >
-                          {lbl}
-                        </button>
-                      ))}
-                    </div>
-                    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                      {filteredListNodes.length === 0 && (
-                        <div className="empty">
-                          <div className="empty-icon"><Search size={22} /></div>
-                          <div className="empty-title">暂无记忆</div>
-                          <div className="empty-hint">当前筛选条件下没有匹配的记忆，试试切换筛选或清空搜索词。</div>
-                        </div>
-                      )}
-                      {filteredListNodes.map((m) => (
-                        <div
-                          key={m.memory_id}
-                          className={`memory-row ${selected?.memory_id === m.memory_id ? "selected" : ""}`}
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={e => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              inspectNode(m);
-                            }
-                          }}
-                          onClick={() => inspectNode(m)}
-                        >
-                          <div className="memory-row-head">
-                            <span className="cluster-dot" style={{ background: kinds[getClusterKey(m)].color }} />
-                            <div className="memory-summary clamp-2">{m.summary}</div>
-                          </div>
-                          <div className="memory-meta">
-                            <span>{getKindLabel(m)}</span>
-                            <span className="meta-sep">·</span>
-                            <span>{m.source_agent}</span>
-                            <span className="meta-sep">·</span>
-                            <span className="mono">{m.recorded_at.slice(0, 10)}</span>
-                            {m.pinned && <span className="chip chip-warn">已固定</span>}
-                            {m.is_fused && <span className="chip chip-accent">融合</span>}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </>
+                  <MemoryIndex results={graphResults} matches={matches} query={query.trim()} phase={graphState}
+                    state={indexState} update={setIndexState} selectedId={selected?.memory_id} inspect={inspectNode} />
                 )}
 
                 {inspectorTab === "suggestions" && (
                   <>
                     <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
-                      根据同一空间内的共同标签推荐。融合前可以预览内容和来源。
+                      先核对来源和内容，再决定是否保存。
                     </div>
                     {suggestions.length === 0 ? (
                       <div className="empty">
                         <div className="empty-icon"><GitMerge size={22} /></div>
                         <div className="empty-title">暂无自动融合推荐</div>
-                        <div className="empty-hint">你可以在星图右上角点击「圈选融合」自由选择任意 2 条记忆。</div>
+                        <div className="empty-hint">可用「圈选融合」选择同一空间内的 2 至 32 条记录。</div>
                       </div>
                     ) : (
                       suggestions.map((sug) => (
@@ -1234,20 +1163,17 @@ export const App: React.FC = () => {
                             <Sparkles size={14} color="var(--accent)" />
                             <strong style={{ fontSize: 13.5 }}>{sug.topic}</strong>
                           </div>
-                          <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>{sug.reason}</div>
+                          <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.55 }}>
+                            {assessmentLabel(sug.assessment)} · {sug.assessment?.reason || sug.reason}
+                          </div>
                           <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
                             <button
                               className="btn btn-primary"
                               style={{ height: 30, fontSize: 12, flex: 1 }}
-                              onClick={() =>
-                                openFusionModal(sug.memory_ids, {
-                                  topic: sug.topic,
-                                  summary: sug.proposed_summary,
-                                })
-                              }
+                              onClick={() => openFusionModal(sug.memory_ids)}
                             >
                               <GitMerge size={13} />
-                              立即融合（{sug.memory_ids.length} 条）
+                              预览融合（{sug.memory_ids.length} 条）
                             </button>
                             <button
                               className="btn"
@@ -1297,9 +1223,7 @@ export const App: React.FC = () => {
             {/* VIEW 2.5: Desktop Device Link (Embedded Tailscale, Host & Client Dual-Role) */}
             {nav === "device-link" && (
               <DeviceLinkPage
-                onRoleChanged={() => {
-                  void refreshAll();
-                }}
+                onRoleChanged={onDeviceChanged}
                 onOpenConnections={() => setNav("connections")}
               />
             )}
@@ -1311,6 +1235,7 @@ export const App: React.FC = () => {
             {nav === "settings" &&
               (settingsTool === null ? (
                 <SettingsPage
+                  jump={settingsJump}
                   onThemeChange={applyTheme}
                   fusionSuggestionCount={suggestions.length}
                   totalMemoriesCount={nodes.length}
@@ -1385,6 +1310,10 @@ export const App: React.FC = () => {
                       nodes={nodes}
                       suggestions={suggestions}
                       spaces={spaces}
+                      activeSpace={activeSpace}
+                      onChangeSpace={setActiveSpace}
+                      graphState={graphState}
+                      onRetry={() => { void (connected ? refreshGraph() : connect()); }}
                       onOpenFusionModal={openFusionModal}
                       onJumpToStar={handleJumpToStar}
                     />
@@ -1435,15 +1364,23 @@ export const App: React.FC = () => {
         )}
       </div>
 
+      {comparison && canCompare && nav === "starfield" && comparison.space === activeSpace && (
+        <Suspense fallback={<LazyFallback />}>
+          <ConflictReview space={comparison.space} memory={comparison.memory}
+            close={() => setComparison(null)} refresh={() => { void refreshGraph({ silent: true }); }} />
+        </Suspense>
+      )}
+
       {/* Memory Fusion Modal */}
-      {fusionModalConfig && modalSourceMemories.length >= 2 && (
-        <Suspense fallback={null}>
+      {fusionModalIds && (
+        <Suspense fallback={<LazyFallback />}>
           <FusionModal
             sourceMemories={modalSourceMemories}
             spaces={spaces}
-            initialTopic={fusionModalConfig.topic}
-            initialSummary={fusionModalConfig.summary}
-            onClose={() => setFusionModalConfig(null)}
+            onClose={(refresh) => {
+              setFusionModalIds(null);
+              if (refresh) void refreshGraph();
+            }}
             onConfirm={handleConfirmFusion}
           />
         </Suspense>

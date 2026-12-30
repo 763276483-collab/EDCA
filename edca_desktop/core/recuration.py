@@ -349,9 +349,10 @@ class HistoricalReCurator:
                 new_vec = None
                 new_vmodel = None
                 if item["summary_changed"]:
-                    if self.app.bge_holder.status == "ready" and self.app.bge_holder.adapter is not None:
-                        vecs, _ = self.app.bge_holder.adapter.encode_memories([after["summary"]])
-                        new_vec, new_vmodel = vecs[0], self.app.bge_holder.adapter.model_path
+                    adapter = self.app.bge_holder.adapter if self.app.bge_holder.status == "ready" else None
+                    if adapter is not None:
+                        vecs, _ = adapter.encode_memories([after["summary"]])
+                        new_vec, new_vmodel = vecs[0], adapter.model_path
                         vectors_recomputed += 1
                 else:
                     vectors_preserved += 1

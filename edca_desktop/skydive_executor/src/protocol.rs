@@ -29,6 +29,32 @@ pub struct RequestEnvelope {
     pub command: Command,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OverlayPosition {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Only an existing top-level window can be activated. Do not accept paths,
+/// arguments, shell verbs or a fallback command from IPC.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppActivation {
+    pub hwnd: u64,
+    pub expected_pid: u32,
+    pub app_name: String,
+}
+
+impl AppActivation {
+    pub fn is_known_app(&self) -> bool {
+        matches!(self.app_name.as_str(),
+            "gemini.exe" | "notepad.exe" | "weixin.exe" | "wechat.exe" | "qq.exe" |
+            "msedge.exe" | "chrome.exe" | "firefox.exe" | "winword.exe" | "excel.exe" |
+            "powerpnt.exe" | "code.exe" | "chatgpt.exe" | "codex.exe" | "wps.exe" |
+            "feishu.exe" | "telegram.exe" | "obsidian.exe" | "zotero.exe")
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
@@ -38,6 +64,10 @@ pub enum Command {
         allowed_hwnds: Vec<u64>,
         #[serde(default)]
         allowed_apps: Vec<String>,
+        #[serde(default)]
+        screen_on_request: bool,
+        #[serde(default)]
+        foreground_control: bool,
         #[serde(default = "default_ptt")]
         ptt_hotkey: String,
         #[serde(default = "default_stop")]
@@ -51,6 +81,8 @@ pub enum Command {
         hwnd: u64,
         #[serde(default = "default_max_controls")]
         max_controls: usize,
+        #[serde(default)]
+        reading: bool,
     },
     CaptureRegion {
         #[serde(default)]
@@ -60,6 +92,12 @@ pub enum Command {
         authorized: bool,
         #[serde(default = "default_max_dim")]
         max_dim: u32,
+        #[serde(default)]
+        reading_pid: Option<u32>,
+        #[serde(default)]
+        whole_screen: bool,
+        #[serde(default)]
+        preview_only: bool,
     },
     ReadFocusText {
         #[serde(default)]
@@ -70,7 +108,7 @@ pub enum Command {
     OverlayBall {
         visible: bool,
         #[serde(default)]
-        state: String, // idle | listening | processing | executing | stopped | continuous
+        state: String, // idle | listening | processing | executing | stopped | continuous | followup
         #[serde(default)]
         transcript: String,
         #[serde(default)]
@@ -81,6 +119,9 @@ pub enum Command {
         continuous_mic: bool,
         #[serde(default)]
         display_index: usize,
+        /// Physical screen coordinates of the orb itself, independent of caption width.
+        #[serde(default)]
+        position: Option<OverlayPosition>,
         #[serde(default)]
         compact_idle: bool,
         #[serde(default)]
@@ -117,6 +158,8 @@ pub enum Command {
     OverlayReplyCard {
         card_id: String,
         anchor_rect: RectPx,
+        #[serde(default)]
+        position: Option<OverlayPosition>,
         title: String,
         body: String,
         #[serde(default)]
@@ -140,12 +183,26 @@ pub enum Command {
         #[serde(default)]
         action_btn_label: Option<String>,
     },
+    OverlayResetPositions,
+    OverlayStyle(crate::dock_style::StyleRequest),
+    OverlayMoveCard {
+        card_id: String,
+        direction: String,
+        #[serde(default)]
+        pixels: i32,
+    },
     OverlayClear {
         #[serde(default)]
         keep_pinned: bool,
     },
     FocusWindow {
         hwnd: u64,
+    },
+    ActivateApp(AppActivation),
+    PointControl {
+        x: i32,
+        y: i32,
+        expected_pid: u32,
     },
     PressShortcut {
         keys: String,
@@ -155,6 +212,8 @@ pub enum Command {
     MoveCursor {
         x: i32,
         y: i32,
+        #[serde(default)]
+        expected_pid: Option<u32>,
         #[serde(default = "default_true")]
         smooth: bool,
         /// Explicit moves MUST keep system mouse at target (true).
@@ -164,6 +223,8 @@ pub enum Command {
     ClickAt {
         x: i32,
         y: i32,
+        #[serde(default)]
+        expected_pid: Option<u32>,
         #[serde(default = "default_button")]
         button: String,
         /// Delegated clicks may return pointer home when true.
@@ -188,6 +249,8 @@ pub enum Command {
     ScrollSteps {
         x: i32,
         y: i32,
+        #[serde(default)]
+        expected_pid: Option<u32>,
         /// Negative scrolls down, positive scrolls up (Win32 wheel delta per step, e.g., -120).
         delta_per_step: i32,
         steps: u32,
@@ -204,6 +267,14 @@ pub enum Command {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AnnotationSpec {
+    /// A click-through ink stroke outside the text bounds, in physical screen pixels.
+    Ellipse {
+        id: String,
+        #[serde(deserialize_with = "read_ellipse_bounds")]
+        rect: RectPx,
+        #[serde(default)]
+        color: String,
+    },
     Box {
         id: String,
         rect: RectPx,
@@ -243,6 +314,16 @@ pub enum AnnotationSpec {
         #[serde(default)]
         clicking: bool,
     },
+}
+
+fn read_ellipse_bounds<'de, D: serde::Deserializer<'de>>(input: D) -> Result<RectPx, D::Error> {
+    let rect = RectPx::deserialize(input)?;
+    if rect.right.checked_sub(rect.left).is_none_or(|w| w <= 0)
+        || rect.bottom.checked_sub(rect.top).is_none_or(|h| h <= 0)
+    {
+        return Err(serde::de::Error::custom("empty or invalid ellipse bounds"));
+    }
+    Ok(rect)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -292,15 +373,26 @@ pub enum HostEvent {
         action: String, // pin | unpin | copy | close | confirm | reject
         ts_ms: u64,
     },
+    CardPosition {
+        x: i32,
+        y: i32,
+    },
     BallAction {
-        action: String, // stop | toggle_mic | hide | open_input
+        action: String, // stop | continuous_on | continuous_off | hide | open_input
         ts_ms: u64,
+    },
+    BallPosition {
+        x: i32,
+        y: i32,
     },
     UserCommand {
         text: String,
         target_hwnd: u64,
         source: String, // keyboard
         ts_ms: u64,
+    },
+    BarVisibility {
+        visible: bool,
     },
     BarLayout {
         x: i32,
@@ -405,6 +497,14 @@ impl EnvelopeGuard {
             }
         }
 
+        // Only an explicit activation can reference a background target here.
+        if let Command::ActivateApp(target) = &req.command {
+            if req.expires_at_ms == 0 { return Err("missing_ttl"); }
+            if req.expected_stop_gen.is_none() { return Err("missing_stop_generation"); }
+            if target.hwnd == 0 || target.hwnd != req.window_hwnd || target.expected_pid == 0 {
+                return Err("target_window_changed");
+            }
+        }
         // Input-mutating commands require non-zero TTL and matching foreground window when requested.
         let is_input_cmd = matches!(
             req.command,
@@ -415,7 +515,12 @@ impl EnvelopeGuard {
                 | Command::ScrollSteps { .. }
                 | Command::PressShortcut { .. }
         );
-        if is_input_cmd {
+        let bound_view = matches!(req.command, Command::CaptureRegion { reading_pid: Some(_), .. }
+            | Command::PointControl { .. }
+            | Command::CaptureRegion { whole_screen: true, .. })
+            || (req.window_hwnd != 0 && matches!(req.command,
+                Command::OverlayAnnotate { .. } | Command::OverlayReplyCard { .. }));
+        if is_input_cmd || bound_view {
             if req.expires_at_ms == 0 {
                 return Err("missing_ttl");
             }
@@ -452,26 +557,26 @@ mod tests {
         g.bind_session("sess_1");
 
         // Expired request
-        let exp = mk_req("sess_1", "a1", 900, 100, Command::MoveCursor { x: 10, y: 10, smooth: true, keep_position: true });
+        let exp = mk_req("sess_1", "a1", 900, 100, Command::MoveCursor { x: 10, y: 10, expected_pid: None, smooth: true, keep_position: true });
         assert_eq!(g.validate(&exp, 1000, 100, true), Err("request_expired"));
 
         // Replay of a1
-        let rep = mk_req("sess_1", "a1", 2000, 100, Command::MoveCursor { x: 10, y: 10, smooth: true, keep_position: true });
+        let rep = mk_req("sess_1", "a1", 2000, 100, Command::MoveCursor { x: 10, y: 10, expected_pid: None, smooth: true, keep_position: true });
         assert_eq!(g.validate(&rep, 1000, 100, true), Err("replayed_action_id"));
 
         // Wrong session
-        let wrong = mk_req("sess_2", "a2", 2000, 100, Command::MoveCursor { x: 10, y: 10, smooth: true, keep_position: true });
+        let wrong = mk_req("sess_2", "a2", 2000, 100, Command::MoveCursor { x: 10, y: 10, expected_pid: None, smooth: true, keep_position: true });
         assert_eq!(g.validate(&wrong, 1000, 100, true), Err("session_mismatch"));
 
         // Focus mismatch
-        let fg = mk_req("sess_1", "a3", 2000, 100, Command::MoveCursor { x: 10, y: 10, smooth: true, keep_position: true });
+        let fg = mk_req("sess_1", "a3", 2000, 100, Command::MoveCursor { x: 10, y: 10, expected_pid: None, smooth: true, keep_position: true });
         assert_eq!(g.validate(&fg, 1000, 999, true), Err("foreground_window_changed"));
 
-        let missing = mk_req("sess_1", "a5", 2000, 100, Command::MoveCursor { x: 10, y: 10, smooth: true, keep_position: true });
+        let missing = mk_req("sess_1", "a5", 2000, 100, Command::MoveCursor { x: 10, y: 10, expected_pid: None, smooth: true, keep_position: true });
         assert_eq!(g.validate(&missing, 1000, 0, true), Err("foreground_window_changed"));
 
         // Valid
-        let ok = mk_req("sess_1", "a4", 2000, 100, Command::MoveCursor { x: 10, y: 10, smooth: true, keep_position: true });
+        let ok = mk_req("sess_1", "a4", 2000, 100, Command::MoveCursor { x: 10, y: 10, expected_pid: None, smooth: true, keep_position: true });
         assert_eq!(g.validate(&ok, 1000, 100, true), Ok(()));
     }
 

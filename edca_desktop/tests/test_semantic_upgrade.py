@@ -323,7 +323,7 @@ class TestSemanticMemoryUpgrade(unittest.TestCase):
                 "agent_type": "codex",
                 "session_id": "sess-coord-b",
                 "role": "user",
-                "text": "我决定不再用远程日志服务了，全部本地写。",
+                "text": "用户不再使用外置远程日志服务，全部改为本地写入。",
                 "space_id": "personal",
                 "turn_key": "turn-coord-b",
                 "source_channel": "hook",
@@ -332,6 +332,19 @@ class TestSemanticMemoryUpgrade(unittest.TestCase):
         self.assertTrue(hook_b.get("skipped_duplicate_hook"))
         self.assertEqual(hook_b.get("existing_memory_id"), mcp_b_mid)
         self.assertIsNone(hook_b.get("memory_created"))
+
+        # "外置远程" and "远程" can cover different systems. A shared turn
+        # key can prove that two messages belong to one turn, not that the
+        # omitted restriction is unimportant. The broader claim must survive.
+        broader = self.client.call(
+            "POST", "/api/agent/ingest",
+            {"connection_id": "conn_codex", "agent_type": "codex", "session_id": "sess-coord-b",
+             "role": "user", "text": "我决定不再用远程日志服务了，全部本地写。",
+             "space_id": "personal", "turn_key": "turn-coord-b", "source_channel": "hook"},
+        )
+        self.assertFalse(broader.get("skipped_duplicate_hook"))
+        self.assertTrue(broader.get("memory_created"))
+        self.assertNotEqual(broader["memory_created"], mcp_b_mid)
 
         # Assistant suggestion MUST NOT be automatically saved as user memory
         asst_res = self.client.call(

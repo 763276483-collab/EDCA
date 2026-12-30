@@ -1113,10 +1113,11 @@ class ExperienceService:
                 continue
             existing.append(summary)
             vec, v_model = None, None
-            if bge.status == "ready" and bge.adapter is not None:
+            adapter = bge.adapter if bge.status == "ready" else None
+            if adapter is not None:
                 try:
-                    vecs, _ = bge.adapter.encode_memories([summary])
-                    vec, v_model = vecs[0], bge.adapter.model_path
+                    vecs, _ = adapter.encode_memories([summary])
+                    vec, v_model = vecs[0], adapter.model_path
                 except Exception:
                     vec, v_model = None, None
             kws = sanitize_semantic_tags(card.get("keywords") or [], max_count=8, max_len=36, drop_noise=True)

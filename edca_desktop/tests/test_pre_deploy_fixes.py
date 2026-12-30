@@ -195,13 +195,23 @@ class TestPreDeploy1DeletedPreviousVersion(unittest.TestCase):
                 priv_secret = "跨空间旧版机密八八六"
                 old_priv = db.create_memory("sp_secret", f"旧密：{priv_secret}", f"旧密原文：{priv_secret}。")
                 assert old_priv is not None
-                db.create_memory(
-                    "personal", "新公开摘要：晨星部署", "新公开原文：晨星部署已完成。",
-                    supersedes_id=old_priv["memory_id"], status="active",
-                )
+                with self.assertRaisesRegex(ValueError, "out_of_scope_predecessor"):
+                    db.create_memory(
+                        "personal", "新公开摘要：晨星部署", "新公开原文：晨星部署已完成。",
+                        supersedes_id=old_priv["memory_id"], status="active",
+                    )
+                self.assertEqual(db.get_memory(old_priv["memory_id"])["status"], "active")
+                # Also simulate pre-upgrade / malformed imported data. The
+                # read barrier remains required even with the write check.
+                new = db.create_memory("personal", "新公开摘要：晨星部署", "新公开原文：晨星部署已完成。")
+                with db.conn:
+                    db.conn.execute("UPDATE memories SET supersedes_id=? WHERE memory_id=?",
+                                    (old_priv["memory_id"], new["memory_id"]))
+                self.assertIsNone(db.get_memory(new["memory_id"])["previous_version"])
                 for use_index in (True, False):
                     os.environ["EDCA_ENABLE_MEMORY_INDEX"] = "1" if use_index else "0"
                     res = app.service().retrieve_k2_pack("晨星部署", ["personal"], connection_id="conn_u", record_delivery=True, explicit_search=True)
+                    self.assertIn(new["memory_id"], res["memory_sigs"])
                     self.assertNotIn(priv_secret, json.dumps(res, ensure_ascii=False), f"Cross-space previous_version leaked! use_index={use_index}")
             finally:
                 for k in ("EDCA_DISABLE_MODEL_AUTOLOAD", "EDCA_ENABLE_MEMORY_INDEX"):
@@ -378,22 +388,33 @@ class TestPreDeploy2LockBudget(unittest.TestCase):
                 db.create_memory("personal", "冷建记忆", "冷建超时缓存防活锁标记：银霜罗盘。")
                 orig_build = mi._build_snapshot_from_rows
                 calls = {"n": 0}
+                started, release = threading.Event(), threading.Event()
                 def _slow_build(*args: Any, **kwargs: Any) -> Any:
                     calls["n"] += 1
-                    time.sleep(0.18)
+                    started.set()
+                    if not release.wait(2):
+                        raise AssertionError("caller waited for the full build")
                     return orig_build(*args, **kwargs)
                 mi._build_snapshot_from_rows = _slow_build  # type: ignore[assignment]
                 try:
+                    t0 = time.perf_counter()
                     r1 = app.service().retrieve_k2_pack("银霜罗盘", ["personal"], connection_id="conn_ob", explicit_search=True)
+                    self.assertLess(time.perf_counter() - t0, 0.8)
                     self.assertEqual(r1["status"], "timeout_busy")
+                    self.assertTrue(started.wait(1))
                     self.assertEqual(calls["n"], 1)
-                    self.assertEqual(app.memory_index.stats()["builds"], 1)
+                    self.assertEqual(app.memory_index.stats()["builds"], 0)
+                    self.assertEqual(r1["items"], [])
+                    self.assertFalse(r1["delivery_recorded"])
+                    release.set()
                     r2 = app.service().retrieve_k2_pack("银霜罗盘", ["personal"], connection_id="conn_ob", explicit_search=True)
                     self.assertEqual(r2["status"], "ok")
                     self.assertEqual(r2["sent_count"], 1)
                     self.assertEqual(calls["n"], 1, "Second query rebuilt instead of hitting cached snapshot!")
+                    self.assertEqual(app.memory_index.stats()["builds"], 1)
                     self.assertEqual(app.memory_index.stats()["hits"], 1)
                 finally:
+                    release.set()
                     mi._build_snapshot_from_rows = orig_build  # type: ignore[assignment]
             finally:
                 for k in ("EDCA_DISABLE_MODEL_AUTOLOAD", "EDCA_ENABLE_MEMORY_INDEX", "EDCA_ENABLE_EARLY_TRIGGER"):

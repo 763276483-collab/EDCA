@@ -4,10 +4,56 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+
+from .skydive_router import is_confirm_phrase, is_stop_phrase
+
+
+DEFAULT_WAKE_WORD = "龙龙"
+# Splitting a wake prefix must never turn “不要往下滚” into “往下滚”,
+# or strip the dictation marker from literal text.
+_RESERVED_WAKE_PREFIX = re.compile(
+    r"^(?:请你?|麻烦你?)?(?:我|你)?(?:先|暂时|暂)?"
+    r"(?:不|别|禁止|勿|无需|取消|暂停|停止|停下|"
+    r"帮我|给我|输入|打字|写入|写上|填入|点击|点一下|单击|打开|关闭|复制|全选|粘贴|撤销|重做|确认)"
+    r"|^(?:no|not|dont|never|stop|cancel)$", re.I,
+)
+
+
+def normalize_wake_word(value: Any) -> Optional[str]:
+    """Reject malformed or reserved phrases before they can mask a stop command."""
+    word = value.strip() if isinstance(value, str) else ""
+    if not re.fullmatch(r"[\u3400-\u4dbf\u4e00-\u9fffA-Za-z0-9]{2,12}", word):
+        return None
+    if is_stop_phrase(word) or is_confirm_phrase(word) or _RESERVED_WAKE_PREFIX.match(word):
+        return None
+    return word
+
+
+def overlay_point(value: Any) -> Optional[Dict[str, int]]:
+    if not isinstance(value, dict) or not all(type(value.get(k)) is int and abs(value[k]) <= 1_000_000 for k in ("x", "y")):
+        return None
+    return {"x": value["x"], "y": value["y"]}
+
+
+DEFAULT_CARD_STYLE = {"font_size": 16, "text_color": "#EFF5FC", "bold": False}
+DEFAULT_BAR_STYLE = {**DEFAULT_CARD_STYLE, "font_size": 18}
+
+
+def normalize_overlay_style(value: Any) -> Optional[Dict[str, Any]]:
+    """Accept complete overlay styles only. Never coerce JSON booleans to integers."""
+    if not isinstance(value, dict) or value.keys() != DEFAULT_CARD_STYLE.keys():
+        return None
+    size, color, bold = value["font_size"], value["text_color"], value["bold"]
+    if type(size) is not int or not 12 <= size <= 36 or type(bold) is not bool:
+        return None
+    if not isinstance(color, str) or not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
+        return None
+    return {"font_size": size, "text_color": color.upper(), "bold": bold}
 
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -23,8 +69,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Skydive trimmed SayHand Rust voice-control engine (OFF / rollbackable to legacy_note)
     "desktop_assistant_engine": "legacy_note",  # legacy_note | skydive_voice
     "desktop_assistant_ptt_hotkey": "F8",
+    "desktop_assistant_wake_word": DEFAULT_WAKE_WORD,
+    "desktop_assistant_followup": True,
     "desktop_assistant_continuous_voice": False,
     "desktop_assistant_external_vision": False,
+    "desktop_assistant_screen_on_request": False,
+    "desktop_assistant_screen_context": False,
+    "desktop_assistant_foreground_control": False,
     "desktop_assistant_continuous_watch": False,
     "desktop_assistant_allowed_apps": ["notepad.exe", "msedge.exe", "chrome.exe", "firefox.exe", "python.exe", "pythonw.exe"],
     # Skydive model provider config (non-secret; API keys live strictly in Windows Credential Manager)
@@ -35,6 +86,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "desktop_assistant_model_base_url": "",
     "desktop_assistant_vision_model": "",
     "desktop_assistant_bar_layout": None,  # {"x": int, "y": int, "width": int}
+    "desktop_assistant_ball_position": None,
+    "desktop_assistant_card_position": None,
+    "desktop_assistant_card_style": DEFAULT_CARD_STYLE.copy(),
+    "desktop_assistant_bar_style": DEFAULT_BAR_STYLE.copy(),
 }
 
 VALID_MODES = ("chat_only", "point_only", "allow_control")
@@ -288,6 +343,8 @@ class AssistantConfig:
     ptt_hotkey: str = "F8"
     continuous_voice: bool = False
     external_vision: bool = False
+    screen_on_request: bool = False
+    screen_context: bool = False
     continuous_watch: bool = False
     allowed_apps: List[str] = field(
         default_factory=lambda: ["notepad.exe", "msedge.exe", "chrome.exe", "firefox.exe", "python.exe", "pythonw.exe"]
@@ -299,6 +356,13 @@ class AssistantConfig:
     model_base_url: str = ""
     vision_model: str = ""
     bar_layout: Optional[Dict[str, int]] = None
+    ball_position: Optional[Dict[str, int]] = None
+    card_position: Optional[Dict[str, int]] = None
+    wake_word: str = DEFAULT_WAKE_WORD
+    followup: bool = True
+    foreground_control: bool = False
+    card_style: Dict[str, Any] = field(default_factory=DEFAULT_CARD_STYLE.copy)
+    bar_style: Dict[str, Any] = field(default_factory=DEFAULT_BAR_STYLE.copy)
 
     @classmethod
     def from_settings(cls, settings: Dict[str, Any]) -> "AssistantConfig":
@@ -357,8 +421,15 @@ class AssistantConfig:
             overlay_pos=pos,
             engine=engine,
             ptt_hotkey=str(settings.get("desktop_assistant_ptt_hotkey") or "F8").strip() or "F8",
+            wake_word=normalize_wake_word(settings.get("desktop_assistant_wake_word")) or DEFAULT_WAKE_WORD,
+            followup=bool(settings.get("desktop_assistant_followup", True)),
             continuous_voice=bool(settings.get("desktop_assistant_continuous_voice", False)),
             external_vision=bool(settings.get("desktop_assistant_external_vision", False)),
+            screen_on_request=(settings.get("desktop_assistant_screen_on_request") is True
+                               and settings.get("desktop_assistant_external_vision") is True),
+            screen_context=all(settings.get("desktop_assistant_" + k) is True for k in
+                               ("external_vision", "screen_on_request", "screen_context")),
+            foreground_control=settings.get("desktop_assistant_foreground_control") is True,
             continuous_watch=bool(settings.get("desktop_assistant_continuous_watch", False)),
             allowed_apps=apps,
             model_provider=model_provider,
@@ -368,6 +439,10 @@ class AssistantConfig:
             model_base_url=model_base_url,
             vision_model=vision_model,
             bar_layout=bar_layout,
+            ball_position=overlay_point(settings.get("desktop_assistant_ball_position")),
+            card_position=overlay_point(settings.get("desktop_assistant_card_position")),
+            card_style=normalize_overlay_style(settings.get("desktop_assistant_card_style")) or DEFAULT_CARD_STYLE.copy(),
+            bar_style=normalize_overlay_style(settings.get("desktop_assistant_bar_style")) or DEFAULT_BAR_STYLE.copy(),
         )
 
     def to_settings_patch(self) -> Dict[str, Any]:
@@ -383,8 +458,13 @@ class AssistantConfig:
             "desktop_assistant_overlay_pos": self.overlay_pos,
             "desktop_assistant_engine": self.engine,
             "desktop_assistant_ptt_hotkey": self.ptt_hotkey,
+            "desktop_assistant_wake_word": self.wake_word,
+            "desktop_assistant_followup": self.followup,
             "desktop_assistant_continuous_voice": self.continuous_voice,
             "desktop_assistant_external_vision": self.external_vision,
+            "desktop_assistant_screen_on_request": self.screen_on_request,
+            "desktop_assistant_screen_context": self.screen_context,
+            "desktop_assistant_foreground_control": self.foreground_control,
             "desktop_assistant_continuous_watch": self.continuous_watch,
             "desktop_assistant_allowed_apps": list(self.allowed_apps),
             "desktop_assistant_model_provider": self.model_provider,
@@ -394,6 +474,10 @@ class AssistantConfig:
             "desktop_assistant_model_base_url": self.model_base_url,
             "desktop_assistant_vision_model": self.vision_model,
             "desktop_assistant_bar_layout": self.bar_layout,
+            "desktop_assistant_ball_position": self.ball_position,
+            "desktop_assistant_card_position": self.card_position,
+            "desktop_assistant_card_style": self.card_style.copy(),
+            "desktop_assistant_bar_style": self.bar_style.copy(),
         }
 
     def to_dict(self) -> Dict[str, Any]:

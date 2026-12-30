@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -16,6 +18,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .privacy import redact_sensitive_text
+from . import memory_lineage as lineage
+from .memory_clock import iso_lte, safe_parse_dt
 from .semantic import (
     CURATION_STATUS_LABELS,
     assess_memory_relation,
@@ -61,7 +65,8 @@ def turn_content_matches(
     target_text = mem_quote or mem_summary or ""
     if not can_prove_merge_equivalence(text or "", target_text):
         return False
-    return True
+    from .memory_fusion_math import safe_duplicate_input
+    return safe_duplicate_input(target_text, text or "")
 
 
 class LockBudgetExceeded(TimeoutError):
@@ -126,6 +131,47 @@ def _canonical_json_field(raw: Any, empty_default: str) -> str:
         return str(raw)
 
 
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
+try:
+    if os.environ.get("EDCA_FAST_VECTOR_JSON", "1") == "0":
+        raise ImportError
+    from pydantic_core import from_json as _vector_loads
+except (ImportError, OSError):
+    _vector_loads = json.loads
+
+
+def decode_memory_vector(raw: Any) -> Optional[List[float]]:
+    """Malformed stored vectors must not prevent lexical retrieval of the row."""
+    if not raw:
+        return None
+    try:
+        values = _vector_loads(raw)
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return None
+    return values if isinstance(values, list) else None
+
+
+def decode_memory_labels(raw: Any) -> List[str]:
+    """Use the same visible labels for scans, index entries and delivery checks.
+
+    A legacy JSON array can mix labels with numbers, objects or unpaired UTF-16
+    surrogate escapes. Never turn invalid fields into searchable text. Preserve
+    valid labels byte-for-byte, including order and duplicates, for mirroring.
+    """
+    if isinstance(raw, (str, bytes, bytearray)):
+        if not raw or raw == "[]":
+            return []
+        try:
+            raw = json.loads(raw)
+        except (ValueError, RecursionError):
+            return []
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [s for s in raw if isinstance(s, str) and _SURROGATE.search(s) is None]
+
+
 def memory_version_sig(
     *,
     space_id: Any,
@@ -142,8 +188,8 @@ def memory_version_sig(
     curation_json: Any,
 ) -> str:
     """Deterministic fingerprint of all retrieval-visible memory fields for race verification."""
-    canon_keywords = _canonical_json_field(keywords_json, "[]")
-    canon_entities = _canonical_json_field(entities_json, "[]")
+    canon_keywords = _canonical_json_field(decode_memory_labels(keywords_json), "[]")
+    canon_entities = _canonical_json_field(decode_memory_labels(entities_json), "[]")
     canon_curation = _canonical_json_field(curation_json, "")
     payload = "\x1f".join(
         "" if v is None else str(v)
@@ -179,7 +225,7 @@ class DesktopDB:
         "kind, modality, summary, verbatim_quote, span_start, span_end, keywords_json, "
         "recorded_at, effective_at, valid_to, supersedes_id, status, pinned, "
         "(vector_json IS NOT NULL) AS has_vector, vector_model, deleted_at, "
-        "curation_json, category, importance, confidence, entities_json, curation_status, turn_key, session_id"
+        "curation_json, category, importance, confidence, entities_json, curation_status, turn_key, session_id, pending_before_revision"
     )
 
     def __init__(self, db_path: str | Path) -> None:
@@ -203,6 +249,7 @@ class DesktopDB:
         self.conn.execute("PRAGMA temp_store = MEMORY;")
         self.conn.execute("PRAGMA foreign_keys = ON;")
         self._init_schema()
+        self.initialize_fusion_tables()
         self._ensure_defaults()
         self._expected_total_changes = self.conn.total_changes
 
@@ -246,11 +293,32 @@ class DesktopDB:
         ro_conn.row_factory = sqlite3.Row
         return _CommittedReadOnlyDBView(self.db_path, ro_conn)
 
+    def initialize_fusion_tables(self):
+        with self._lock:
+            before = self.conn.total_changes
+            lineage.install(self.conn)
+            self._lineage_epoch = lineage.epoch(self.conn)
+            # Also used after restoring a committed backup onto an open
+            # handle. Neither the previous projection nor its counters apply.
+            if hasattr(self, "_expected_total_changes"):
+                self._settings_cache = None
+                self.mark_memories_dirty(tc_before=before)
+
+    def _refresh_lineage_epoch_locked(self):
+        # A link invalidation (including one made in a SQLite trigger) must
+        # invalidate dependent snapshots, not only the explicitly edited row.
+        current = lineage.epoch(self.conn)
+        if current != self._lineage_epoch:
+            self._lineage_epoch = current
+            self._memory_generation += 1
+            self._space_mutation_log.clear()
+
     def _note_non_memory_commit(self, tc_before: int) -> None:
         """Advance expected_total_changes by ONLY the delta from a known non-memory write."""
         delta = self.conn.total_changes - tc_before
         if delta > 0:
             self._expected_total_changes += delta
+            self._refresh_lineage_epoch_locked()
 
     def mark_memories_dirty(
         self,
@@ -268,6 +336,7 @@ class DesktopDB:
         O(k) incremental snapshot patching.
         """
         with self._lock:
+            self._refresh_lineage_epoch_locked()
             norm_mids: Optional[Tuple[str, ...]] = None
             if memory_ids:
                 dedup = tuple(dict.fromkeys(str(m) for m in memory_ids if m))
@@ -333,6 +402,16 @@ class DesktopDB:
                         if len(collected) > 64:
                             return None
             return tuple(collected)
+
+    def graph_state(self):
+        """A star map excludes delivery traces. Unrelated delivery commits
+        may reuse it. Unknown local writes or other connections invalidate it.
+        """
+        with self._lock:
+            return (self._db_instance_id, self._memory_generation, tuple(sorted(self._space_generations.items())),
+                    self.conn.execute("PRAGMA data_version").fetchone()[0],
+                    self.conn.total_changes if self.conn.total_changes != self._expected_total_changes else None,
+                    self._get_permission_epoch_locked(), self.conn.in_transaction)
 
     def index_state_token(self, space_id: str, *, deadline: Optional[float] = None) -> Dict[str, Any]:
         """Return a thread-safe consistency token for MemoryIndexManager."""
@@ -1066,6 +1145,10 @@ class DesktopDB:
             "CREATE INDEX IF NOT EXISTS idx_mem_space_status ON memories(space_id, status, deleted_at)"
         )
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_mem_turn_key ON memories(space_id, turn_key, deleted_at)")
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_mem_ingest_scope ON memories(space_id, source_agent, recorded_at DESC) "
+            "WHERE deleted_at IS NULL AND status IN ('active', 'pending_confirm')"
+        )
         if "source_file_path" not in {row["name"] for row in self.conn.execute("PRAGMA table_info(sessions)")}:
             self.conn.execute("ALTER TABLE sessions ADD COLUMN source_file_path TEXT")
         msg_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(messages)")}
@@ -1293,8 +1376,9 @@ class DesktopDB:
             for k, v in patch.items():
                 self.conn.execute("INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)", (k, json.dumps(v, ensure_ascii=False), ts))
             restrictive = bool(patch.get("private_mode")) or bool(patch.get("paused_manual")) or bool(patch.get("paused_until"))
-            if restrictive:
+            if restrictive or "active_db_mode" in patch:
                 self._bump_permission_epoch_locked()
+            if restrictive:
                 self._cancel_active_tasks_locked("paused_or_private_mode")
                 self._cancel_active_enrichment_tasks_locked("paused_or_private_mode")
             self.conn.commit()
@@ -2310,7 +2394,9 @@ class DesktopDB:
 
     def get_message_source_and_context(self, message_id: str, window: int = 2) -> Dict[str, Any]:
         with self._lock:
-            row = self.conn.execute("SELECT * FROM messages WHERE message_id = ? AND deleted_at IS NULL", (message_id,)).fetchone()
+            row = self.conn.execute("SELECT * FROM messages WHERE message_id = ? AND deleted_at IS NULL "
+                                    "AND space_id IN (SELECT space_id FROM spaces WHERE excluded=0) "
+                                    "AND message_id NOT IN (SELECT message_id FROM edca_withheld_messages)", (message_id,)).fetchone()
             if not row:
                 return {}
             sp_val = str(row["space_id"])
@@ -2345,6 +2431,40 @@ class DesktopDB:
                 "session_context": ctx,
             }
 
+    @contextmanager
+    def _version_write(self, supersedes_id, commit):
+        """Keep validation and mutation of a predecessor in one write transaction."""
+        # A failed curation write must not leave a partially inserted fact
+        # for an unrelated later commit. Caller-owned transactions stay open.
+        own = bool(commit and not self.conn.in_transaction)
+        if own and supersedes_id:
+            self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        finally:
+            # Includes validation failures that return None before the normal commit.
+            if own and self.conn.in_transaction:
+                self.conn.rollback()
+
+    def _predecessor_end_locked(self, parent, recorded_at, effective_at):
+        from .memory_time import _WITHDRAWALS, predecessor_end
+        children = self.conn.execute(
+            "SELECT effective_at,status FROM memories WHERE space_id=? AND supersedes_id=? "
+            "AND deleted_at IS NULL AND status<>'deleted' "
+            f"AND {lineage.POINT_VISIBLE}",
+            (parent["space_id"], parent["memory_id"]))
+        # A withdrawal alone cannot authorize reopening the parent. If a
+        # sibling still exists, the withdrawal's start may nevertheless own
+        # the stored end, even before a scheduled plan's original event date.
+        starts, has_branch = [], False
+        for start, state in children:
+            if state in ("active", "pending_confirm", "superseded"):
+                has_branch = True
+            elif state not in _WITHDRAWALS:
+                continue
+            starts.append(start)
+        return predecessor_end(parent, starts if has_branch else (), recorded_at, effective_at)
+
     def create_memory(
         self, space_id: str, summary: str, verbatim_quote: str,
         source_agent: str = "manual", speaker: str = "user", kind: str = "fact", modality: str = "actual",
@@ -2358,11 +2478,47 @@ class DesktopDB:
         confidence: Optional[float] = None, entities: Optional[Sequence[str]] = None,
         curation_status: str = "pending_semantic",
         turn_key: Optional[str] = None, session_id: Optional[str] = None,
+        fusion_ids: Optional[Sequence[str]] = None,
     ) -> Optional[Dict[str, Any]]:
-        with self._lock:
+        with self._lock, self._version_write(supersedes_id, commit):
+            if status not in ("active", "pending_confirm", "superseded", "withdrawn", "retracted",
+                              "revoked", "cancelled", "canceled", "deleted"):
+                return None
+            # A deletion marker is not a revision. It would retire the prior
+            # version without ever providing a visible successor to the clock.
+            if status == "deleted" and supersedes_id:
+                return None
+            # A bad clock must never overwrite a predecessor's upper bound.
+            if any(v is not None and (not isinstance(v, str) or safe_parse_dt(v) is None)
+                   for v in (recorded_at, effective_at)):
+                return None
+            if not self.conn.execute(
+                    "SELECT 1 FROM spaces WHERE space_id=? AND excluded=0", (space_id,)).fetchone():
+                return None
+            if curation and (not isinstance(curation, dict) or not isinstance(curation.get("evidence"), (list, tuple))
+                    or any(not isinstance(e, dict) or (e.get("session_id") and
+                           (not isinstance(e.get("message_id"), str) or not e["message_id"].strip()))
+                           for e in curation["evidence"])):
+                raise ValueError("invalid_curation_evidence")
+            if fusion_ids and (commit or not self.conn.in_transaction or not curation
+                    or tuple(fusion_ids) != lineage.link_ids(curation.get("fusion"))):
+                raise ValueError("invalid_fusion_source_binding")
+            if supersedes_id:
+                parent = self.conn.execute(
+                    "SELECT memory_id,space_id,kind,status,recorded_at,effective_at,valid_to,deleted_at FROM memories "
+                    f"WHERE memory_id=? AND deleted_at IS NULL AND {lineage.POINT_VISIBLE}"
+                    " AND space_id IN (SELECT space_id FROM spaces WHERE excluded=0)",
+                    (supersedes_id,)).fetchone()
+                if not parent or parent["space_id"] != space_id or parent["kind"] == "fused":
+                    raise ValueError("invalid_or_out_of_scope_predecessor")
             if source_message_id:
-                mrow = self.conn.execute("SELECT tombstoned_no_regen, deleted_at FROM messages WHERE message_id = ?", (source_message_id,)).fetchone()
-                if mrow and (mrow["tombstoned_no_regen"] or mrow["deleted_at"] is not None):
+                mrow = self.conn.execute(
+                    "SELECT space_id, tombstoned_no_regen, deleted_at, message_id IN "
+                    "(SELECT message_id FROM edca_withheld_messages) AS hidden FROM messages WHERE message_id = ?",
+                    (source_message_id,)).fetchone()
+                if mrow and mrow["hidden"]:
+                    return None
+                if mrow and (mrow["space_id"] != space_id or mrow["tombstoned_no_regen"] or mrow["deleted_at"] is not None):
                     return None
             red_sum, _ = redact_sensitive_text(summary)
             red_quote, _ = redact_sensitive_text(verbatim_quote)
@@ -2377,7 +2533,11 @@ class DesktopDB:
                 eff_curation_status = "user_confirmed"
             tc_before = self.conn.total_changes
             if supersedes_id:
-                self.conn.execute("UPDATE memories SET valid_to = ?, status = 'superseded' WHERE memory_id = ? AND deleted_at IS NULL", (eff, supersedes_id))
+                try:
+                    end = self._predecessor_end_locked(parent, ts, eff)
+                except ValueError:
+                    return None
+                self.conn.execute("UPDATE memories SET valid_to = ?, status = 'superseded' WHERE memory_id = ? AND deleted_at IS NULL", (end, supersedes_id))
             self.conn.execute(
                 """
                 INSERT INTO memories (
@@ -2405,6 +2565,9 @@ class DesktopDB:
                     "INSERT OR IGNORE INTO curation_sources(memory_id, message_id) VALUES (?, ?)",
                     [(mid, e["message_id"]) for e in curation["evidence"] if e.get("session_id")],
                 )
+            if fusion_ids:
+                lineage.insert_links(self.conn, mid, space_id, fusion_ids,
+                                     curation["fusion"]["strategy"] == "supersede_sources")
             if commit:
                 self.conn.commit()
                 self.mark_memories_dirty(
@@ -2417,10 +2580,10 @@ class DesktopDB:
     def get_memory(self, memory_id: str, *, include_vectors: bool = True) -> Optional[Dict[str, Any]]:
         with self._lock:
             if include_vectors:
-                r = self.conn.execute("SELECT * FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (memory_id,)).fetchone()
+                r = self.conn.execute(f"SELECT * FROM memories WHERE memory_id = ? AND deleted_at IS NULL AND {lineage.POINT_VISIBLE} AND space_id IN (SELECT space_id FROM spaces WHERE excluded=0)", (memory_id,)).fetchone()
             else:
                 r = self.conn.execute(
-                    f"SELECT {self._MEMORY_COLS_NO_VEC} FROM memories WHERE memory_id = ? AND deleted_at IS NULL",
+                    f"SELECT {self._MEMORY_COLS_NO_VEC} FROM memories WHERE memory_id = ? AND deleted_at IS NULL AND {lineage.POINT_VISIBLE} AND space_id IN (SELECT space_id FROM spaces WHERE excluded=0)",
                     (memory_id,),
                 ).fetchone()
             return self._row_to_memory(r, include_vectors=include_vectors) if r else None
@@ -2443,7 +2606,7 @@ class DesktopDB:
                 chunk = unique_ids[i : i + 400]
                 ph = ",".join("?" for _ in chunk)
                 for r in self.conn.execute(
-                    f"SELECT {cols} FROM memories WHERE memory_id IN ({ph}) AND deleted_at IS NULL",
+                    f"SELECT {cols} FROM memories WHERE memory_id IN ({ph}) AND deleted_at IS NULL AND {lineage.POINT_VISIBLE} AND space_id IN (SELECT space_id FROM spaces WHERE excluded=0)",
                     tuple(chunk),
                 ).fetchall():
                     rows_by_id[str(r["memory_id"])] = r
@@ -2466,13 +2629,16 @@ class DesktopDB:
         source_agent: Optional[str] = None,
         include_superseded: bool = False,
     ) -> List[Dict[str, Any]]:
-        sql = "SELECT memory_id, recorded_at, pinned FROM memories WHERE deleted_at IS NULL"
+        sql = (f"SELECT {self._MEMORY_COLS_NO_VEC} FROM memories WHERE deleted_at IS NULL "
+               "AND status<>'deleted' AND memory_id NOT IN (SELECT memory_id FROM edca_withheld_memories) "
+               "AND space_id IN (SELECT space_id FROM spaces WHERE excluded=0) "
+               "AND (kind<>'fused' OR (speaker='assistant' AND source_agent='edca_fusion'))")
         params: List[Any] = []
         if space_id and space_id != "all":
             sql += " AND space_id = ?"
             params.append(space_id)
         if not include_superseded:
-            sql += " AND status != 'superseded'"
+            sql += " AND status != 'superseded' AND memory_id NOT IN (SELECT memory_id FROM edca_collapsed_sources)"
         if tab == "pinned":
             sql += " AND pinned = 1"
         elif tab == "pending_confirm":
@@ -2483,219 +2649,153 @@ class DesktopDB:
         if source_agent and source_agent != "all":
             sql += " AND source_agent = ?"
             params.append(source_agent)
-        with self._lock:
-            rows = self.conn.execute(sql + " ORDER BY recorded_at DESC", params).fetchall()
-            return [
-                {
-                    "memory_id": str(r["memory_id"]),
-                    "updated_at": str(r["recorded_at"] or ""),
-                    "pinned": bool(r["pinned"]),
-                }
-                for r in rows
-            ]
+        from .memory_manifest import fetch_manifest_rows
+        return fetch_manifest_rows(self, sql + " ORDER BY recorded_at DESC, memory_id", params)
 
     def list_local_memory_manifest(self) -> Dict[str, Dict[str, Any]]:
-        """Lightweight snapshot of non-deleted memories for mirror sync diffing."""
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT memory_id, recorded_at, effective_at, pinned, summary, status FROM memories WHERE deleted_at IS NULL"
-            ).fetchall()
-            out: Dict[str, Dict[str, Any]] = {}
-            for r in rows:
-                out[str(r["memory_id"])] = {
-                    "updated_at": str(r["recorded_at"] or r["effective_at"] or ""),
-                    "pinned": bool(r["pinned"]),
-                    "summary": str(r["summary"] or ""),
-                    "status": str(r["status"] or "active"),
-                }
-            return out
+        """Diff semantic fields, including inactive overlays that must be cleaned up.
+        'mirrored' is a transfer hint. Only a host binding and the matching
+        last-authorized semantic revision can authorize retirement.
+        """
+        from .memory_manifest import fetch_manifest_rows
+        sql = (f"SELECT {self._MEMORY_COLS_NO_VEC}, EXISTS(SELECT 1 FROM memory_mirror_origins o "
+               "WHERE o.memory_id=memories.memory_id) AS mirrored FROM memories WHERE deleted_at IS NULL")
+        return {row["memory_id"]: row for row in fetch_manifest_rows(self, sql, (), local=True)}
 
     def upsert_synced_memory(self, mem: Dict[str, Any]) -> None:
-        """Upsert a memory record mirrored from the primary host PC, preserving its memory_id."""
-        mid = str(mem.get("memory_id") or "").strip()
-        if not mid:
-            return
-        space_id = str(mem.get("space_id") or "personal").strip() or "personal"
-        summary = str(mem.get("summary") or "").strip()
-        quote = str(mem.get("verbatim_quote") or summary)
-        keywords = mem.get("keywords")
-        if isinstance(keywords, str):
-            kw_json = keywords
-        else:
-            kw_json = json.dumps(list(keywords or []), ensure_ascii=False)
-        entities = mem.get("entities")
-        if isinstance(entities, str):
-            ent_json = entities
-        else:
-            ent_json = json.dumps(list(entities or []), ensure_ascii=False)
-        curation = mem.get("curation")
-        curation_json = (
-            json.dumps(curation, ensure_ascii=False)
-            if isinstance(curation, dict)
-            else (mem.get("curation_json") if isinstance(mem.get("curation_json"), str) else None)
-        )
-        ts = str(mem.get("recorded_at") or mem.get("created_at") or now_iso())
-        eff = str(mem.get("effective_at") or ts)
-        with self._lock:
-            tc_before = self.conn.total_changes
-            self.conn.execute(
-                """
-                INSERT INTO memories (
-                    memory_id, owner_id, space_id, source_message_id, source_agent, speaker,
-                    kind, modality, summary, verbatim_quote, span_start, span_end, keywords_json,
-                    recorded_at, effective_at, valid_to, supersedes_id, status, pinned,
-                    vector_json, vector_model, deleted_at, curation_json,
-                    category, importance, confidence, entities_json, curation_status, turn_key, session_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(memory_id) DO UPDATE SET
-                    space_id = excluded.space_id,
-                    source_agent = excluded.source_agent,
-                    speaker = excluded.speaker,
-                    kind = excluded.kind,
-                    modality = excluded.modality,
-                    summary = excluded.summary,
-                    verbatim_quote = excluded.verbatim_quote,
-                    keywords_json = excluded.keywords_json,
-                    recorded_at = excluded.recorded_at,
-                    effective_at = excluded.effective_at,
-                    valid_to = excluded.valid_to,
-                    supersedes_id = excluded.supersedes_id,
-                    status = excluded.status,
-                    pinned = excluded.pinned,
-                    deleted_at = NULL,
-                    curation_json = COALESCE(excluded.curation_json, memories.curation_json),
-                    category = excluded.category,
-                    importance = excluded.importance,
-                    confidence = excluded.confidence,
-                    entities_json = excluded.entities_json,
-                    curation_status = excluded.curation_status,
-                    turn_key = COALESCE(excluded.turn_key, memories.turn_key),
-                    session_id = COALESCE(excluded.session_id, memories.session_id)
-                """,
-                (
-                    mid,
-                    str(mem.get("owner_id") or "local_user"),
-                    space_id,
-                    mem.get("source_message_id"),
-                    str(mem.get("source_agent") or "manual"),
-                    str(mem.get("speaker") or "user"),
-                    str(mem.get("kind") or "fact"),
-                    str(mem.get("modality") or "actual"),
-                    summary,
-                    quote,
-                    int(mem.get("span_start") or 0),
-                    int(mem.get("span_end") or len(quote)),
-                    kw_json,
-                    ts,
-                    eff,
-                    mem.get("valid_to"),
-                    mem.get("supersedes_id"),
-                    str(mem.get("status") or "active"),
-                    1 if mem.get("pinned") else 0,
-                    curation_json,
-                    str(mem.get("category") or ""),
-                    mem.get("importance"),
-                    mem.get("confidence"),
-                    ent_json,
-                    str(mem.get("curation_status") or "user_confirmed"),
-                    mem.get("turn_key"),
-                    mem.get("session_id"),
-                ),
-            )
-            self.conn.commit()
-            self.mark_memories_dirty((space_id,), tc_before=tc_before, memory_ids=(mid,))
+        """Mirror one host item using the same transaction and invalidation semantics."""
+        self.upsert_synced_memories_batch([mem])
 
-    def upsert_synced_memories_batch(self, mems: Sequence[Dict[str, Any]]) -> int:
+    def upsert_synced_memories_batch(self, mems: Sequence[Dict[str, Any]], *, origin=None) -> int:
         """Upsert a batch of mirrored memories inside one SQLite transaction."""
+        from . import mirror_ownership
+        from .mirror_consistency import MirrorError, checked_previous_state
         valid = [m for m in mems if isinstance(m, dict) and str(m.get("memory_id") or "").strip()]
         if not valid:
             return 0
         dirty_spaces: Dict[str, List[str]] = {}
         with self._lock:
-            tc_before = self.conn.total_changes
-            for mem in valid:
-                mid = str(mem.get("memory_id") or "").strip()
-                space_id = str(mem.get("space_id") or "personal").strip() or "personal"
-                summary = str(mem.get("summary") or "").strip()
-                quote = str(mem.get("verbatim_quote") or summary)
-                keywords = mem.get("keywords")
-                kw_json = keywords if isinstance(keywords, str) else json.dumps(list(keywords or []), ensure_ascii=False)
-                entities = mem.get("entities")
-                ent_json = entities if isinstance(entities, str) else json.dumps(list(entities or []), ensure_ascii=False)
-                curation = mem.get("curation")
-                curation_json = (
-                    json.dumps(curation, ensure_ascii=False)
-                    if isinstance(curation, dict)
-                    else (mem.get("curation_json") if isinstance(mem.get("curation_json"), str) else None)
-                )
-                ts = str(mem.get("recorded_at") or mem.get("created_at") or now_iso())
-                eff = str(mem.get("effective_at") or ts)
-                self.conn.execute(
-                    """
-                    INSERT INTO memories (
-                        memory_id, owner_id, space_id, source_message_id, source_agent, speaker,
-                        kind, modality, summary, verbatim_quote, span_start, span_end, keywords_json,
-                        recorded_at, effective_at, valid_to, supersedes_id, status, pinned,
-                        vector_json, vector_model, deleted_at, curation_json,
-                        category, importance, confidence, entities_json, curation_status, turn_key, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(memory_id) DO UPDATE SET
-                        space_id = excluded.space_id,
-                        source_agent = excluded.source_agent,
-                        speaker = excluded.speaker,
-                        kind = excluded.kind,
-                        modality = excluded.modality,
-                        summary = excluded.summary,
-                        verbatim_quote = excluded.verbatim_quote,
-                        keywords_json = excluded.keywords_json,
-                        recorded_at = excluded.recorded_at,
-                        effective_at = excluded.effective_at,
-                        valid_to = excluded.valid_to,
-                        supersedes_id = excluded.supersedes_id,
-                        status = excluded.status,
-                        pinned = excluded.pinned,
-                        deleted_at = NULL,
-                        curation_json = COALESCE(excluded.curation_json, memories.curation_json),
-                        category = excluded.category,
-                        importance = excluded.importance,
-                        confidence = excluded.confidence,
-                        entities_json = excluded.entities_json,
-                        curation_status = excluded.curation_status,
-                        turn_key = COALESCE(excluded.turn_key, memories.turn_key),
-                        session_id = COALESCE(excluded.session_id, memories.session_id)
-                    """,
-                    (
-                        mid,
-                        str(mem.get("owner_id") or "local_user"),
-                        space_id,
-                        mem.get("source_message_id"),
-                        str(mem.get("source_agent") or "manual"),
-                        str(mem.get("speaker") or "user"),
-                        str(mem.get("kind") or "fact"),
-                        str(mem.get("modality") or "actual"),
-                        summary,
-                        quote,
-                        int(mem.get("span_start") or 0),
-                        int(mem.get("span_end") or len(quote)),
-                        kw_json,
-                        ts,
-                        eff,
-                        mem.get("valid_to"),
-                        mem.get("supersedes_id"),
-                        str(mem.get("status") or "active"),
-                        1 if mem.get("pinned") else 0,
-                        curation_json,
-                        str(mem.get("category") or ""),
-                        mem.get("importance"),
-                        mem.get("confidence"),
-                        ent_json,
-                        str(mem.get("curation_status") or "user_confirmed"),
-                        mem.get("turn_key"),
-                        mem.get("session_id"),
-                    ),
-                )
-                dirty_spaces.setdefault(space_id, []).append(mid)
-            self.conn.commit()
+            if self.conn.in_transaction:
+                raise RuntimeError("pending_transaction_before_mirror")
+            with self.conn:
+                self.conn.execute("BEGIN IMMEDIATE")
+                tc_before = self.conn.total_changes
+                for mem in valid:
+                    mid = str(mem.get("memory_id") or "").strip()
+                    space_id = str(mem.get("space_id") or "personal").strip() or "personal"
+                    pending_before = checked_previous_state(mem)
+                    if origin is not None and not mirror_ownership.authorize_pull(self, mem, origin):
+                        dirty_spaces.setdefault(space_id, []).append(mid)
+                        continue
+                    previous = self.conn.execute(
+                        "SELECT space_id,status,pending_before_revision FROM memories WHERE memory_id=?", (mid,)
+                    ).fetchone()
+                    pending_transition = bool(previous and previous["status"] == "pending_confirm"
+                                              and mem.get("status") == "superseded")
+                    if (previous and not pending_before and (pending_transition or previous["pending_before_revision"])
+                            and ("pending_before_revision" not in mem or not mirror_ownership.identified(origin))):
+                        raise MirrorError("prior_state_unconfirmed", "旧版主电脑无法核对历史确认状态，已保留本机记录。")
+                    if previous is not None and previous[0] != space_id:
+                        dirty_spaces.setdefault(previous[0], []).append(mid)
+                    summary = str(mem.get("summary") or "")
+                    quote = str(mem.get("verbatim_quote") if mem.get("verbatim_quote") is not None else summary)
+                    keywords = mem.get("keywords")
+                    kw_json = keywords if isinstance(keywords, str) else json.dumps(list(keywords or []), ensure_ascii=False)
+                    entities = mem.get("entities")
+                    ent_json = entities if isinstance(entities, str) else json.dumps(list(entities or []), ensure_ascii=False)
+                    curation = mem.get("curation")
+                    curation_json = (
+                        json.dumps(curation, ensure_ascii=False)
+                        if isinstance(curation, dict)
+                        else (mem.get("curation_json") if isinstance(mem.get("curation_json"), str) else None)
+                    )
+                    ts = str(mem.get("recorded_at") or mem.get("created_at") or now_iso())
+                    eff = str(mem.get("effective_at") or ts)
+                    self.conn.execute(
+                        """
+                        INSERT INTO memories (
+                            memory_id, owner_id, space_id, source_message_id, source_agent, speaker,
+                            kind, modality, summary, verbatim_quote, span_start, span_end, keywords_json,
+                            recorded_at, effective_at, valid_to, supersedes_id, status, pinned,
+                            vector_json, vector_model, deleted_at, curation_json,
+                            category, importance, confidence, entities_json, curation_status, turn_key, session_id,
+                            pending_before_revision
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(memory_id) DO UPDATE SET
+                            owner_id = excluded.owner_id,
+                            space_id = excluded.space_id,
+                            source_message_id = excluded.source_message_id,
+                            source_agent = excluded.source_agent,
+                            span_start = excluded.span_start,
+                            span_end = excluded.span_end,
+                            vector_json = CASE WHEN memories.summary=excluded.summary AND memories.verbatim_quote=excluded.verbatim_quote
+                                               THEN memories.vector_json END,
+                            vector_model = CASE WHEN memories.summary=excluded.summary AND memories.verbatim_quote=excluded.verbatim_quote
+                                                THEN memories.vector_model END,
+                            speaker = excluded.speaker,
+                            kind = excluded.kind,
+                            modality = excluded.modality,
+                            summary = excluded.summary,
+                            verbatim_quote = excluded.verbatim_quote,
+                            keywords_json = excluded.keywords_json,
+                            recorded_at = excluded.recorded_at,
+                            effective_at = excluded.effective_at,
+                            valid_to = excluded.valid_to,
+                            supersedes_id = excluded.supersedes_id,
+                            status = excluded.status,
+                            pinned = excluded.pinned,
+                            deleted_at = NULL,
+                            curation_json = excluded.curation_json,
+                            category = excluded.category,
+                            importance = excluded.importance,
+                            confidence = excluded.confidence,
+                            entities_json = excluded.entities_json,
+                            curation_status = excluded.curation_status,
+                            turn_key = excluded.turn_key,
+                            session_id = excluded.session_id,
+                            pending_before_revision = excluded.pending_before_revision
+                        """,
+                        (
+                            mid,
+                            str(mem.get("owner_id") or "local_user"),
+                            space_id,
+                            mem.get("source_message_id"),
+                            str(mem.get("source_agent") or "manual"),
+                            str(mem.get("speaker") or "user"),
+                            str(mem.get("kind") or "fact"),
+                            str(mem.get("modality") or "actual"),
+                            summary,
+                            quote,
+                            int(mem.get("span_start") or 0),
+                            int(mem["span_end"]) if mem.get("span_end") is not None else len(quote),
+                            kw_json,
+                            ts,
+                            eff,
+                            mem.get("valid_to"),
+                            mem.get("supersedes_id"),
+                            str(mem.get("status") or "active"),
+                            1 if mem.get("pinned") else 0,
+                            curation_json,
+                            str(mem.get("category") or ""),
+                            mem.get("importance"),
+                            mem.get("confidence"),
+                            ent_json,
+                            str(mem.get("curation_status") or "user_confirmed"),
+                            mem.get("turn_key"),
+                            mem.get("session_id"),
+                            pending_before,
+                        ),
+                    )
+                    if pending_transition and not pending_before:
+                        # The peer may have confirmed the item between polls.
+                        # Its explicit authenticated flag supersedes the local
+                        # pending -> superseded trigger's inferred history.
+                        self.conn.execute("UPDATE memories SET pending_before_revision=0 WHERE memory_id=?", (mid,))
+                    self.conn.execute("INSERT OR IGNORE INTO memory_mirror_origins(memory_id) VALUES(?)", (mid,))
+                    if origin is not None:
+                        mirror_ownership.remember_pull(self, mid, origin)
+                    dirty_spaces.setdefault(space_id, []).append(mid)
+                lineage.reconcile_mirror(self.conn)
             if len(dirty_spaces) == 1:
                 sp_only, mids_only = next(iter(dirty_spaces.items()))
                 self.mark_memories_dirty((sp_only,), tc_before=tc_before, memory_ids=mids_only if len(mids_only) <= 64 else None)
@@ -2704,64 +2804,42 @@ class DesktopDB:
         return len(valid)
 
     def soft_delete_synced_memory(self, memory_id: str) -> bool:
-        """Soft-delete a mirrored memory removed on the primary host PC."""
-        with self._lock:
-            row = self.conn.execute(
-                "SELECT space_id FROM memories WHERE memory_id = ? AND deleted_at IS NULL",
-                (memory_id,),
-            ).fetchone()
-            if not row:
-                return False
-            tc_before = self.conn.total_changes
-            self.conn.execute(
-                "UPDATE memories SET deleted_at = ? WHERE memory_id = ? AND deleted_at IS NULL",
-                (now_iso(), memory_id),
-            )
-            self.conn.commit()
-            self.mark_memories_dirty((str(row["space_id"] or "personal"),), tc_before=tc_before, memory_ids=(memory_id,))
-            return True
+        return bool(self.soft_delete_synced_memories_batch([memory_id]))
 
-    def soft_delete_synced_memories_batch(self, memory_ids: Sequence[str]) -> int:
-        ids = [str(m).strip() for m in memory_ids if isinstance(m, str) and m.strip()]
+    def soft_delete_synced_memories_batch(self, memory_ids: Sequence[str], *,
+                                          origin=None, expected=None, replacements=None) -> int:
+        """Purge retired host copies and derived data. Do not erase local message sources."""
+        from . import mirror_ownership
+        ids = list(dict.fromkeys(m.strip() for m in memory_ids if isinstance(m, str) and m.strip()))
         if not ids:
             return 0
         with self._lock:
-            ts = now_iso()
-            dirty_spaces: Dict[str, List[str]] = {}
-            tc_before = self.conn.total_changes
-            for i in range(0, len(ids), 400):
-                chunk = ids[i : i + 400]
-                ph = ",".join("?" for _ in chunk)
-                rows = self.conn.execute(
-                    f"SELECT memory_id, space_id FROM memories WHERE memory_id IN ({ph}) AND deleted_at IS NULL",
-                    tuple(chunk),
-                ).fetchall()
-                if not rows:
-                    continue
-                found_ids = [str(r["memory_id"]) for r in rows]
-                for r in rows:
-                    dirty_spaces.setdefault(str(r["space_id"] or "personal"), []).append(str(r["memory_id"]))
-                fph = ",".join("?" for _ in found_ids)
-                self.conn.execute(
-                    f"UPDATE memories SET deleted_at = ? WHERE memory_id IN ({fph}) AND deleted_at IS NULL",
-                    (ts, *found_ids),
-                )
-            total_del = sum(len(v) for v in dirty_spaces.values())
-            if total_del > 0:
-                self.conn.commit()
-                if len(dirty_spaces) == 1:
-                    sp_only, mids_only = next(iter(dirty_spaces.items()))
-                    self.mark_memories_dirty((sp_only,), tc_before=tc_before, memory_ids=mids_only if len(mids_only) <= 64 else None)
-                else:
-                    self.mark_memories_dirty(tuple(dirty_spaces.keys()), tc_before=tc_before)
-            return total_del
+            if self.conn.in_transaction:
+                raise RuntimeError("pending_transaction_before_mirror")
+            with self.conn:
+                self.conn.execute("BEGIN IMMEDIATE")
+                ts = now_iso()
+                found_ids = []
+                for i in range(0, len(ids), 400):
+                    chunk = ids[i:i+400]
+                    ph = ",".join("?" for _ in chunk)
+                    found_ids.extend(r[0] for r in self.conn.execute(
+                        f"SELECT memory_id FROM memories WHERE memory_id IN ({ph}) AND deleted_at IS NULL", chunk))
+                if origin is not None:
+                    mirror_ownership.authorize_retirements(self, ids, origin, expected, replacements or {})
+                for mid in found_ids:
+                    self._erase_memory(mid, ts)
+                    self.conn.execute("DELETE FROM memory_mirror_origins WHERE memory_id=?", (mid,))
+            if found_ids:
+                self.mark_memories_dirty()
+            return len(found_ids)
 
     def get_previous_version_brief(self, supersedes_id: Optional[str], *, deadline: Optional[float] = None) -> Optional[Dict[str, Any]]:
         if not supersedes_id:
             return None
         with _acquire_lock_budget(self._lock, deadline):
             prev = self.conn.execute(
-                "SELECT memory_id, summary, verbatim_quote, recorded_at, effective_at, valid_to FROM memories WHERE memory_id = ? AND deleted_at IS NULL",
+                f"SELECT memory_id, summary, verbatim_quote, recorded_at, effective_at, valid_to FROM memories WHERE memory_id = ? AND {lineage.PRIOR_VISIBLE}",
                 (supersedes_id,),
             ).fetchone()
             return dict(prev) if prev else None
@@ -2773,10 +2851,13 @@ class DesktopDB:
             "m.summary, m.verbatim_quote, m.keywords_json, m.entities_json, m.category, "
             "m.recorded_at, m.effective_at, m.supersedes_id, m.status, "
             "m.vector_json, m.vector_model, m.curation_json, "
-            "CASE WHEN pv.memory_id IS NOT NULL AND pv.deleted_at IS NULL THEN 1 ELSE 0 END AS has_previous_version "
+            "CASE WHEN pv.memory_id IS NOT NULL AND pv.deleted_at IS NULL THEN 1 ELSE 0 END AS has_previous_version, "
+            "m.valid_to, m.pinned, m.importance, m.confidence, m.curation_status, m.pending_before_revision "
             "FROM memories m "
-            "LEFT JOIN memories pv ON pv.memory_id = m.supersedes_id "
-            "WHERE m.deleted_at IS NULL AND m.space_id = ?"
+            "LEFT JOIN memories pv ON pv.memory_id = m.supersedes_id AND pv.space_id = m.space_id AND pv.kind<>'fused' AND pv.pending_before_revision=0 AND pv.status IN ('active','superseded') AND pv.memory_id NOT IN (SELECT memory_id FROM edca_withheld_memories) "
+            "WHERE m.deleted_at IS NULL AND m.space_id = ? "
+            "AND m.space_id IN (SELECT space_id FROM spaces WHERE excluded=0) "
+            "AND m.memory_id NOT IN (SELECT memory_id FROM edca_withheld_memories)"
         )
         params: List[Any] = [space_id]
         if not include_superseded:
@@ -2794,6 +2875,7 @@ class DesktopDB:
             "summary", "verbatim_quote", "keywords_json", "entities_json", "category",
             "recorded_at", "effective_at", "supersedes_id", "status",
             "vector_json", "vector_model", "curation_json", "has_previous_version",
+            "valid_to", "pinned", "importance", "confidence", "curation_status", "pending_before_revision",
         )
         return [dict(zip(cols, row)) for row in self.list_memories_for_index_rows(space_id=space_id, include_superseded=include_superseded)]
 
@@ -2815,10 +2897,13 @@ class DesktopDB:
             "m.summary, m.verbatim_quote, m.keywords_json, m.entities_json, m.category, "
             "m.recorded_at, m.effective_at, m.supersedes_id, m.status, "
             "m.vector_json, m.vector_model, m.curation_json, "
-            "CASE WHEN pv.memory_id IS NOT NULL AND pv.deleted_at IS NULL THEN 1 ELSE 0 END AS has_previous_version "
+            "CASE WHEN pv.memory_id IS NOT NULL AND pv.deleted_at IS NULL THEN 1 ELSE 0 END AS has_previous_version, "
+            "m.valid_to, m.pinned, m.importance, m.confidence, m.curation_status, m.pending_before_revision "
             "FROM memories m "
-            "LEFT JOIN memories pv ON pv.memory_id = m.supersedes_id "
-            f"WHERE m.deleted_at IS NULL AND m.space_id = ? AND m.memory_id IN ({ph})"
+            "LEFT JOIN memories pv ON pv.memory_id = m.supersedes_id AND pv.space_id = m.space_id AND pv.kind<>'fused' AND pv.pending_before_revision=0 AND pv.status IN ('active','superseded') AND pv.memory_id NOT IN (SELECT memory_id FROM edca_withheld_memories) "
+            f"WHERE m.deleted_at IS NULL AND m.space_id = ? AND m.memory_id IN ({ph}) "
+            "AND m.space_id IN (SELECT space_id FROM spaces WHERE excluded=0) "
+            "AND m.memory_id NOT IN (SELECT memory_id FROM edca_withheld_memories)"
         )
         params: List[Any] = [space_id, *ids]
         if not include_superseded:
@@ -2832,8 +2917,8 @@ class DesktopDB:
     def _hydrate_memory_base(self, r: sqlite3.Row, *, include_vectors: bool = True) -> Dict[str, Any]:
         d = dict(r)
         d.pop("src_connection_id", None)
-        d["keywords"] = json.loads(d.pop("keywords_json") or "[]")
-        d["entities"] = json.loads(d.pop("entities_json", "[]") or "[]")
+        d["keywords"] = decode_memory_labels(d.pop("keywords_json"))
+        d["entities"] = decode_memory_labels(d.pop("entities_json", "[]"))
         d["category"] = d.get("category") or ""
         cs = d.get("curation_status") or "pending_semantic"
         d["curation_status"] = cs
@@ -2845,7 +2930,7 @@ class DesktopDB:
         if "vector_json" in d:
             vj = d.pop("vector_json")
             d["has_vector"] = vj is not None
-            d["_vector"] = json.loads(vj) if (include_vectors and vj) else None
+            d["_vector"] = decode_memory_vector(vj) if include_vectors else None
         else:
             d["has_vector"] = bool(d.get("has_vector"))
             d["_vector"] = None
@@ -2891,7 +2976,7 @@ class DesktopDB:
                     if len(bucket) < 10:
                         bucket.append({**dict(dr), "match_clues": json.loads(dr["match_clues_json"])})
 
-        prev_map: Dict[str, Dict[str, Any]] = {}
+        prev_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
         if include_previous_version and sup_ids:
             sup_list = list(sup_ids)
             for i in range(0, len(sup_list), 400):
@@ -2900,17 +2985,18 @@ class DesktopDB:
                 chunk = sup_list[i : i + 400]
                 ph = ",".join("?" for _ in chunk)
                 prows = self.conn.execute(
-                    f"SELECT memory_id, summary, verbatim_quote, recorded_at, effective_at, valid_to "
-                    f"FROM memories WHERE memory_id IN ({ph}) AND deleted_at IS NULL",
+                    f"SELECT memory_id, space_id, summary, verbatim_quote, recorded_at, effective_at, valid_to "
+                    f"FROM memories WHERE memory_id IN ({ph}) AND {lineage.PRIOR_VISIBLE}",
                     tuple(chunk),
                 ).fetchall()
                 for pr in prows:
-                    prev_map[str(pr["memory_id"])] = dict(pr)
+                    prev_map[(pr["space_id"], str(pr["memory_id"]))] = {k: pr[k] for k in pr.keys() if k != "space_id"}
 
         for d in out:
             d["deliveries"] = deliv_map.get(str(d["memory_id"]), []) if include_deliveries else []
             sid = d.get("supersedes_id")
-            d["previous_version"] = prev_map.get(str(sid)) if (include_previous_version and sid) else None
+            d["previous_version"] = prev_map.get((d["space_id"], str(sid))) if (include_previous_version and sid) else None
+        lineage.attach_sources(self.conn, out)
         return out
 
     def _row_to_memory(self, r: sqlite3.Row, *, include_vectors: bool = True, include_deliveries: bool = True) -> Dict[str, Any]:
@@ -2921,10 +3007,12 @@ class DesktopDB:
         else:
             d["deliveries"] = []
         if d.get("supersedes_id"):
-            prev = self.conn.execute("SELECT memory_id, summary, verbatim_quote, recorded_at, effective_at, valid_to FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (d["supersedes_id"],)).fetchone()
+            prev = self.conn.execute(f"SELECT memory_id, summary, verbatim_quote, recorded_at, effective_at, valid_to FROM memories WHERE memory_id = ? AND space_id = ? AND {lineage.PRIOR_VISIBLE}", (d["supersedes_id"], d["space_id"])).fetchone()
             d["previous_version"] = dict(prev) if prev else None
         else:
             d["previous_version"] = None
+        if lineage.is_overlay(d):
+            lineage.attach_sources(self.conn, [d])
         return d
 
     def list_memories(
@@ -2940,12 +3028,12 @@ class DesktopDB:
         deadline: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         cols = "*" if include_vectors else self._MEMORY_COLS_NO_VEC
-        sql, params = f"SELECT {cols} FROM memories WHERE deleted_at IS NULL", []
+        sql, params = f"SELECT {cols} FROM memories WHERE deleted_at IS NULL AND memory_id NOT IN (SELECT memory_id FROM edca_withheld_memories) AND space_id IN (SELECT space_id FROM spaces WHERE excluded=0)", []
         if space_id and space_id != "all":
             sql += " AND space_id = ?"
             params.append(space_id)
         if not include_superseded:
-            sql += " AND status != 'superseded'"
+            sql += " AND status != 'superseded' AND memory_id NOT IN (SELECT memory_id FROM edca_collapsed_sources)"
         if tab == "pinned":
             sql += " AND pinned = 1"
         elif tab == "pending_confirm":
@@ -2961,6 +3049,11 @@ class DesktopDB:
             params.append(category)
         with _acquire_lock_budget(self._lock, deadline):
             rows = self.conn.execute(sql + " ORDER BY recorded_at DESC", params).fetchall()
+            if not include_superseded:
+                from .memory_claims import view_exclusions
+                mask = view_exclusions(self, space_id, deadline=deadline)
+                if mask:
+                    rows = [r for r in rows if r["memory_id"] not in mask]
             return self._batch_hydrate_memories_locked(
                 rows,
                 include_vectors=include_vectors,
@@ -3081,7 +3174,8 @@ class DesktopDB:
                 rows = self.conn.execute(
                     "SELECT m.*, sm.connection_id AS src_connection_id "
                     "FROM memories m LEFT JOIN messages sm ON sm.message_id = m.source_message_id "
-                    "WHERE m.deleted_at IS NULL AND m.status != 'superseded' "
+                    "WHERE m.deleted_at IS NULL AND m.status IN ('active', 'pending_confirm') "
+                    "AND m.kind<>'fused' AND m.memory_id NOT IN (SELECT memory_id FROM edca_withheld_sources) "
                     "AND m.space_id = ? AND m.turn_key = ? ORDER BY m.recorded_at DESC",
                     (space_id, turn_key),
                 ).fetchall()
@@ -3122,7 +3216,8 @@ class DesktopDB:
             rows = self.conn.execute(
                 "SELECT m.*, sm.connection_id AS src_connection_id "
                 "FROM memories m LEFT JOIN messages sm ON sm.message_id = m.source_message_id "
-                "WHERE m.deleted_at IS NULL AND m.status != 'superseded' "
+                "WHERE m.deleted_at IS NULL AND m.status IN ('active', 'pending_confirm') "
+                "AND m.kind<>'fused' AND m.memory_id NOT IN (SELECT memory_id FROM edca_withheld_sources) "
                 "AND m.space_id = ? AND m.source_agent = ? AND m.session_id = ? AND m.recorded_at >= ? "
                 "ORDER BY m.recorded_at DESC LIMIT 10",
                 (space_id, source_agent, session_id, cutoff),
@@ -3148,7 +3243,7 @@ class DesktopDB:
         """Update memory tags/metadata in place while preserving memory_id, origin, and vector unless summary changes."""
         with self._lock:
             existing = self.get_memory(memory_id)
-            if not existing:
+            if not existing or existing.get("kind") == "fused":
                 return None
             sets: List[str] = []
             params: List[Any] = []
@@ -3752,6 +3847,9 @@ class DesktopDB:
         *,
         source_message_id: Optional[str] = None,
         resolve_conflicts: bool = True,
+        expected_revision: Optional[str] = None,
+        vector: Optional[Sequence[float]] = None,
+        vector_model: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Atomically supersede memory_id with a new revision.
 
@@ -3759,19 +3857,31 @@ class DesktopDB:
         is supplied) from manual revisions (`source_message_id=None`, recorded with
         `source_agent='user_revision'` instead of silently reusing the old message ID).
         """
+        if not isinstance(new_summary, str) or not new_summary.strip() or (
+                new_quote is not None and (not isinstance(new_quote, str) or not new_quote.strip())):
+            return None
         with self._lock:
             if self.conn.in_transaction:
                 return None
             self.conn.execute("BEGIN IMMEDIATE")
             try:
-                old_r = self.conn.execute("SELECT * FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (memory_id,)).fetchone()
-                if not old_r:
+                old_r = self.conn.execute(
+                    "SELECT * FROM memories WHERE memory_id = ? AND deleted_at IS NULL AND status<>'deleted' "
+                    "AND space_id IN (SELECT space_id FROM spaces WHERE excluded=0) "
+                    f"AND {lineage.POINT_VISIBLE}", (memory_id,)).fetchone()
+                if (not old_r or old_r["kind"] == "fused" or
+                        (expected_revision is not None and (
+                            old_r["status"] not in ("active", "pending_confirm")
+                            or expected_revision != lineage.mirror_revision(old_r))) or
+                        (effective_at is not None and (not isinstance(effective_at, str) or safe_parse_dt(effective_at) is None))):
                     self.conn.rollback()
                     return None
                 old = self._row_to_memory(old_r)
                 if source_message_id:
-                    sm = self.conn.execute("SELECT tombstoned_no_regen, deleted_at FROM messages WHERE message_id = ?", (source_message_id,)).fetchone()
-                    if sm is None or sm["deleted_at"] is not None or bool(sm["tombstoned_no_regen"]):
+                    sm = self.conn.execute(
+                        "SELECT space_id, tombstoned_no_regen, deleted_at FROM messages WHERE message_id=? "
+                        "AND message_id NOT IN (SELECT message_id FROM edca_withheld_messages)", (source_message_id,)).fetchone()
+                    if sm is None or sm["space_id"] != old["space_id"] or sm["deleted_at"] is not None or bool(sm["tombstoned_no_regen"]):
                         self.conn.rollback()
                         return None
                 eff_ts = effective_at or now_iso()
@@ -3780,9 +3890,14 @@ class DesktopDB:
                 mid = new_id("mem")
                 ts = now_iso()
                 tc_before = self.conn.total_changes
+                try:
+                    end = self._predecessor_end_locked(old_r, ts, eff_ts)
+                except ValueError:
+                    self.conn.rollback()
+                    return None
                 self.conn.execute(
                     "UPDATE memories SET valid_to = ?, status = 'superseded' WHERE memory_id = ? AND deleted_at IS NULL",
-                    (eff_ts, memory_id),
+                    (end, memory_id),
                 )
                 self._cancel_active_enrichment_tasks_locked("memory_superseded", memory_ids=[memory_id])
                 self.conn.execute(
@@ -3793,13 +3908,15 @@ class DesktopDB:
                         recorded_at, effective_at, valid_to, supersedes_id, status, pinned,
                         vector_json, vector_model, deleted_at,
                         category, importance, confidence, entities_json, curation_status, turn_key, session_id
-                    ) VALUES (?, 'local_user', ?, ?, 'user_revision', 'user', ?, 'actual', ?, ?, 0, ?, ?, ?, ?, NULL, ?, 'active', ?, NULL, NULL, NULL, ?, ?, ?, ?, 'user_confirmed', ?, ?)
+                    ) VALUES (?, 'local_user', ?, ?, 'user_revision', 'user', ?, 'actual', ?, ?, 0, ?, ?, ?, ?, NULL, ?, 'active', ?, ?, ?, NULL, ?, ?, ?, ?, 'user_confirmed', ?, ?)
                     """,
                     (
                         mid, old["space_id"], source_message_id, old["kind"],
                         red_sum, red_quote, len(red_quote),
                         json.dumps(old["keywords"], ensure_ascii=False),
                         ts, eff_ts, memory_id, 1 if old["pinned"] else 0,
+                        json.dumps(list(vector), allow_nan=False) if vector is not None else None,
+                        vector_model if vector is not None else None,
                         old.get("category", ""), old.get("importance"), old.get("confidence"),
                         json.dumps(old.get("entities", []), ensure_ascii=False),
                         old.get("turn_key"), old.get("session_id"),
@@ -3810,8 +3927,9 @@ class DesktopDB:
                         "INSERT OR IGNORE INTO curation_sources(memory_id, message_id, relation_type) VALUES (?, ?, 'revision_evidence')",
                         (mid, source_message_id),
                     )
-                if resolve_conflicts:
-                    self._resolve_conflicts_for_revision_locked(memory_id, mid, ts, note="resolved_by_revision")
+                # Keep the legacy flag in the call signature. Neither setting may
+                # silently retire a peer or leave a dangling unresolved edge.
+                self._transfer_revision_edges_locked(old["space_id"], memory_id, mid, ts)
                 self.conn.commit()
                 self.mark_memories_dirty((old["space_id"],), tc_before=tc_before)
                 return self.get_memory(mid)
@@ -3826,7 +3944,10 @@ class DesktopDB:
     def get_memory_history(self, memory_id: str) -> List[Dict[str, Any]]:
         """Walk the supersedes_id version chain in chronological order (oldest -> newest)."""
         with self._lock:
-            row = self.conn.execute("SELECT * FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (memory_id,)).fetchone()
+            eligible = (f"SELECT {self._MEMORY_COLS_NO_VEC} FROM memories WHERE deleted_at IS NULL "
+                        f"AND status<>'deleted' AND {lineage.POINT_VISIBLE} "
+                        "AND space_id IN (SELECT space_id FROM spaces WHERE excluded=0) ")
+            row = self.conn.execute(eligible + "AND memory_id=?", (memory_id,)).fetchone()
             if not row:
                 return []
             # Walk backward to root
@@ -3838,36 +3959,40 @@ class DesktopDB:
                 if cid in seen:
                     break
                 seen.add(cid)
-                d = self._row_to_memory(cur)
-                d.pop("_vector", None)
+                d = self._row_to_memory(cur, include_vectors=False)
                 chain_back.append(d)
                 sup = cur["supersedes_id"]
                 if not sup:
                     break
-                cur = self.conn.execute("SELECT * FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (sup,)).fetchone()
+                cur = self.conn.execute(eligible + "AND memory_id=? AND space_id=?",
+                                        (sup, row["space_id"])).fetchone()
             chain_back.reverse()
             # Walk forward for any revisions that supersede the starting memory
             cur_id = str(row["memory_id"])
             while True:
                 nxt = self.conn.execute(
-                    "SELECT * FROM memories WHERE supersedes_id = ? AND deleted_at IS NULL ORDER BY effective_at ASC, recorded_at ASC LIMIT 1",
-                    (cur_id,),
+                    eligible + "AND supersedes_id=? AND space_id=? "
+                    "ORDER BY effective_at ASC, recorded_at ASC, memory_id ASC LIMIT 1",
+                    (cur_id, row["space_id"]),
                 ).fetchone()
                 if nxt is None or str(nxt["memory_id"]) in seen:
                     break
                 seen.add(str(nxt["memory_id"]))
-                d = self._row_to_memory(nxt)
-                d.pop("_vector", None)
+                d = self._row_to_memory(nxt, include_vectors=False)
                 chain_back.append(d)
                 cur_id = str(nxt["memory_id"])
             return chain_back
 
     def add_evidence_link(self, memory_id: str, message_id: str, relation_type: str = "corroborating") -> bool:
         with self._lock:
-            mrow = self.conn.execute("SELECT space_id FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (memory_id,)).fetchone()
+            mrow = self.conn.execute("SELECT space_id FROM memories WHERE memory_id = ? AND deleted_at IS NULL "
+                                     "AND space_id IN (SELECT space_id FROM spaces WHERE excluded=0) "
+                                     f"AND kind<>'fused' AND {lineage.POINT_VISIBLE}", (memory_id,)).fetchone()
             if not mrow:
                 return False
-            srow = self.conn.execute("SELECT tombstoned_no_regen, deleted_at FROM messages WHERE message_id = ?", (message_id,)).fetchone()
+            srow = self.conn.execute("SELECT tombstoned_no_regen, deleted_at FROM messages WHERE message_id = ? "
+                                     "AND space_id=? AND message_id NOT IN (SELECT message_id FROM edca_withheld_messages)",
+                                     (message_id, mrow["space_id"])).fetchone()
             if not srow or srow["deleted_at"] is not None or bool(srow["tombstoned_no_regen"]):
                 return False
             tc_before = self.conn.total_changes
@@ -3881,7 +4006,9 @@ class DesktopDB:
 
     def get_evidence_sources(self, memory_id: str) -> List[Dict[str, Any]]:
         with self._lock:
-            mrow = self.conn.execute("SELECT source_message_id FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (memory_id,)).fetchone()
+            mrow = self.conn.execute("SELECT source_message_id,space_id FROM memories WHERE memory_id = ? AND deleted_at IS NULL "
+                                     "AND space_id IN (SELECT space_id FROM spaces WHERE excluded=0) "
+                                     f"AND status != 'deleted' AND {lineage.POINT_VISIBLE}", (memory_id,)).fetchone()
             if not mrow:
                 return []
             out: List[Dict[str, Any]] = []
@@ -3889,8 +4016,9 @@ class DesktopDB:
             if mrow["source_message_id"]:
                 sm = self.conn.execute(
                     "SELECT message_id, session_id, source_channel, role, text, recorded_at, weak_identity, identity_conflict "
-                    "FROM messages WHERE message_id = ? AND deleted_at IS NULL",
-                    (mrow["source_message_id"],),
+                    "FROM messages WHERE message_id = ? AND space_id=? AND deleted_at IS NULL "
+                    "AND message_id NOT IN (SELECT message_id FROM edca_withheld_messages)",
+                    (mrow["source_message_id"],mrow["space_id"]),
                 ).fetchone()
                 if sm:
                     seen.add(str(sm["message_id"]))
@@ -3899,8 +4027,9 @@ class DesktopDB:
                 "SELECT m.message_id, m.session_id, m.source_channel, m.role, m.text, m.recorded_at, "
                 "m.weak_identity, m.identity_conflict, cs.relation_type "
                 "FROM curation_sources cs JOIN messages m ON m.message_id = cs.message_id "
-                "WHERE cs.memory_id = ? AND m.deleted_at IS NULL ORDER BY m.recorded_at ASC",
-                (memory_id,),
+                "WHERE cs.memory_id = ? AND m.space_id=? AND m.deleted_at IS NULL "
+                "AND m.message_id NOT IN (SELECT message_id FROM edca_withheld_messages) ORDER BY m.recorded_at ASC",
+                (memory_id,mrow["space_id"]),
             ).fetchall()
             for r in rows:
                 mid = str(r["message_id"])
@@ -4810,9 +4939,26 @@ class DesktopDB:
         prev_status_1: str = "active",
         prev_status_2: str = "active",
     ) -> str:
+        if self.conn.execute(
+                "SELECT COUNT(*) FROM memories WHERE memory_id IN (?,?) AND space_id=? AND deleted_at IS NULL "
+                "AND kind<>'fused' AND NOT EXISTS(SELECT 1 FROM memories WHERE memory_id IS NULL) "
+                f"AND {lineage.POINT_VISIBLE}",
+                (mem_1_id, mem_2_id, space_id)).fetchone()[0] != 2:
+            raise ValueError("invalid_or_out_of_scope_conflict")
         a_id, b_id = (mem_1_id, mem_2_id) if mem_1_id < mem_2_id else (mem_2_id, mem_1_id)
         ps_a, ps_b = (prev_status_1, prev_status_2) if mem_1_id < mem_2_id else (prev_status_2, prev_status_1)
-        # Never record 'pending_confirm' as prev_status if it was only pending due to an existing conflict
+        # Distinguish pending approval from being held by another conflict.
+        # A later unlink must not silently approve an already pending record.
+        def previous(mid, state):
+            if state != "pending_confirm":
+                return state
+            prior = self.conn.execute(
+                "SELECT CASE WHEN memory_a_id=? THEN prev_status_a ELSE prev_status_b END FROM memory_conflicts "
+                "WHERE status='unresolved' AND (memory_a_id=? OR memory_b_id=?) ORDER BY rowid LIMIT 1",
+                (mid, mid, mid)).fetchone()
+            return prior[0] if prior else state
+
+        ps_a, ps_b = previous(a_id, ps_a), previous(b_id, ps_b)
         existing = self.conn.execute(
             "SELECT conflict_id, status FROM memory_conflicts WHERE memory_a_id = ? AND memory_b_id = ?",
             (a_id, b_id),
@@ -4823,8 +4969,9 @@ class DesktopDB:
             if existing["status"] != "unresolved":
                 self.conn.execute(
                     "UPDATE memory_conflicts SET status = 'unresolved', reason = ?, version = version + 1, "
-                    "resolved_at = NULL, winner_memory_id = NULL, updated_at = ? WHERE conflict_id = ?",
-                    (reason, ts, cid),
+                    "resolved_at = NULL, winner_memory_id = NULL, updated_at = ?, prev_status_a=?, prev_status_b=?, "
+                    "resolved_by=NULL, resolution_note='' WHERE conflict_id = ?",
+                    (reason, ts, ps_a, ps_b, cid),
                 )
         else:
             # Join an existing unresolved conflict group if either member already belongs to one
@@ -4841,7 +4988,7 @@ class DesktopDB:
                 "resolution_note, resolved_by, winner_memory_id, prev_status_a, prev_status_b, "
                 "version, created_at, updated_at, resolved_at"
                 ") VALUES (?, ?, ?, ?, ?, 'unresolved', ?, '', NULL, NULL, ?, ?, 1, ?, ?, NULL)",
-                (cid, space_id, gid, a_id, b_id, reason, ps_a if ps_a != "pending_confirm" else "active", ps_b if ps_b != "pending_confirm" else "active", ts, ts),
+                (cid, space_id, gid, a_id, b_id, reason, ps_a, ps_b, ts, ts),
             )
         # Mark both members as pending_confirm so auto-inject immediately withholds both
         self.conn.execute(
@@ -4849,41 +4996,6 @@ class DesktopDB:
             (a_id, b_id),
         )
         return cid
-
-    def _expire_sibling_conflicts_for_superseded_locked(
-        self,
-        superseded_id: str,
-        resolved_by_conflict_id: str,
-        ts: str,
-    ) -> List[Tuple[str, str]]:
-        """Invalidate any other unresolved conflict edges referencing a newly superseded member.
-
-        Returns list of (sibling_memory_id, sibling_prev_status) so callers can re-evaluate
-        each affected sibling (either re-link against a new revision or reconcile its status).
-        """
-        rows = self.conn.execute(
-            "SELECT conflict_id, memory_a_id, memory_b_id, prev_status_a, prev_status_b FROM memory_conflicts "
-            "WHERE status = 'unresolved' AND conflict_id != ? "
-            "AND (memory_a_id = ? OR memory_b_id = ?)",
-            (resolved_by_conflict_id, superseded_id, superseded_id),
-        ).fetchall()
-        siblings: List[Tuple[str, str]] = []
-        for r in rows:
-            if str(r["memory_a_id"]) == superseded_id:
-                siblings.append((str(r["memory_b_id"]), str(r["prev_status_b"] or "active")))
-            else:
-                siblings.append((str(r["memory_a_id"]), str(r["prev_status_a"] or "active")))
-        self.conn.execute(
-            "UPDATE memory_conflicts SET status = 'expired_by_other_resolution', "
-            "resolution_note = ?, resolved_at = ?, updated_at = ?, version = version + 1 "
-            "WHERE status = 'unresolved' AND conflict_id != ? "
-            "AND (memory_a_id = ? OR memory_b_id = ?)",
-            (
-                f"member_{superseded_id}_superseded_by_{resolved_by_conflict_id}",
-                ts, ts, resolved_by_conflict_id, superseded_id, superseded_id,
-            ),
-        )
-        return siblings
 
     def _reconcile_conflict_members_locked(self, candidates: Sequence[Tuple[str, str]]) -> None:
         """Restore members whose conflict edges are all closed back to their recorded prev_status."""
@@ -4899,63 +5011,38 @@ class DesktopDB:
             ).fetchone()
             if other_open is not None:
                 continue
-            restore_st = prev_st if prev_st not in ("deleted", "superseded", "pending_confirm", "") else "active"
+            restore_st = prev_st if prev_st not in ("deleted", "superseded", "") else "pending_confirm"
             self.conn.execute(
-                "UPDATE memories SET status = ?, valid_to = NULL "
+                "UPDATE memories SET status = ? "
                 "WHERE memory_id = ? AND deleted_at IS NULL AND status = 'pending_confirm'",
                 (restore_st, mid),
             )
 
-    def _resolve_conflicts_for_revision_locked(self, old_mid: str, new_mid: str, ts: str, note: str = "") -> None:
+    def _transfer_revision_edges_locked(self, space_id: str, old_mid: str, new_mid: str, ts: str) -> None:
+        """Editing one record makes no decision about its peers.
+
+        Keep the same dispute IDs and invalidate old previews. Even if a
+        neighbor is now withheld, do not read its content, mutate it or
+        disclose it. Restore the *other* endpoint's original state on unlink.
+        """
         rows = self.conn.execute(
-            "SELECT conflict_id, memory_a_id, memory_b_id FROM memory_conflicts "
-            "WHERE status = 'unresolved' AND (memory_a_id = ? OR memory_b_id = ?)",
-            (old_mid, old_mid),
+            "SELECT conflict_id, memory_a_id, memory_b_id, prev_status_a, prev_status_b "
+            "FROM memory_conflicts WHERE status='unresolved' AND space_id=? "
+            "AND (memory_a_id=? OR memory_b_id=?)", (space_id, old_mid, old_mid)
         ).fetchall()
-        siblings: List[Tuple[str, str]] = []
-        for r in rows:
-            cid = str(r["conflict_id"])
-            peer_id = str(r["memory_b_id"]) if str(r["memory_a_id"]) == old_mid else str(r["memory_a_id"])
-            self.conn.execute(
-                "UPDATE memory_conflicts SET status = 'resolved_revised', winner_memory_id = ?, "
-                "resolution_note = ?, resolved_by = 'user_revision', resolved_at = ?, updated_at = ?, "
-                "version = version + 1 WHERE conflict_id = ?",
-                (new_mid, note, ts, ts, cid),
-            )
-            self.conn.execute(
-                "UPDATE memories SET valid_to = COALESCE(valid_to, ?), status = 'superseded' "
-                "WHERE memory_id = ? AND deleted_at IS NULL AND status != 'deleted'",
-                (ts, peer_id),
-            )
-            siblings.extend(self._expire_sibling_conflicts_for_superseded_locked(peer_id, cid, ts))
-        siblings.extend(self._expire_sibling_conflicts_for_superseded_locked(old_mid, "user_revision", ts))
-        if siblings:
-            new_row = self.conn.execute("SELECT space_id, summary, verbatim_quote, entities_json, status FROM memories WHERE memory_id = ?", (new_mid,)).fetchone()
-            if new_row is not None:
-                n_text = str(new_row["verbatim_quote"] or new_row["summary"] or "")
-                try:
-                    n_ents = json.loads(new_row["entities_json"] or "[]")
-                except Exception:
-                    n_ents = []
-                to_reconcile: List[Tuple[str, str]] = []
-                seen_s = set()
-                for sid, s_prev in siblings:
-                    if sid in seen_s or sid in (old_mid, new_mid):
-                        continue
-                    seen_s.add(sid)
-                    s_row = self.conn.execute("SELECT verbatim_quote, summary, entities_json, status, deleted_at FROM memories WHERE memory_id = ?", (sid,)).fetchone()
-                    if s_row is None or s_row["deleted_at"] is not None or str(s_row["status"]) in ("deleted", "superseded"):
-                        continue
-                    try:
-                        s_ents = json.loads(s_row["entities_json"] or "[]")
-                    except Exception:
-                        s_ents = []
-                    rel, rel_reason = assess_memory_relation(n_text, n_ents, str(s_row["verbatim_quote"] or s_row["summary"] or ""), s_ents)
-                    if rel == "conflict":
-                        self._link_conflict_locked(str(new_row["space_id"]), new_mid, sid, rel_reason, prev_status_1="active", prev_status_2=s_prev)
-                    else:
-                        to_reconcile.append((sid, s_prev))
-                self._reconcile_conflict_members_locked(to_reconcile)
+        if not rows:
+            return
+        changes = []
+        for edge in rows:
+            other = "b" if edge["memory_a_id"] == old_mid else "a"
+            peer = edge[f"memory_{other}_id"]
+            prev = edge[f"prev_status_{other}"]
+            first, second = sorted(((peer, prev), (new_mid, "active")))
+            changes.append((first[0], second[0], first[1], second[1], ts, edge["conflict_id"]))
+        self.conn.executemany(
+            "UPDATE memory_conflicts SET memory_a_id=?, memory_b_id=?, prev_status_a=?, prev_status_b=?, "
+            "reason='revised_member', version=version+1, updated_at=? WHERE conflict_id=?", changes)
+        self.conn.execute("UPDATE memories SET status='pending_confirm' WHERE memory_id=?", (new_mid,))
 
     def _release_conflicts_for_memory_locked(self, memory_id: str, ts: str, status_label: str = "peer_deleted") -> None:
         rows = self.conn.execute(
@@ -4993,6 +5080,7 @@ class DesktopDB:
                 "JOIN memories ma ON ma.memory_id = mc.memory_a_id "
                 "JOIN memories mb ON mb.memory_id = mc.memory_b_id "
                 "WHERE mc.space_id = ? AND mc.status = 'unresolved' "
+                "AND ma.space_id = mc.space_id AND mb.space_id = mc.space_id "
                 "AND ma.deleted_at IS NULL AND ma.status NOT IN ('deleted', 'superseded') "
                 "AND mb.deleted_at IS NULL AND mb.status NOT IN ('deleted', 'superseded')",
                 (space_id,),
@@ -5015,7 +5103,6 @@ class DesktopDB:
         mids = [str(m) for m in memory_ids if m]
         if not mids:
             return {}
-        from edca_m12.temporal import iso_lte
         ph = ",".join("?" for _ in mids)
         with _acquire_lock_budget(self._lock, deadline):
             rows = self.conn.execute(
@@ -5025,7 +5112,8 @@ class DesktopDB:
                 f"FROM memory_conflicts mc "
                 f"JOIN memories ma ON ma.memory_id = mc.memory_a_id "
                 f"JOIN memories mb ON mb.memory_id = mc.memory_b_id "
-                f"WHERE mc.status = 'unresolved' AND (mc.memory_a_id IN ({ph}) OR mc.memory_b_id IN ({ph}))",
+                f"WHERE mc.status = 'unresolved' AND ma.space_id = mc.space_id AND mb.space_id = mc.space_id "
+                f"AND (mc.memory_a_id IN ({ph}) OR mc.memory_b_id IN ({ph}))",
                 tuple(mids) + tuple(mids),
             ).fetchall()
             sp_set = set(allowed_spaces) if allowed_spaces is not None else None
@@ -5056,8 +5144,10 @@ class DesktopDB:
             out: List[Dict[str, Any]] = []
             for r in rows:
                 d = dict(r)
-                ma = self.get_memory(d["memory_a_id"])
-                mb = self.get_memory(d["memory_b_id"])
+                ma = self.get_memory(d["memory_a_id"], include_vectors=False)
+                mb = self.get_memory(d["memory_b_id"], include_vectors=False)
+                if not ma or not mb or ma["space_id"] != d["space_id"] or mb["space_id"] != d["space_id"]:
+                    continue
                 if ma:
                     ma.pop("_vector", None)
                 if mb:
@@ -5079,6 +5169,7 @@ class DesktopDB:
         source_message_id: Optional[str] = None,
         note: str = "",
         resolved_by: str = "local_ui",
+        review_token: Optional[str] = None,
     ) -> Tuple[int, Dict[str, Any]]:
         """Local-only transactional conflict resolution with optimistic concurrency control."""
         if action not in ("select", "unlink", "revise"):
@@ -5102,14 +5193,35 @@ class DesktopDB:
                 a_id = str(crow["memory_a_id"])
                 b_id = str(crow["memory_b_id"])
                 sp_id = str(crow["space_id"])
-                ma = self.conn.execute("SELECT * FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (a_id,)).fetchone()
-                mb = self.conn.execute("SELECT * FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (b_id,)).fetchone()
+                select_member = ("SELECT * FROM memories WHERE memory_id=? AND space_id=? AND deleted_at IS NULL "
+                                 "AND kind<>'fused' AND space_id IN (SELECT space_id FROM spaces WHERE excluded=0) "
+                                 f"AND {lineage.POINT_VISIBLE}")
+                ma = self.conn.execute(select_member, (a_id, sp_id)).fetchone()
+                mb = self.conn.execute(select_member, (b_id, sp_id)).fetchone()
                 if ma is None or mb is None:
                     self.conn.rollback()
                     return (409, {"ok": False, "error": "conflict_member_missing_or_deleted"})
                 if str(ma["status"]) in ("deleted", "superseded") or str(mb["status"]) in ("deleted", "superseded"):
                     self.conn.rollback()
                     return (409, {"ok": False, "error": "conflict_member_already_superseded"})
+
+                if any(m["status"] not in ("active", "pending_confirm") for m in (ma, mb)):
+                    self.conn.rollback()
+                    return 409, {"ok": False, "error": "conflict_member_unavailable"}
+                # Even older local clients cannot retire unreviewed siblings.
+                # Do not disclose a third endpoint which may now be withheld.
+                if action in ("select", "revise") and (ma["pinned"] or mb["pinned"] or self.conn.execute(
+                        "SELECT 1 FROM memory_conflicts WHERE status='unresolved' AND conflict_id<>? "
+                        "AND (memory_a_id IN (?,?) OR memory_b_id IN (?,?)) LIMIT 1",
+                        (conflict_id, a_id, b_id, a_id, b_id)).fetchone()):
+                    self.conn.rollback()
+                    return 409, {"ok": False, "error": "conflict_requires_individual_review"}
+                if review_token is not None:
+                    from . import memory_conflict_review as review
+                    before_review = review.check_decision(self, crow, ma, mb, review_token, action)
+                    if before_review is None:
+                        self.conn.rollback()
+                        return 409, {"ok": False, "error": "conflict_review_changed"}
 
                 ts = now_iso()
                 tc_before = self.conn.total_changes
@@ -5132,22 +5244,11 @@ class DesktopDB:
                         "WHERE memory_id = ? AND deleted_at IS NULL",
                         (ts, loser_id),
                     )
-                    # P0-3: Transitively expire any other unresolved edges referencing the superseded loser
-                    sibs = self._expire_sibling_conflicts_for_superseded_locked(loser_id, conflict_id, ts)
-                    # Restore winner (and any sibling whose conflicts are all resolved/unlinked)
-                    winner_prev = str(crow["prev_status_a"] if winner_memory_id == a_id else crow["prev_status_b"]) or "active"
-                    other_open = self.conn.execute(
-                        "SELECT 1 FROM memory_conflicts WHERE status = 'unresolved' "
-                        "AND (memory_a_id = ? OR memory_b_id = ?) LIMIT 1",
-                        (winner_memory_id, winner_memory_id),
-                    ).fetchone()
-                    if other_open is None:
-                        self.conn.execute(
-                            "UPDATE memories SET status = 'active', valid_to = NULL, curation_status = 'user_confirmed' "
-                            "WHERE memory_id = ? AND deleted_at IS NULL",
-                            (winner_memory_id,),
-                        )
-                    self._reconcile_conflict_members_locked(sibs)
+                    self.conn.execute(
+                        "UPDATE memories SET status = 'active', curation_status = 'user_confirmed' "
+                        "WHERE memory_id = ? AND deleted_at IS NULL",
+                        (winner_memory_id,),
+                    )
                     new_mem_id = winner_memory_id
 
                 elif action == "unlink":
@@ -5157,24 +5258,21 @@ class DesktopDB:
                         "WHERE conflict_id = ?",
                         (note, resolved_by, ts, ts, conflict_id),
                     )
-                    for mid, prev_st in ((a_id, str(crow["prev_status_a"] or "active")), (b_id, str(crow["prev_status_b"] or "active"))):
-                        other_open = self.conn.execute(
-                            "SELECT 1 FROM memory_conflicts WHERE status = 'unresolved' "
-                            "AND (memory_a_id = ? OR memory_b_id = ?) LIMIT 1",
-                            (mid, mid),
-                        ).fetchone()
-                        if other_open is None:
-                            self.conn.execute(
-                                "UPDATE memories SET status = ?, valid_to = NULL WHERE memory_id = ? AND deleted_at IS NULL AND status = 'pending_confirm'",
-                                (prev_st if prev_st != "deleted" else "active", mid),
-                            )
+                    self._reconcile_conflict_members_locked((
+                        (a_id, str(crow["prev_status_a"] or "active")),
+                        (b_id, str(crow["prev_status_b"] or "active")),
+                    ))
 
                 elif action == "revise":
-                    if not (new_summary or "").strip():
+                    if (not isinstance(new_summary, str) or not new_summary.strip()
+                            or (new_quote is not None and (not isinstance(new_quote, str) or not new_quote.strip()))):
                         self.conn.rollback()
                         return (400, {"ok": False, "error": "new_summary_required"})
                     if source_message_id:
-                        sm = self.conn.execute("SELECT tombstoned_no_regen, deleted_at FROM messages WHERE message_id = ?", (source_message_id,)).fetchone()
+                        sm = self.conn.execute(
+                            "SELECT tombstoned_no_regen,deleted_at FROM messages WHERE message_id=? AND space_id=? "
+                            "AND message_id NOT IN (SELECT message_id FROM edca_withheld_messages)",
+                            (source_message_id, sp_id)).fetchone()
                         if sm is None or sm["deleted_at"] is not None or bool(sm["tombstoned_no_regen"]):
                             self.conn.rollback()
                             return (400, {"ok": False, "error": "source_message_invalid"})
@@ -5182,13 +5280,16 @@ class DesktopDB:
                     red_sum, _ = redact_sensitive_text(str(new_summary).strip())
                     red_quote, _ = redact_sensitive_text(str(new_quote if new_quote is not None else new_summary).strip())
                     new_mem_id = new_id("mem")
+                    try:
+                        end = self._predecessor_end_locked(ma, ts, ts)
+                    except ValueError:
+                        self.conn.rollback()
+                        return 409, {"ok": False, "error": "invalid_predecessor_time"}
                     self.conn.execute(
-                        "UPDATE memories SET valid_to = COALESCE(valid_to, ?), status = 'superseded' "
-                        "WHERE memory_id IN (?, ?) AND deleted_at IS NULL",
-                        (ts, a_id, b_id),
+                        "UPDATE memories SET valid_to=CASE WHEN memory_id=? THEN ? ELSE COALESCE(valid_to,?) END, "
+                        "status='superseded' WHERE memory_id IN (?,?) AND deleted_at IS NULL",
+                        (a_id, end, ts, a_id, b_id),
                     )
-                    sibs_a = self._expire_sibling_conflicts_for_superseded_locked(a_id, conflict_id, ts)
-                    sibs_b = self._expire_sibling_conflicts_for_superseded_locked(b_id, conflict_id, ts)
                     self.conn.execute(
                         """
                         INSERT INTO memories (
@@ -5218,33 +5319,11 @@ class DesktopDB:
                         "WHERE conflict_id = ?",
                         (new_mem_id, note, resolved_by, ts, ts, conflict_id),
                     )
-                    # Re-evaluate any surviving sibling members from the expired edges against the new revision
-                    to_reconcile: List[Tuple[str, str]] = []
-                    seen_sibs = set()
-                    try:
-                        n_ents = json.loads(base_row["entities_json"] or "[]")
-                    except Exception:
-                        n_ents = []
-                    for sid, s_prev in (*sibs_a, *sibs_b):
-                        if sid in seen_sibs or sid in (a_id, b_id, new_mem_id):
-                            continue
-                        seen_sibs.add(sid)
-                        s_row = self.conn.execute("SELECT verbatim_quote, summary, entities_json, status, deleted_at FROM memories WHERE memory_id = ?", (sid,)).fetchone()
-                        if s_row is None or s_row["deleted_at"] is not None or str(s_row["status"]) in ("deleted", "superseded"):
-                            continue
-                        try:
-                            s_ents = json.loads(s_row["entities_json"] or "[]")
-                        except Exception:
-                            s_ents = []
-                        rel, rel_reason = assess_memory_relation(red_quote, n_ents, str(s_row["verbatim_quote"] or s_row["summary"] or ""), s_ents)
-                        if rel == "conflict":
-                            self._link_conflict_locked(sp_id, new_mem_id, sid, rel_reason, prev_status_1="active", prev_status_2=s_prev)
-                        else:
-                            to_reconcile.append((sid, s_prev))
-                    self._reconcile_conflict_members_locked(to_reconcile)
 
                 self.conn.commit()
                 self.mark_memories_dirty((sp_id,), tc_before=tc_before)
+                if review_token is not None:
+                    return review.after_commit(self, before_review)
                 updated_c = dict(self.conn.execute("SELECT * FROM memory_conflicts WHERE conflict_id = ?", (conflict_id,)).fetchone())
                 res_mem = self.get_memory(new_mem_id) if new_mem_id else None
                 if res_mem:
@@ -5257,6 +5336,23 @@ class DesktopDB:
                     except Exception:
                         pass
                 raise
+
+    def _recent_real_sessions_locked(
+        self, connection_id: str, space_id: str, source_agent: str, synthetic_id: str, cutoff: str,
+    ) -> set[str]:
+        """Use only session IDs as an ambiguity barrier, before visibility filters or result caps.
+
+        Removing a private session must never make a different session the unique match.
+        Two distinct real sessions already prove ambiguity for either direction.
+        """
+        rows = self.conn.execute(
+            "SELECT DISTINCT m.session_id FROM memories m JOIN messages sm ON sm.message_id=m.source_message_id "
+            "WHERE m.space_id=? AND m.source_agent=? AND m.deleted_at IS NULL "
+            "AND m.status IN ('active', 'pending_confirm') AND m.recorded_at>=? "
+            "AND sm.connection_id=? AND m.session_id<>'' AND m.session_id<>? LIMIT 2",
+            (space_id, source_agent, cutoff, connection_id, synthetic_id),
+        )
+        return {str(r["session_id"]) for r in rows}
 
     def find_conflict_candidates(
         self,
@@ -5287,9 +5383,10 @@ class DesktopDB:
                 "SELECT m.*, sm.connection_id AS src_connection_id "
                 "FROM memories m LEFT JOIN messages sm ON sm.message_id = m.source_message_id "
                 "WHERE m.deleted_at IS NULL AND m.status IN ('active', 'pending_confirm') "
-                "AND m.space_id = ? AND m.recorded_at >= ? "
+                "AND m.kind<>'fused' AND m.memory_id NOT IN (SELECT memory_id FROM edca_withheld_sources) "
+                "AND m.space_id = ? AND m.source_agent = ? AND m.recorded_at >= ? "
                 "ORDER BY m.recorded_at DESC LIMIT 60",
-                (space_id, cutoff),
+                (space_id, source_agent, cutoff),
             ).fetchall()
 
             def _row_ok(r: sqlite3.Row) -> bool:
@@ -5318,20 +5415,16 @@ class DesktopDB:
             elif source_channel == "mcp" and str(session_id) == syn_mcp_sid:
                 # MCP omitted explicit turn_key: check recent memories in the single unambiguous
                 # real session for this (connection_id, space_id) inside window_seconds.
-                real_sids = {
-                    str(r["session_id"]) for r in eligible_rows
-                    if r["session_id"] and str(r["session_id"]) != syn_mcp_sid
-                }
+                real_sids = self._recent_real_sessions_locked(
+                    connection_id, space_id, source_agent, syn_mcp_sid, cutoff)
                 if len(real_sids) == 1:
                     only_sid = next(iter(real_sids))
                     cross_hits = [r for r in eligible_rows if str(r["session_id"] or "") == only_sid]
             elif source_channel == "hook" and str(session_id) != syn_mcp_sid:
                 # Hook arrived after MCP without turn_key: check synthetic MCP memories only if
                 # no other real session is active in this (connection_id, space_id) window.
-                other_real = {
-                    str(r["session_id"]) for r in eligible_rows
-                    if r["session_id"] and str(r["session_id"]) not in (syn_mcp_sid, str(session_id))
-                }
+                other_real = self._recent_real_sessions_locked(
+                    connection_id, space_id, source_agent, syn_mcp_sid, cutoff) - {str(session_id)}
                 if not other_real:
                     cross_hits = [r for r in eligible_rows if str(r["session_id"] or "") == syn_mcp_sid]
 
@@ -5349,25 +5442,45 @@ class DesktopDB:
                 include_deliveries=False,
             )
 
-    def confirm_or_pin_memory(self, memory_id: str, pinned: Optional[bool] = None, confirm: bool = False) -> Optional[Dict[str, Any]]:
+    def confirm_or_pin_memory(self, memory_id: str, pinned: Optional[bool] = None, confirm: bool = False, *,
+                              expected_revision: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Pinning never approves a claim. Only a reviewed edge can settle a conflict."""
         with self._lock:
-            row = self.conn.execute("SELECT space_id FROM memories WHERE memory_id = ? AND deleted_at IS NULL", (memory_id,)).fetchone()
-            tc_before = self.conn.total_changes
-            if pinned is not None:
-                self.conn.execute("UPDATE memories SET pinned = ? WHERE memory_id = ? AND deleted_at IS NULL", (1 if pinned else 0, memory_id))
-            if confirm:
-                self.conn.execute("UPDATE memories SET status = 'active', curation_status = 'user_confirmed' WHERE memory_id = ? AND deleted_at IS NULL", (memory_id,))
-            self.conn.commit()
-            if row:
-                self.mark_memories_dirty((row["space_id"],), tc_before=tc_before, memory_ids=(memory_id,))
-            else:
-                self.mark_memories_dirty()
+            if self.conn.in_transaction:
+                return None
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.conn.execute(
+                    "SELECT * FROM memories WHERE memory_id=? AND deleted_at IS NULL "
+                    "AND space_id IN (SELECT space_id FROM spaces WHERE excluded=0) "
+                    f"AND status<>'deleted' AND {lineage.POINT_VISIBLE}", (memory_id,)).fetchone()
+                if not row or (expected_revision is not None and expected_revision != lineage.mirror_revision(row)) or (
+                        confirm and (row["kind"] == "fused" or
+                        row["status"] not in ("active", "pending_confirm") or self.conn.execute(
+                            "SELECT 1 FROM memory_conflicts WHERE status='unresolved' "
+                            "AND (memory_a_id=? OR memory_b_id=?) LIMIT 1", (memory_id, memory_id)
+                        ).fetchone())):
+                    self.conn.rollback()
+                    return None
+                tc_before = self.conn.total_changes
+                if pinned is not None:
+                    self.conn.execute("UPDATE memories SET pinned = ? WHERE memory_id = ?",
+                                      (1 if pinned else 0, memory_id))
+                if confirm:
+                    self.conn.execute("UPDATE memories SET status='active', curation_status='user_confirmed' "
+                                      "WHERE memory_id=?", (memory_id,))
+                self.conn.commit()
+            except Exception:
+                if self.conn.in_transaction:
+                    self.conn.rollback()
+                raise
+            self.mark_memories_dirty((row["space_id"],), tc_before=tc_before, memory_ids=(memory_id,))
             return self.get_memory(memory_id)
 
     def _erase_memory(self, memory_id: str, ts: str) -> None:
         self._release_conflicts_for_memory_locked(memory_id, ts, status_label="peer_deleted")
         self._cancel_active_enrichment_tasks_locked("memory_deleted", memory_ids=[memory_id])
-        self.conn.execute("UPDATE memories SET deleted_at = ?, status = 'deleted', summary = '', verbatim_quote = '', keywords_json = '[]', vector_json = NULL, curation_json = NULL WHERE memory_id = ?", (ts, memory_id))
+        self.conn.execute("UPDATE memories SET deleted_at = ?, status = 'deleted', summary = '', verbatim_quote = '', keywords_json = '[]', entities_json = '[]', vector_json = NULL, curation_json = NULL WHERE memory_id = ?", (ts, memory_id))
         self.conn.execute("DELETE FROM memory_deliveries WHERE memory_id = ?", (memory_id,))
         self.conn.execute("DELETE FROM curation_sources WHERE memory_id = ?", (memory_id,))
 
@@ -5377,28 +5490,48 @@ class DesktopDB:
             "UNION SELECT memory_id FROM curation_sources WHERE message_id = ?", (message_id, message_id))]
 
     def delete_memory(self, memory_id: str, mode: str = "memory_and_source") -> Dict[str, Any]:
+        # A legacy summary may still reference the first real message. That
+        # pointer was provenance only. Never treat it as ownership of a source.
         with self._lock:
-            r = self.conn.execute("SELECT source_message_id FROM memories WHERE memory_id = ?", (memory_id,)).fetchone()
-            if not r:
-                return {"deleted": False, "reason": "not_found"}
-            ts = now_iso()
-            src_msg_id = r["source_message_id"]
-            sources = {r[0] for r in self.conn.execute("SELECT message_id FROM curation_sources WHERE memory_id = ?", (memory_id,))}
-            if src_msg_id:
-                sources.add(src_msg_id)
-            self._erase_memory(memory_id, ts)
-            if sources:
-                self._cancel_active_tasks_locked("source_deleted", message_ids=list(sources), scrub_payload=True)
-            for message_id in sources:
-                if mode == "memory_only":
-                    self.conn.execute("UPDATE messages SET tombstoned_no_regen = 1 WHERE message_id = ?", (message_id,))
-                else:
-                    self.conn.execute("UPDATE messages SET deleted_at = ?, tombstoned_no_regen = 1, text = '' WHERE message_id = ?", (ts, message_id))
-                    for linked in self._memories_for_source(message_id):
-                        self._erase_memory(linked, ts)
-            self.conn.commit()
+            if self.conn.in_transaction:
+                return {"deleted": False, "reason": "caller_transaction_active"}
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                r = self.conn.execute(
+                    "SELECT kind,source_agent,space_id,source_message_id FROM memories "
+                    "WHERE memory_id=? AND deleted_at IS NULL AND memory_id NOT IN "
+                    "(SELECT memory_id FROM memory_mirror_quarantine WHERE memory_id IS NOT NULL)",
+                    (memory_id,)).fetchone()
+                if not r:
+                    self.conn.rollback()
+                    return {"deleted": False, "reason": "not_found"}
+                ts = now_iso()
+                derived = r["kind"] == "fused" or r["source_agent"] == "edca_fusion"
+                sources = set()
+                if not derived:
+                    sources = {m[0] for m in self.conn.execute(
+                        "SELECT message_id FROM messages WHERE space_id=? AND "
+                        "(message_id=? OR message_id IN (SELECT message_id FROM curation_sources WHERE memory_id=?))",
+                        (r["space_id"], r["source_message_id"], memory_id))}
+                self._erase_memory(memory_id, ts)
+                if sources:
+                    self._cancel_active_tasks_locked("source_deleted", message_ids=list(sources), scrub_payload=True)
+                for message_id in sources:
+                    if mode == "memory_only":
+                        self.conn.execute("UPDATE messages SET tombstoned_no_regen = 1 WHERE message_id = ?", (message_id,))
+                    else:
+                        self.conn.execute("UPDATE messages SET deleted_at = ?, tombstoned_no_regen = 1, text = '' WHERE message_id = ?", (ts, message_id))
+                        for linked in self._memories_for_source(message_id):
+                            self._erase_memory(linked, ts)
+                self.conn.commit()
+            except BaseException:
+                self.conn.rollback()
+                raise
             self.mark_memories_dirty()
-            return {"deleted": True, "mode": mode, "memory_id": memory_id, "source_message_affected": src_msg_id, "boundary_note": "已清除本机原文/记忆/向量与引用记录；本机删除无法撤回已发送到远端宿主的副本或用户另存备份。"}
+            return {"deleted": True, "mode": "memory_only" if derived else mode, "memory_id": memory_id,
+                    "source_message_affected": r["source_message_id"] if r["source_message_id"] in sources else None,
+                    "boundary_note": "已删除本机融合摘要，原始记录保留。" if derived else
+                        "已清除本机记忆、向量与引用记录。本机删除无法撤回已发送到远端宿主的副本或用户另存备份。"}
 
     def delete_session_cascade(
         self,
@@ -5704,7 +5837,8 @@ class DesktopDB:
                             "SELECT m.memory_id, m.source_message_id, m.source_agent, m.session_id, "
                             "m.verbatim_quote, m.summary, m.entities_json, sm.connection_id AS src_connection_id "
                             "FROM memories m LEFT JOIN messages sm ON sm.message_id = m.source_message_id "
-                            "WHERE m.deleted_at IS NULL AND m.status != 'superseded' "
+                            "WHERE m.deleted_at IS NULL AND m.status IN ('active', 'pending_confirm') "
+                            "AND m.kind<>'fused' AND m.memory_id NOT IN (SELECT memory_id FROM edca_withheld_sources) "
                             "AND m.space_id = ? AND m.turn_key = ? AND m.curation_status = 'llm_curated' "
                             "ORDER BY m.recorded_at DESC",
                             (space_id, turn_key),
@@ -5787,8 +5921,9 @@ class DesktopDB:
                         "sm.connection_id AS src_connection_id "
                         "FROM memories m LEFT JOIN messages sm ON sm.message_id = m.source_message_id "
                         "WHERE m.deleted_at IS NULL AND m.status IN ('active', 'pending_confirm') "
-                        "AND m.space_id = ? AND (m.recorded_at >= ? OR m.turn_key = ?)",
-                        (space_id, cutoff_c, turn_key or ""),
+                        "AND m.kind<>'fused' AND m.memory_id NOT IN (SELECT memory_id FROM edca_withheld_sources) "
+                        "AND m.space_id = ? AND m.source_agent = ? AND (m.recorded_at >= ? OR m.turn_key = ?)",
+                        (space_id, source_agent, cutoff_c, turn_key or None),
                     ).fetchall()
                     allow_syn_c = bool(turn_key and is_cross_session_mcp_eligible_turn_key(turn_key))
                     if allow_syn_c:
@@ -5798,15 +5933,8 @@ class DesktopDB:
                     else:
                         tk_real_sids = set()
                     # For MCP without explicit turn_key, identify recent real sessions in this (connection_id, space_id)
-                    recent_real_sids = {
-                        str(r["session_id"]) for r in scope_rows
-                        if r["source_message_id"] is not None
-                        and r["src_connection_id"] is not None
-                        and str(r["src_connection_id"]) == str(connection_id)
-                        and str(r["source_agent"] or "") == str(source_agent)
-                        and r["session_id"]
-                        and str(r["session_id"]) != syn_mcp_sid
-                    }
+                    recent_real_sids = self._recent_real_sessions_locked(
+                        connection_id, space_id, source_agent, syn_mcp_sid, cutoff_c)
                     seen_cids = set()
                     for cr in scope_rows:
                         cmid = str(cr["memory_id"])
@@ -5944,7 +6072,8 @@ class DesktopDB:
                         "m.recorded_at, m.effective_at, m.supersedes_id, m.curation_json, m.curation_status, "
                         "sm.connection_id AS src_connection_id "
                         "FROM memories m LEFT JOIN messages sm ON sm.message_id = m.source_message_id "
-                        "WHERE m.memory_id = ?",
+                        "WHERE m.memory_id = ? AND m.kind<>'fused' "
+                        "AND m.memory_id NOT IN (SELECT memory_id FROM edca_withheld_sources)",
                         (target_memory_id,),
                     ).fetchone()
                     if trow is None or trow["deleted_at"] is not None or trow["status"] in ("deleted", "superseded"):
@@ -6229,6 +6358,9 @@ class DesktopDB:
         k_cutoff_iso: str,
         hide_superseded_or_hist: bool,
         include_superseded_for_history: bool,
+        read_fence=None,
+        restored_ids=(),
+        effective_date=None,
         require_auto_inject: bool = False,
         extra_session_ids: Sequence[str] = (),
         deadline: Optional[float] = None,
@@ -6240,15 +6372,21 @@ class DesktopDB:
         When deadline is provided, waits for external SQLite write locks without holding self._lock
         and without permanently modifying the connection's busy_timeout pragma.
         """
-        from edca_m12.temporal import iso_lte
 
         need_tx = bool(record_delivery and connection_id is not None and delivered_items)
         red_q, _ = redact_sensitive_text(query[:120]) if need_tx else ("", [])
 
         def _verify_and_commit_locked(started_tx: bool) -> Dict[str, Any]:
             try:
+                # The mirror may be revoked while scoring or waiting for SQLite.
+                # Do not log a delivery if the deny signal is already set.
+                guard = getattr(self, "failover_blocked", None)
+                if guard and guard():
+                    if started_tx:
+                        self.conn.rollback()
+                    return {"outcome": "blocked", "blocked_status": "offline_memory_unavailable", "delivery_recorded": False}
                 # 1. Re-check private_mode without mutating settings (side-effect free).
-                if connection_id is not None:
+                if connection_id is not None or require_auto_inject:
                     pm_row = self.conn.execute("SELECT value_json FROM settings WHERE key = 'private_mode'").fetchone()
                     is_private = bool(json.loads(pm_row["value_json"])) if pm_row else False
                     if is_private:
@@ -6312,20 +6450,29 @@ class DesktopDB:
                     live_spaces_list = allowed_live
                 live_spaces = set(live_spaces_list)
 
+                from .recall_rules import fence_matches, verify_restorations
+                if (not fence_matches(self, read_fence, delivered_items)
+                        or not verify_restorations(self, live_spaces, restored_ids, k_cutoff_iso, effective_date)):
+                    if started_tx:
+                        self.conn.rollback()
+                    return {"outcome": "retry", "blocked_status": None, "delivery_recorded": False}
+
                 # 4. Re-check every candidate memory row exists, is visible, and matches its ranked version.
                 for item in delivered_items:
                     mid = item["memory_id"]
                     mrow = self.conn.execute(
                         "SELECT space_id, status, modality, deleted_at, summary, verbatim_quote, "
                         "keywords_json, entities_json, category, recorded_at, effective_at, "
-                        "supersedes_id, curation_json FROM memories WHERE memory_id = ?",
+                        "supersedes_id, curation_json, kind, memory_id, valid_to, pending_before_revision FROM memories WHERE memory_id = ? "
+                        f"AND {lineage.POINT_VISIBLE}",
                         (mid,),
                     ).fetchone()
                     if mrow is None or mrow["deleted_at"] is not None or mrow["status"] == "deleted":
                         if started_tx:
                             self.conn.rollback()
                         return {"outcome": "retry", "blocked_status": None, "delivery_recorded": False}
-                    if require_auto_inject and mrow["status"] == "pending_confirm":
+                    if require_auto_inject and (mrow["status"] == "pending_confirm" or mrow["pending_before_revision"]
+                                                    or not lineage.auto_eligible(mrow)):
                         if started_tx:
                             self.conn.rollback()
                         return {"outcome": "retry", "blocked_status": None, "delivery_recorded": False}
@@ -6350,7 +6497,7 @@ class DesktopDB:
                         if started_tx:
                             self.conn.rollback()
                         return {"outcome": "retry", "blocked_status": None, "delivery_recorded": False}
-                    if hide_superseded_or_hist and (mrow["status"] == "superseded" or mrow["modality"] == "historical"):
+                    if hide_superseded_or_hist and ((mrow["status"] == "superseded" and mid not in restored_ids) or mrow["modality"] == "historical"):
                         if started_tx:
                             self.conn.rollback()
                         return {"outcome": "retry", "blocked_status": None, "delivery_recorded": False}
@@ -6376,10 +6523,10 @@ class DesktopDB:
                     # so deleted, unauthorized, or future-dated superseded text never leaks.
                     sup_id = mrow["supersedes_id"]
                     fresh_prev: Optional[Dict[str, Any]] = None
-                    if sup_id:
+                    if sup_id and item.get("previous_version") is not None:
                         prow = self.conn.execute(
                             "SELECT memory_id, space_id, summary, verbatim_quote, recorded_at, effective_at, valid_to, status, deleted_at "
-                            "FROM memories WHERE memory_id = ?",
+                            f"FROM memories WHERE memory_id = ? AND {lineage.PRIOR_VISIBLE}",
                             (sup_id,),
                         ).fetchone()
                         if (
@@ -6387,6 +6534,7 @@ class DesktopDB:
                             and prow["deleted_at"] is None
                             and prow["status"] != "deleted"
                             and str(prow["space_id"]) in live_spaces
+                            and str(prow["space_id"]) == str(mrow["space_id"])
                             and iso_lte(prow["recorded_at"], k_cutoff_iso)
                         ):
                             fresh_prev = {
@@ -6428,6 +6576,9 @@ class DesktopDB:
                                 ts,
                             ),
                         )
+                    if guard and guard():
+                        self.conn.rollback()
+                        return {"outcome": "blocked", "blocked_status": "offline_memory_unavailable", "delivery_recorded": False}
                     self.conn.commit()
                     self._note_non_memory_commit(tc_before)
                     started_tx = False
@@ -6523,6 +6674,8 @@ class DesktopDB:
         captured (memory_id, version_sig) unchanged in space_id. Optionally records
         memory_deliveries in the same short BEGIN IMMEDIATE transaction.
         """
+        if getattr(self, "failover_blocked", None) and self.failover_blocked():
+            return {"ok": False, "reason": "offline_memory_unavailable", "delivery_recorded": False}
         exp_sigs = dict(expected_sigs or {})
         need_tx = bool(record_delivery and memory_items)
         red_q, _ = redact_sensitive_text((query or "")[:120]) if need_tx else ("", [])
@@ -6608,6 +6761,7 @@ class DesktopDB:
                 if require_auto_inject and not perms.get("auto_inject", True):
                     return _abort("auto_inject_disabled")
 
+                selected = {}
                 for item in memory_items:
                     mid = str(item.get("memory_id") or "")
                     if not mid:
@@ -6615,15 +6769,15 @@ class DesktopDB:
                     mrow = self.conn.execute(
                         "SELECT space_id, status, modality, deleted_at, summary, verbatim_quote, "
                         "keywords_json, entities_json, category, recorded_at, effective_at, "
-                        "supersedes_id, curation_json FROM memories WHERE memory_id = ?",
+                        "supersedes_id, curation_json, kind, memory_id, valid_to, pending_before_revision FROM memories WHERE memory_id = ? "
+                        f"AND {lineage.POINT_VISIBLE}",
                         (mid,),
                     ).fetchone()
                     if mrow is None or mrow["deleted_at"] is not None or mrow["status"] == "deleted":
                         return _abort("memory_deleted")
                     if str(mrow["space_id"]) != exp_sp:
                         return _abort("memory_space_changed")
-                    if mrow["status"] == "superseded" and str(item.get("status") or "") != "superseded":
-                        return _abort("memory_version_changed")
+                    selected[mid] = mrow
                     live_sig = memory_version_sig(
                         space_id=mrow["space_id"],
                         status=mrow["status"],
@@ -6641,8 +6795,18 @@ class DesktopDB:
                     exp_sig = exp_sigs.get(mid) or str(item.get("version_sig") or "")
                     if not exp_sig or live_sig != exp_sig:
                         return _abort("memory_version_changed")
-                    if require_auto_inject and mrow["status"] == "pending_confirm":
+                    if require_auto_inject and (mrow["status"] == "pending_confirm" or mrow["pending_before_revision"]
+                                                    or not lineage.auto_eligible(mrow)):
                         return _abort("memory_pending_confirm")
+                    if require_auto_inject and self.conn.execute(
+                            "SELECT 1 FROM memory_conflicts WHERE status='unresolved' AND "
+                            "(memory_a_id=? OR memory_b_id=?) LIMIT 1", (mid,mid)).fetchone():
+                        return _abort("memory_pending_confirm")
+
+                if selected:
+                    from .recall_rules import final_versions_ok
+                    if not final_versions_ok(self, selected, exp_sp, query, now_iso(), memory_items):
+                        return _abort("memory_version_changed")
 
                 if started_tx:
                     ts = now_iso()
@@ -6944,6 +7108,8 @@ class DesktopDB:
         space, and version_sig. Optionally records memory_deliveries inside the same
         short transaction only when verification succeeds.
         """
+        if getattr(self, "failover_blocked", None) and self.failover_blocked():
+            return {"ok": False, "status": "offline_memory_unavailable", "delivery_recorded": False}
         need_tx = bool(record_delivery and delivered_items)
         red_q, _ = redact_sensitive_text((query or "")[:120]) if need_tx else ("", [])
         dl = deadline if deadline is not None else (time.perf_counter() + 0.5)
@@ -7003,17 +7169,23 @@ class DesktopDB:
                         if verified_public_only and not delivered_items:
                             return {"ok": True, "status": "ok", "delivery_recorded": False}
                         return _abort("missing_memory_sigs")
+                    if any(item.get("memory_id") not in memory_sigs or str(item.get("space_id") or sp) != sp
+                           for item in delivered_items):
+                        return _abort("memory_delivery_mismatch")
+                    selected = {}
                     for mid, exp_sig in memory_sigs.items():
                         mrow = self.conn.execute(
                             "SELECT space_id, status, modality, deleted_at, summary, verbatim_quote, "
                             "keywords_json, entities_json, category, recorded_at, effective_at, "
-                            "supersedes_id, curation_json FROM memories WHERE memory_id = ?",
+                            "supersedes_id, curation_json, kind, memory_id, valid_to, pending_before_revision FROM memories WHERE memory_id = ? "
+                        f"AND {lineage.POINT_VISIBLE}",
                             (mid,),
                         ).fetchone()
                         if mrow is None or mrow["deleted_at"] is not None or mrow["status"] == "deleted":
                             return _abort("memory_deleted")
                         if str(mrow["space_id"]) != sp:
                             return _abort("memory_space_changed")
+                        selected[mid] = mrow
                         live_sig = memory_version_sig(
                             space_id=mrow["space_id"],
                             status=mrow["status"],
@@ -7030,7 +7202,8 @@ class DesktopDB:
                         )
                         if not exp_sig or live_sig != exp_sig:
                             return _abort("memory_version_changed")
-                        if require_auto_inject and mrow["status"] == "pending_confirm":
+                        if require_auto_inject and (mrow["status"] == "pending_confirm" or mrow["pending_before_revision"]
+                                                    or not lineage.auto_eligible(mrow)):
                             return _abort("memory_pending_confirm")
                         if require_auto_inject:
                             open_cf = self.conn.execute(
@@ -7039,6 +7212,10 @@ class DesktopDB:
                             ).fetchone()
                             if open_cf is not None:
                                 return _abort("memory_pending_confirm")
+
+                    from .recall_rules import final_versions_ok
+                    if not final_versions_ok(self, selected, sp, query, now_iso(), delivered_items):
+                        return _abort("memory_version_changed")
 
                     if started_tx:
                         ts = now_iso()
@@ -8518,6 +8695,13 @@ class _CommittedReadOnlyDBView:
             pass
         self._lock = threading.RLock()
         self._closed = False
+        self._memory_generation = 0
+        self._space_generations = {}
+        self._expected_total_changes = self.conn.total_changes
+        self._db_instance_id = id(self)
+
+    def index_state_token(self, *args, **kwargs):
+        return DesktopDB.index_state_token(self, *args, **kwargs)
 
     def close(self) -> None:
         with self._lock:
@@ -8563,8 +8747,8 @@ class _CommittedReadOnlyDBView:
 
     def _row_to_memory_ro(self, r: sqlite3.Row) -> Dict[str, Any]:
         d = dict(r)
-        d["keywords"] = json.loads(d.pop("keywords_json") or "[]")
-        d["entities"] = json.loads(d.pop("entities_json", "[]") or "[]")
+        d["keywords"] = decode_memory_labels(d.pop("keywords_json"))
+        d["entities"] = decode_memory_labels(d.pop("entities_json", "[]"))
         d["category"] = d.get("category") or ""
         cs = d.get("curation_status") or "pending_semantic"
         d["curation_status"] = cs
@@ -8575,25 +8759,27 @@ class _CommittedReadOnlyDBView:
         d["pinned"] = bool(d["pinned"])
         vj = d.pop("vector_json")
         d["has_vector"] = vj is not None
-        d["_vector"] = json.loads(vj) if vj else None
+        d["_vector"] = decode_memory_vector(vj)
         d["deliveries"] = []
         if d.get("supersedes_id"):
             prev = self.conn.execute(
-                "SELECT memory_id, summary, verbatim_quote, recorded_at, effective_at, valid_to FROM memories WHERE memory_id = ? AND deleted_at IS NULL",
-                (d["supersedes_id"],),
+                f"SELECT memory_id, summary, verbatim_quote, recorded_at, effective_at, valid_to FROM memories WHERE memory_id = ? AND space_id = ? AND {lineage.PRIOR_VISIBLE}",
+                (d["supersedes_id"], d["space_id"]),
             ).fetchone()
             d["previous_version"] = dict(prev) if prev else None
         else:
             d["previous_version"] = None
+        if lineage.is_overlay(d):
+            lineage.attach_sources(self.conn, [d])
         return d
 
     def list_memories(self, space_id: Optional[str] = None, tab: str = "all", source_agent: Optional[str] = None, include_superseded: bool = False, *, deadline: Optional[float] = None) -> List[Dict[str, Any]]:
-        sql, params = "SELECT * FROM memories WHERE deleted_at IS NULL", []
+        sql, params = "SELECT * FROM memories WHERE deleted_at IS NULL AND memory_id NOT IN (SELECT memory_id FROM edca_withheld_memories)", []
         if space_id and space_id != "all":
             sql += " AND space_id = ?"
             params.append(space_id)
         if not include_superseded:
-            sql += " AND status != 'superseded'"
+            sql += " AND status != 'superseded' AND memory_id NOT IN (SELECT memory_id FROM edca_collapsed_sources)"
         if tab == "pinned":
             sql += " AND pinned = 1"
         elif tab == "pending_confirm":
@@ -8615,6 +8801,12 @@ class _CommittedReadOnlyDBView:
 
     def record_delivery(self, *_args: Any, **_kwargs: Any) -> str:
         raise RuntimeError("record_delivery is forbidden on _CommittedReadOnlyDBView")
+
+    def get_unresolved_conflict_peers(self, *args, **kwargs):
+        return DesktopDB.get_unresolved_conflict_peers(self, *args, **kwargs)
+
+    def get_space_unresolved_conflict_map(self, *args, **kwargs):
+        return DesktopDB.get_space_unresolved_conflict_map(self, *args, **kwargs)
 
     def _filter_excluded_session_spaces_locked(
         self,
@@ -8684,6 +8876,9 @@ class _CommittedReadOnlyDBView:
         k_cutoff_iso: str,
         hide_superseded_or_hist: bool,
         include_superseded_for_history: bool,
+        read_fence=None,
+        restored_ids=(),
+        effective_date=None,
         require_auto_inject: bool = False,
         extra_session_ids: Sequence[str] = (),
         deadline: Optional[float] = None,
@@ -8700,6 +8895,9 @@ class _CommittedReadOnlyDBView:
             expected_sigs=expected_sigs,
             record_delivery=False,
             k_cutoff_iso=k_cutoff_iso,
+            read_fence=read_fence,
+            restored_ids=restored_ids,
+            effective_date=effective_date,
             hide_superseded_or_hist=hide_superseded_or_hist,
             include_superseded_for_history=include_superseded_for_history,
             require_auto_inject=require_auto_inject,

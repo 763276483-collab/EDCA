@@ -1,0 +1,46 @@
+.sd-control { position:relative; display:flex; align-items:center; }
+.sd-control .sd-entry { padding-inline:9px 4px; gap:6px; cursor:pointer; color:var(--ink-primary); }
+.sd-entry svg:first-child { color:var(--accent-2); }
+.sd-entry svg:last-child { color:var(--ink-secondary); }
+.sd-entry:hover svg { color:var(--accent); }
+.sd-entry[aria-expanded=true] svg:last-child { transform:rotate(180deg); }
+.sd-control .sd-switch {
+  display:grid; place-items:center; width:39px; height:28px;
+  color:var(--accent); border:0; background:none; cursor:pointer; border-radius:16px;
+}
+.sd-switch:disabled, .sd-control .obs-skydive-stop:disabled { opacity:.5; cursor:default; }
+.sd-switch:not(:disabled):hover { background:var(--bg-subtle); }
+.sd-control .obs-skydive-stop { display:inline-flex; align-items:center; gap:4px; cursor:pointer; background:#c72d4e; }
+.sd-control .obs-skydive-stop:hover { background:#ad1e41; }
+.sd-control .obs-skydive-kbd { white-space:nowrap; }
+.sd-toast {
+  position:fixed; bottom:20px; right:20px; width:max-content; max-width:min(465px,calc(100vw - 40px));
+  padding:12px 14px; display:flex; gap:12px; align-items:center; color:var(--ink-primary); font-size:13px;
+  line-height:1.65; background:var(--bg-elevated); border:1px solid var(--border-strong);
+  border-radius:13px; box-shadow:var(--shadow-lg); z-index:90;
+}
+.sd-toast button { display:flex; background:none; border:0; color:var(--accent); flex:none; cursor:pointer; padding:3px; }
+.sd-spin { animation:sd-spin .9s linear infinite; }
+@keyframes sd-spin { to { transform:rotate(360deg); } }
+.obs-topbar .obs-nav { overflow-x:auto; scrollbar-width:none; }
+.obs-topbar .obs-nav::-webkit-scrollbar { display:none; }
+@media (max-width:1320px) {
+  .obs-root .obs-topbar { gap:12px; padding-inline:14px; }
+  .obs-root .obs-nav-link { padding-inline:10px; font-size:13px; }
+}
+@media (max-width:1200px) {
+  .obs-topbar .obs-status-badge, .obs-topbar .obs-brand-tag { display:none; }
+  .obs-root .obs-nav-link { padding-inline:8px; }
+}
+@media (max-width:1050px) {
+  .obs-root .obs-topbar { gap:8px; padding-inline:10px; }
+  .obs-root .obs-nav-link { padding-inline:6px; font-size:12.5px; }
+  .obs-topbar .obs-brand span, .sd-entry .obs-skydive-kbd { display:none; }
+  .obs-topbar .obs-add-text { display:none; }
+  .obs-root .obs-topbar .obs-add { padding-inline:9px; }
+}
+@media (max-width:900px) {
+  .obs-root .obs-nav-link { padding-inline:5px; font-size:12px; }
+  .obs-root .obs-nav { gap:0; padding:3px; }
+  .obs-root .obs-topbar-action { gap:6px; }
+}

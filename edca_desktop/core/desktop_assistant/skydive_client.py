@@ -63,6 +63,11 @@ class SkydiveExecutorClient:
         self._on_event = on_event
         self._lock = threading.RLock()
         self._io_lock = threading.Lock()
+        # One outstanding frame per client. Reuse one sleeper for the lifetime
+        # of that executor instead of a new Timer for every overlay/voice frame.
+        self._watch = threading.Condition(self._lock)
+        self._watch_thread: Optional[threading.Thread] = None
+        self._deadline = self._wake_at = float("inf")
         self._proc: Optional[subprocess.Popen[bytes]] = None
         self._pipe_name: Optional[str] = None
         self._pipe_file: Any = None
@@ -128,6 +133,11 @@ class SkydiveExecutorClient:
                 self._last_error = f"spawn_failed:{type(exc).__name__}"
                 return {"ok": False, "error": self._last_error}
 
+            # A previous process may have exited just before its event reader
+            # observed EOF. Never inherit its deadline or sleeper.
+            self._watch_thread = None
+            self._deadline = self._wake_at = float("inf")
+            self._watch.notify_all()
             self._running = True
             # In --pipe mode, Rust writes HostEvents to stdout; in --stdio mode, HostEvents go to stderr.
             event_stream = self._proc.stdout if self._use_named_pipe else self._proc.stderr
@@ -250,25 +260,42 @@ class SkydiveExecutorClient:
                 return {"ok": False, "error_code": "expired_request"}
             # TTL alone cannot release a blocking OS pipe read when UIA hangs.
             deadline = 0.5 if stopping else max(2.0, ttl_ms / 1000 + 1.0)
-            watchdog = threading.Timer(deadline, self._abort_stuck_process, args=(proc,))
-            watchdog.daemon = True
-            watchdog.start()
+            with self._watch:
+                if proc is not self._proc or not self._running:
+                    return {"ok": False, "error_code": "executor_not_running"}
+                pipe = self._pipe_file
+                self._deadline = time.monotonic() + deadline
+                if self._watch_thread is None:
+                    self._watch_thread = threading.Thread(target=self._watch_io, args=(proc,),
+                                                          name="edca-skydive-ipc-watch", daemon=True)
+                    try:
+                        self._watch_thread.start()
+                    except RuntimeError:
+                        self._watch_thread = None
+                        self._deadline = float("inf")
+                        return {"ok": False, "error_code": "ipc_watch_unavailable"}
+                elif self._deadline < self._wake_at:
+                    # Usually the next deadline is later. Only wake up early
+                    # for a shorter one, especially an emergency stop.
+                    self._watch.notify_all()
             try:
                 if self._use_named_pipe:
-                    if self._pipe_file is None:
+                    if pipe is None:
                         return {"ok": False, "error_code": "pipe_not_connected"}
-                    self._pipe_file.write(payload)
-                    self._pipe_file.flush()
-                    resp_line = self._readline_unbuffered(self._pipe_file)
+                    pipe.write(payload)
+                    pipe.flush()
+                    resp_line = self._readline_unbuffered(pipe)
                 else:
-                    assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
-                    self._proc.stdin.write(payload)
-                    self._proc.stdin.flush()
-                    resp_line = self._proc.stdout.readline()
+                    assert proc.stdin is not None and proc.stdout is not None
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+                    resp_line = proc.stdout.readline()
             except Exception as exc:
                 return {"ok": False, "error_code": f"ipc_io_error:{type(exc).__name__}"}
             finally:
-                watchdog.cancel()
+                with self._watch:
+                    if self._proc is proc:
+                        self._deadline = float("inf")
         finally:
             self._io_lock.release()
 
@@ -280,8 +307,11 @@ class SkydiveExecutorClient:
             return {"ok": False, "error_code": "ipc_invalid_json"}
         if isinstance(resp, dict) and resp.get("action_id") not in (aid, ""):
             return {"ok": False, "error_code": "ipc_mismatched_response"}
-        if isinstance(resp, dict) and isinstance(resp.get("frame_id"), int):
-            self._frame_id = max(self._frame_id, int(resp["frame_id"]))
+        with self._lock:
+            if proc is not self._proc:
+                return {"ok": False, "error_code": "executor_disconnected"}
+            if isinstance(resp, dict) and isinstance(resp.get("frame_id"), int):
+                self._frame_id = max(self._frame_id, int(resp["frame_id"]))
         return resp if isinstance(resp, dict) else {"ok": False, "error_code": "ipc_bad_response"}
 
     @staticmethod
@@ -296,6 +326,22 @@ class SkydiveExecutorClient:
             if b.endswith(b"\n"):
                 break
         return b"".join(chunks)
+
+    def _watch_io(self, proc: subprocess.Popen) -> None:
+        # Check and expire under the same lock as completion and rearming.
+        # A cancelled timeout can never abort a later request or a replacement.
+        with self._watch:
+            while self._proc is proc and self._running:
+                self._wake_at = self._deadline
+                if self._wake_at == float("inf"):
+                    self._watch.wait()
+                    continue
+                remaining = self._wake_at - time.monotonic()
+                if remaining > 0:
+                    self._watch.wait(min(remaining, threading.TIMEOUT_MAX))
+                else:
+                    self._deadline = float("inf")
+                    self._abort_stuck_process(proc)
 
     def _abort_stuck_process(self, proc: subprocess.Popen) -> None:
         with self._lock:
@@ -315,6 +361,9 @@ class SkydiveExecutorClient:
             self._running = False
             proc = self._proc
             self._proc = None
+            self._deadline = self._wake_at = float("inf")
+            self._watch_thread = None
+            self._watch.notify_all()
             pipe_file = self._pipe_file
             self._pipe_file = None
             self._pipe_name = None

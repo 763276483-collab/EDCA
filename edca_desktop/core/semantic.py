@@ -917,6 +917,30 @@ def assess_memory_relation(
     keywords_a: Optional[Sequence[str]] = None,
     keywords_b: Optional[Sequence[str]] = None,
 ) -> Tuple[str, str]:
+    """Classify first. Explicitly distinct settings may veto a conflict, never prove identity."""
+    relation, reason = _assess_statements(
+        text_a, entities_a, text_b, entities_b, keywords_a=keywords_a, keywords_b=keywords_b)
+    if relation == "conflict":
+        from .memory_relation_guard import disjoint_scope_reason
+        scope = disjoint_scope_reason(
+            text_a, entities_a, text_b, entities_b,
+            keywords_a=keywords_a, keywords_b=keywords_b, reason=reason)
+        if scope == "distinct_explicit_projects":
+            return "unrelated", scope
+        if scope == "separate_explicit_clients":
+            return "complement", scope
+    return relation, reason
+
+
+def _assess_statements(
+    text_a: str,
+    entities_a: Optional[Sequence[str]],
+    text_b: str,
+    entities_b: Optional[Sequence[str]],
+    *,
+    keywords_a: Optional[Sequence[str]] = None,
+    keywords_b: Optional[Sequence[str]] = None,
+) -> Tuple[str, str]:
     """Classify the relationship between two statements into 4+1 principled relations.
 
     Returns (relation, reason) where relation is one of:
@@ -945,6 +969,11 @@ def assess_memory_relation(
     sids_a = _extract_subject_identifiers(a)
     sids_b = _extract_subject_identifiers(b)
     if sids_a and sids_b and not (sids_a & sids_b):
+        from .memory_shared_subject import shared_subject_conflict
+        if shared_subject_conflict(
+                a, entities_a, b, entities_b, keywords_a=keywords_a, keywords_b=keywords_b,
+                reason="distinct_subject_identifiers"):
+            return ("conflict", "shared_exclusive_setting")
         return ("unrelated", "distinct_subject_identifiers")
 
     # 2. Mutually exclusive subject-slot assignment (e.g., 甲仓改为冷藏 vs 甲仓改为冷冻;

@@ -35,6 +35,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..privacy import redact_sensitive_text
 from ..voice.secrets import delete_secret, get_secret, secret_status, set_secret
+from .skydive_planner import screen_rect_bounds
 
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
@@ -201,7 +202,7 @@ def _strip_reasoning(text: str) -> str:
     return redacted.strip()
 
 
-def capture_to_png_bytes(cap: Dict[str, Any], *, max_dim: int = 1080) -> Optional[bytes]:
+def capture_to_png_bytes(cap: Dict[str, Any], *, max_dim: int = 1080, fast: bool = False) -> Optional[bytes]:
     """Convert in-memory BMP/PNG capture payload from Rust executor into compact PNG bytes."""
     if not isinstance(cap, dict):
         return None
@@ -228,10 +229,30 @@ def capture_to_png_bytes(cap: Dict[str, Any], *, max_dim: int = 1080) -> Optiona
             if max_dim > 0 and max(im_rgb.size) > max_dim:
                 im_rgb.thumbnail((max_dim, max_dim))
             out = io.BytesIO()
-            im_rgb.save(out, format="PNG", optimize=True)
+            im_rgb.save(out, format="PNG", **({"compress_level": 2} if fast else {"optimize": True}))
             return out.getvalue()
     except Exception:
         return None
+
+
+def _bounded_vision_candidates(raw: Any, bounds: Tuple[int, int, int, int]) -> List[Dict[str, Any]]:
+    """Reject an out-of-window prediction instead of snapping it to another target."""
+    if not isinstance(raw, list):
+        return []
+    left, top, right, bottom = bounds
+    valid = []
+    for item in raw[:12]:
+        if not isinstance(item, dict):
+            continue
+        box = screen_rect_bounds(item.get("rect"))
+        if box is None:
+            continue
+        x1, y1, x2, y2 = box
+        if left <= x1 and top <= y1 and x2 <= right and y2 <= bottom:
+            valid.append({**item, "rect": {"left": x1, "top": y1, "right": x2, "bottom": y2}})
+            if len(valid) == 3:
+                break
+    return valid
 
 
 @dataclass
@@ -244,6 +265,8 @@ class _CodexTurn:
     text: str = ""
     status: str = ""
     error: str = ""
+    screen: bool = False
+    retain_screen: bool = False
     done: threading.Event = field(default_factory=threading.Event)
 
     def finish(self, status: str, error: str = "") -> None:
@@ -254,6 +277,25 @@ class _CodexTurn:
             self.done.set()
 
 
+@dataclass(repr=False)
+class _ScreenThread:
+    """The bridge owns at most one idle screen thread and its localImage."""
+    key: str
+    options: Tuple[str, ...]
+    proc: Any
+    thread_id: str
+    model: str
+    tier: str
+    image: tempfile.TemporaryDirectory
+    turns: int
+    expires: float
+    timer: Optional[threading.Timer] = None
+
+
+_MAX_SCREEN_TURNS = 4
+_SCREEN_TTL_SECONDS = 90.0
+
+
 class SkydiveCodexAppServerBridge:
     """Warm, strictly isolated Codex app-server (--stdio) bridge for Skydive.
 
@@ -262,7 +304,7 @@ class SkydiveCodexAppServerBridge:
     - Disables all inherited MCP servers, plugins, hooks, shell_tool, web_search
     - Real incremental streaming via `item/agentMessage/delta`
     - Strict structured JSON output via `turn/start` `outputSchema`
-    - Authorized local image vision via `localImage` (ephemeral temp PNG deleted immediately)
+    - Authorized localImage input, retained only for an explicitly keyed screen context
     - Separate model & speed tier (`default` vs `fast` -> `priority`) verified from server response
     """
 
@@ -275,6 +317,7 @@ class SkydiveCodexAppServerBridge:
         self._pending: Dict[int, Tuple[threading.Event, Dict[str, Any]]] = {}
         self._initialized = False
         self._active: Optional[_CodexTurn] = None
+        self._screen: Optional[_ScreenThread] = None
         self._startup = threading.Lock()
         self._write_lock = threading.Lock()
         self._last_verified_caps: Optional[Dict[str, Any]] = None
@@ -436,11 +479,41 @@ class SkydiveCodexAppServerBridge:
             self._last_verified_caps = caps
         return dict(caps)
 
+    def _drop_screen_locked(self) -> None:
+        old, self._screen = self._screen, None
+        if old is not None:
+            if old.timer is not None:
+                old.timer.cancel()
+                old.timer = None
+            try:
+                old.image.cleanup()
+            except OSError:
+                pass
+
+    def _expire_screen(self, owner: _ScreenThread) -> None:
+        with self._lock:
+            # The same key or even thread ID may have been issued again.
+            if self._screen is owner:
+                self._drop_screen_locked()
+
+    def forget_screen(self) -> None:
+        with self._lock:
+            self._drop_screen_locked()
+            if self._active is not None:
+                # An in-flight turn owns its image until it finishes. It must
+                # not repopulate the cache after permission was withdrawn.
+                self._active.retain_screen = False
+
     def run_turn(self, prompt: str, **kwargs: Any) -> Dict[str, Any]:
         turn = _CodexTurn(kwargs.get("on_delta"))
         with self._lock:
             if self._active is not None and not self._active.done.is_set():
                 return {"ok": False, "error": "Codex 正在处理另一条指令，请稍后再试。"}
+            if kwargs.get("screen_key") and kwargs.get("output_schema") is None:
+                if not kwargs.get("image_png_bytes"):
+                    self._drop_screen_locked()
+                    return {"ok": False, "error": "screen_image_required"}
+                turn.screen = turn.retain_screen = True
             self._active = turn
         try:
             result = self._run_turn(turn, prompt, **kwargs)
@@ -463,6 +536,8 @@ class SkydiveCodexAppServerBridge:
         effort: str = "",
         service_tier: str = "",
         image_png_bytes: Optional[bytes] = None,
+        screen_key: str = "",
+        reuse_screen: bool = False,
         output_schema: Optional[Dict[str, Any]] = None,
         on_delta: Optional[Callable[[str], None]] = None,
         timeout_sec: float = 35.0,
@@ -485,24 +560,50 @@ class SkydiveCodexAppServerBridge:
         if system_prompt:
             th_params["developerInstructions"] = system_prompt
 
-        th_r = self._request("thread/start", th_params, timeout=12.0, owner=turn)
-        if "error" in th_r:
-            return {"ok": False, "error": _friendly_model_error("codex", str(th_r["error"]))}
-        th_res = th_r.get("result")
-        if not isinstance(th_res, dict):
-            return {"ok": False, "error": "Codex 会话启动响应无效。"}
-        th_obj = th_res["thread"] if isinstance(th_res.get("thread"), dict) else {}
-        tid = str(th_obj.get("id") or th_res.get("threadId") or "")
-        if not tid:
-            return {"ok": False, "error": "Codex 未返回有效 threadId"}
-        verified_model = str(th_res.get("model") or th_obj.get("model") or "")
-        verified_tier = str(th_res.get("serviceTier") or th_obj.get("serviceTier") or "")
+        # Exclusive checkout: errors, timeouts and interrupts discard the old
+        # context. A failed request is never replayed with a second upload.
+        options = (system_prompt, model, effort, service_tier)
+        previous = None
+        with self._lock:
+            if self._active is not turn or turn.done.is_set():
+                return {"ok": False, "interrupted": True, "error": "aborted"}
+            proc = self._proc
+            if turn.screen:
+                old = self._screen
+                if (reuse_screen and turn.retain_screen and old and time.monotonic() < old.expires
+                        and old.proc is proc and old.key == screen_key
+                        and old.options == options and (Path(old.image.name) / "region.png").is_file()):
+                    previous, self._screen = old, None
+                    if previous.timer is not None:
+                        previous.timer.cancel()
+                        previous.timer = None
+                else:
+                    self._drop_screen_locked()
+        if previous is not None:
+            tid, verified_model, verified_tier = previous.thread_id, previous.model, previous.tier
+        else:
+            if turn.screen:
+                th_params["developerInstructions"] = (
+                    "仅阅读用户提供的画面并以文字作答。不得调用工具、读写文件、联网或执行操作。\n" + system_prompt
+                )
+            th_r = self._request("thread/start", th_params, timeout=12.0, owner=turn)
+            if "error" in th_r:
+                return {"ok": False, "error": _friendly_model_error("codex", str(th_r["error"]))}
+            th_res = th_r.get("result")
+            if not isinstance(th_res, dict):
+                return {"ok": False, "error": "Codex 会话启动响应无效。"}
+            th_obj = th_res["thread"] if isinstance(th_res.get("thread"), dict) else {}
+            tid = str(th_obj.get("id") or th_res.get("threadId") or "")
+            if not tid:
+                return {"ok": False, "error": "Codex 未返回有效 threadId"}
+            verified_model = str(th_res.get("model") or th_obj.get("model") or "")
+            verified_tier = str(th_res.get("serviceTier") or th_obj.get("serviceTier") or "")
 
-        tmp_img_dir: Optional[tempfile.TemporaryDirectory[str]] = None
+        tmp_img_dir = previous.image if previous else None
         try:
             user_input: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
-            used_vision = False
-            if image_png_bytes:
+            used_vision = previous is not None
+            if image_png_bytes and previous is None:
                 tmp_img_dir = tempfile.TemporaryDirectory(prefix="edca-sky-img-")
                 img_path = Path(tmp_img_dir.name) / "region.png"
                 img_path.write_bytes(image_png_bytes)
@@ -510,7 +611,8 @@ class SkydiveCodexAppServerBridge:
                 used_vision = True
 
             with self._lock:
-                if self._active is not turn or turn.done.is_set():
+                if (self._active is not turn or turn.done.is_set() or proc is not self._proc
+                        or (turn.screen and not turn.retain_screen)):
                     return {"ok": False, "interrupted": True, "error": "aborted"}
                 turn.thread_id = tid
 
@@ -588,11 +690,26 @@ class SkydiveCodexAppServerBridge:
                     "latency_ms": elapsed_ms,
                     "error": "Codex 未返回文本结果。",
                 }
+            if turn.screen and tmp_img_dir is not None:
+                count = previous.turns + 1 if previous else 1
+                with self._lock:
+                    now = time.monotonic()
+                    expires = previous.expires if previous else now + _SCREEN_TTL_SECONDS
+                    if (turn.retain_screen and count < _MAX_SCREEN_TURNS and now < expires and self._active is turn
+                            and proc is self._proc and self._initialized and proc is not None and proc.poll() is None):
+                        context = _ScreenThread(screen_key, options, proc, tid, verified_model,
+                                                verified_tier, tmp_img_dir, count, expires)
+                        context.timer = threading.Timer(expires - now, self._expire_screen, args=(context,))
+                        context.timer.daemon = True
+                        context.timer.start()
+                        self._screen = context
+                        tmp_img_dir = None
             return {
                 "ok": True,
                 "model": verified_model,
                 "service_tier": verified_tier,
                 "used_vision": used_vision,
+                "reused_screen": previous is not None,
                 "streaming_deltas": delta_count,
                 "latency_ms": elapsed_ms,
                 "text": clean,
@@ -606,6 +723,7 @@ class SkydiveCodexAppServerBridge:
 
     def interrupt(self) -> None:
         with self._lock:
+            self.forget_screen()
             turn = self._active
         if turn is not None:
             self._cancel(turn, "interrupted")
@@ -643,7 +761,8 @@ class SkydiveCodexAppServerBridge:
                 with self._lock:
                     if proc is None or proc is not self._proc or proc.stdin is None or proc.poll() is not None:
                         return False
-                    if owner is not None and (self._active is not owner or owner.done.is_set()):
+                    if owner is not None and (self._active is not owner or owner.done.is_set()
+                                              or (owner.screen and not owner.retain_screen)):
                         return False
                 proc.stdin.write(data)
                 proc.stdin.flush()
@@ -713,7 +832,13 @@ class SkydiveCodexAppServerBridge:
                 turn_id = params.get("turnId") or (obj.get("id") if isinstance(obj, dict) else None)
                 if turn_id != turn.turn_id:
                     return
-                if method == "item/agentMessage/delta":
+                item = params.get("item")
+                if (turn.screen and method in ("item/started", "item/completed") and isinstance(item, dict)
+                        and item.get("type") not in ("userMessage", "agentMessage", "agent_message",
+                                                     "message", "reasoning", "contextCompaction")):
+                    turn.finish("failed", "screen_tool_forbidden")
+                    late_start = turn
+                elif method == "item/agentMessage/delta":
                     delta = params.get("delta")
                     if isinstance(delta, str) and delta:
                         turn.deltas.append(delta)
@@ -738,6 +863,7 @@ class SkydiveCodexAppServerBridge:
                 pass
 
     def _disconnect_locked(self) -> None:
+        self._drop_screen_locked()
         self._initialized = False
         self._reader = None
         self._last_verified_caps = None
@@ -1005,6 +1131,8 @@ class SkydiveModelClient:
         self._codex_bridge = SkydiveCodexAppServerBridge()
         self._last_verified_tier: str = ""
         self._last_verified_model: str = ""
+        # UI hint only. Never cache executable paths or reuse this for an action.
+        self._vision_hint = (0.0, False)
 
     @property
     def config(self) -> SkydiveModelConfig:
@@ -1016,6 +1144,8 @@ class SkydiveModelClient:
 
     def set_config(self, config: SkydiveModelConfig) -> None:
         if self._config != config:
+            self._vision_hint = (0.0, False)
+            self.forget_screen()
             self._last_verified_model = ""
             self._last_verified_tier = ""
         self._config = config
@@ -1026,10 +1156,20 @@ class SkydiveModelClient:
     def interrupt_active_turn(self) -> None:
         self._codex_bridge.interrupt()
 
+    def forget_screen(self) -> None:
+        self._codex_bridge.forget_screen()
+
     def public_summary(self) -> Dict[str, Any]:
         out = self._config.to_public_dict(self._secrets)
-        out["supports_vision"] = self.supports_vision()
-        out["vision_note"] = self.vision_capability_note()
+        if out["provider"] == "codex":
+            until, available = self._vision_hint
+            if time.monotonic() >= until:
+                available = bool(self._codex_bridge._resolve_codex_cmd())
+                self._vision_hint = (time.monotonic() + 8, available)
+        else:
+            available = self.supports_vision()
+        out["supports_vision"] = available
+        out["vision_note"] = self.vision_capability_note(available)
         if self._last_verified_model:
             out["verified_model"] = self._last_verified_model
         if self._last_verified_tier:
@@ -1039,6 +1179,12 @@ class SkydiveModelClient:
     def supports_active_llm(self) -> bool:
         return self._config.provider != "local_rules"
 
+    def prepare_vision_transport(self) -> None:
+        """Overlap local CLI initialization with capture. No turn, prompt or image."""
+        if self._config.provider == "codex":
+            threading.Thread(target=self._codex_bridge._ensure_started, daemon=True,
+                             name="edca-skydive-cli-init").start()
+
     def supports_vision(self) -> bool:
         if self._config.provider == "openai_compatible":
             return bool(self._config.effective_base_url())
@@ -1046,9 +1192,11 @@ class SkydiveModelClient:
             return bool(self._codex_bridge._resolve_codex_cmd())
         return False
 
-    def vision_capability_note(self) -> str:
+    def vision_capability_note(self, available: Optional[bool] = None) -> str:
         if self._config.provider == "codex":
-            if self._codex_bridge._resolve_codex_cmd():
+            if available is None:
+                available = self.supports_vision()
+            if available:
                 return "可通过 Codex CLI 传入授权区域，实际视觉能力取决于当前模型。"
             return "本机未检测到 Codex CLI，无法传图，仅保留本地 UIA 控制。"
         if self._config.provider == "openai_compatible":
@@ -1070,6 +1218,8 @@ class SkydiveModelClient:
         refresh: bool = False,
         asr_info: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        if refresh:
+            self._vision_hint = (0.0, False)
         agents_map: Dict[str, Dict[str, Any]] = {}
         if self._catalog_provider is not None and hasattr(self._catalog_provider, "probe_agents"):
             try:
@@ -1175,6 +1325,8 @@ class SkydiveModelClient:
         override_cfg: Optional[SkydiveModelConfig] = None,
         override_api_key: Optional[str] = None,
         image_png_bytes: Optional[bytes] = None,
+        screen_key: str = "",
+        reuse_screen: bool = False,
         output_schema: Optional[Dict[str, Any]] = None,
         on_delta: Optional[Callable[[str], None]] = None,
         max_tokens: int = 1200,
@@ -1212,6 +1364,8 @@ class SkydiveModelClient:
                 effort=cfg.effort,
                 service_tier=cfg.service_tier,
                 image_png_bytes=image_png_bytes,
+                screen_key=screen_key if override_cfg is None and output_schema is None else "",
+                reuse_screen=reuse_screen,
                 output_schema=output_schema,
                 on_delta=on_delta,
                 timeout_sec=timeout_sec,
@@ -1296,12 +1450,23 @@ class SkydiveModelClient:
         if not self.supports_vision():
             return []
         cap = v_req.get("capture") or {}
+        bounds = screen_rect_bounds(cap.get("rect")) if isinstance(cap, dict) else None
+        if bounds is None:
+            return []
         png_bytes = capture_to_png_bytes(cap, max_dim=1080)
         target_hint = str(v_req.get("target_hint") or "").strip()
         role_hint = str(v_req.get("role_hint") or "").strip()
         if not png_bytes or not target_hint:
             return []
 
+        left, top, right, bottom = bounds
+        location_prompt = (
+            f"Locate UI target '{target_hint}' (role hint: {role_hint or 'any'}). "
+            f"The whole original screen rect [left, top, right, bottom] = [{left}, {top}, {right}, {bottom}] "
+            "is scaled to fit this image. Scale each image coordinate back to the original width and "
+            "height and add the left/top offset. Return absolute screen pixel rects inside this region, "
+            "with integer coordinates and exclusive right/bottom edges. Negative offsets are valid."
+        )
         if cfg.provider == "codex":
             schema = {
                 "type": "object",
@@ -1334,9 +1499,8 @@ class SkydiveModelClient:
                 },
                 "required": ["candidates"],
             }
-            rect_info = cap.get("rect") or {}
             res = self._codex_bridge.run_turn(
-                f"Locate UI target '{target_hint}' (role hint: {role_hint or 'any'}) in this screenshot cropped at screen rect {rect_info}. Return absolute screen pixel rects.",
+                location_prompt,
                 system_prompt="Return ONLY JSON matching schema. Never output commands or scripts.",
                 model=cfg.model,
                 effort=cfg.effort or "low",
@@ -1349,8 +1513,7 @@ class SkydiveModelClient:
                 return []
             try:
                 obj = json.loads(str(res.get("text") or "{}"))
-                cands = obj.get("candidates")
-                return cands if isinstance(cands, list) else []
+                return _bounded_vision_candidates(obj.get("candidates"), bounds)
             except Exception:
                 return []
 
@@ -1367,7 +1530,7 @@ class SkydiveModelClient:
             '[{"label": "...", "role": "button|edit|search|link", "rect": {"left": int, "top": int, "right": int, "bottom": int}}].'
         )
         user_content: List[Dict[str, Any]] = [
-            {"type": "text", "text": f"Target: {target_hint} (role hint: {role_hint or 'any'})"},
+            {"type": "text", "text": location_prompt},
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}},
         ]
         payload = {
@@ -1389,7 +1552,7 @@ class SkydiveModelClient:
             return []
         try:
             parsed = json.loads(m.group(0))
-            return parsed if isinstance(parsed, list) else []
+            return _bounded_vision_candidates(parsed, bounds)
         except Exception:
             return []
 

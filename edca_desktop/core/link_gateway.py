@@ -26,13 +26,15 @@ def _sanitize_remote_agent(raw_agent: object) -> str:
 
 
 class Gateway:
-    def __init__(self, directory, dispatch, sync_mcp_peer=None, health_extra=None):
+    def __init__(self, directory, dispatch, sync_mcp_peer=None, health_extra=None, mirror_host_id=None):
         self.file = directory / "permissions.json"
         self.dispatch = dispatch
         self.sync_mcp_peer = sync_mcp_peer
         self.health_extra = health_extra
+        self.mirror_host_id = mirror_host_id
         self.server = None
         self.recent = {}
+        self._grant_lock = threading.RLock()
         self.grants = {}
         if self.file.is_file():
             try:
@@ -44,6 +46,12 @@ class Gateway:
                 pass
 
     def grant(self, body, status):
+        # Serialize permission file updates. Shallow copies preserve the
+        # identity of *other* peers' grants across independent changes.
+        with self._grant_lock:
+            self._commit_grant(body, status)
+
+    def _commit_grant(self, body, status):
         peer, scopes = body.get("peer_id"), body.get("scopes")
         if not isinstance(peer, str) or not peer or not isinstance(scopes, list) or any(
                 s not in VALID_SCOPES for s in scopes):
@@ -71,6 +79,19 @@ class Gateway:
         return stamp is not None and time.monotonic() - stamp < 20
 
     def route(self, peer, request):
+        grant = self.grants.get(peer)
+        value = tuple(grant or ())
+        result = self._dispatch_peer(peer, request)
+        if grant is not self.grants.get(peer) or tuple(grant or ()) != value:
+            # Regranting even the same scopes creates a new list. A request
+            # that crossed that transition cannot carry data into the new
+            # grant. Preserve the explicit, body-free rollback signal.
+            if result == (403, {"error": "memory_scope_missing"}):
+                return result
+            return 403, {"error": "device_not_authorized"}
+        return result
+
+    def _dispatch_peer(self, peer, request):
         # The helper supplies the WhoIs identity, never trust a peer ID from JSON.
         if (peer and isinstance(request, dict) and request.get("method") == "GET"
                 and request.get("path") == "/api/health"):
@@ -84,6 +105,37 @@ class Gateway:
             return 400, {"error": "bad_request"}
         url = urlsplit(raw)
         path = url.path
+        # The opaque installation label is an extra consistency check, never
+        # a substitute for WhoIs, grants or the per-operation allowlist.
+        try:
+            requested = parse_qs(url.query, keep_blank_values=True, max_num_fields=16).get("_mirror_host_id", [])
+        except ValueError:
+            return 400, {"error": "bad_request"}
+        if "_mirror_host_id" in body:
+            body = dict(body)
+            requested.append(body.pop("_mirror_host_id"))
+        if requested:
+            if "memory" not in scopes:
+                return 403, {"error": "memory_scope_missing"}
+            try:
+                expected = self.mirror_host_id
+                if expected is None:
+                    expected = (self.health_extra() or {}).get("mirror_host_id")
+            except Exception:
+                expected = None
+            if (not expected or len(requested) != 1 or not isinstance(requested[0], str)
+                    or requested[0] != expected):
+                return 409, {"error": "mirror_host_changed"}
+        if "_mirror_peer_id" in body:
+            # A queue can outlive this PC's network identity. A retry after
+            # an account change must not acquire a second receipt.
+            if not peer or "memory" not in scopes:
+                return 403, {"error": "memory_scope_missing"}
+            from .memory_lineage import digest
+            if not requested or body.get("_mirror_peer_id") != digest(["mirror-peer-v1", requested[0], peer])[:32]:
+                return 409, {"error": "mirror_peer_changed"}
+            body = dict(body)
+            body.pop("_mirror_peer_id")
         if method == "GET" and path == "/api/health":
             payload = {"ok": True, "scopes": scopes, "mcp_ready": "mcp" in scopes}
             if self.health_extra is not None:
@@ -93,7 +145,25 @@ class Gateway:
                         payload.update(extra)
                 except Exception:
                     pass
+            payload.pop("mirror_peer_id", None)
+            if "memory" not in scopes:
+                payload.pop("mirror_host_id", None)
+                payload.pop("mirror_manual_replay", None)
+            elif peer and payload.get("mirror_host_id") and payload.get("device_role", "host") == "host":
+                from .memory_lineage import digest
+                payload["mirror_peer_id"] = digest(["mirror-peer-v1", payload["mirror_host_id"], peer])[:32]
             return 200, payload
+        if "_mirror_operation" in body or "_mirror_cancel" in body:
+            # These are receipt operations on this installation only. No
+            # peer, scope or host label supplied by the JSON is an identity.
+            if not peer or "memory" not in scopes:
+                return 403, {"error": "memory_scope_missing"}
+            if method != "POST" or path != "/api/memories":
+                return 400, {"error": "invalid_mirror_operation"}
+            if not requested:
+                return 409, {"error": "mirror_host_changed"}
+            return self.dispatch(method, path, {"_linked_memory": ["1"]},
+                                 {**body, "_mirror_host_id": requested[0]}, mobile_peer=peer)
         # Extended desktop operations require a separate, explicit grant on THIS PC.
         if peer and "control" in scopes:
             if path in ("/api/settings", "/api/pause"):
@@ -146,7 +216,7 @@ class Gateway:
                 return self.dispatch(method, path, {}, body)
         if "mcp" in scopes:
             if method == "GET" and path == "/api/spaces":
-                return self.dispatch("GET", "/api/spaces", {}, {})
+                return self.dispatch("GET", "/api/spaces", {"_linked_memory": ["1"]}, {})
             if method == "POST" and path in (
                 "/api/agent/handshake",
                 "/api/agent/retrieve",
@@ -160,7 +230,7 @@ class Gateway:
                 if path == "/api/agent/handshake":
                     return self.dispatch("POST", path, {}, {"connection_id": cid})
                 if path == "/api/agent/retrieve":
-                    allowed_keys = ("query", "spaces", "recent_history", "session_id", "explicit_search", "query_time", "as_of")
+                    allowed_keys = ("query", "spaces", "recent_history", "session_id", "explicit_search", "query_time", "as_of", "focus_tags")
                     clean = {k: body[k] for k in allowed_keys if k in body}
                     clean["connection_id"] = cid
                     clean["agent_type"] = safe_agent
@@ -190,7 +260,7 @@ class Gateway:
                 re.fullmatch(r"/api/memories/[\w-]+", path)
             )) or
             (method == "POST" and (
-                path in ("/api/memories", "/api/memories/batch", "/api/memories/fuse") or
+                path in ("/api/memories", "/api/memories/batch", "/api/memories/fuse", "/api/memories/fuse/preview") or
                 re.fullmatch(r"/api/memories/[\w-]+/pin", path)
             )) or
             (method == "PATCH" and re.fullmatch(r"/api/memories/[\w-]+/metadata", path)) or
@@ -199,10 +269,13 @@ class Gateway:
             if method == "PATCH" and "pinned" in body:
                 if set(body) != {"pinned"} or type(body["pinned"]) is not bool:
                     return 400, {"error": "invalid_pin"}
-                return self.dispatch("POST", path[:-len("metadata")] + "pin", {}, body)
+                return self.dispatch("POST", path[:-len("metadata")] + "pin", {"_linked_memory": ["1"]}, body)
             if method == "DELETE":
-                return self.dispatch(method, path, {}, {"mode": "memory_only"})
-            return self.dispatch(method, path, parse_qs(url.query, max_num_fields=12), body)
+                return self.dispatch(method, path, {"_linked_memory": ["1"]}, {"mode": "memory_only"})
+            params = parse_qs(url.query, max_num_fields=16)
+            params.pop("_mirror_host_id", None)
+            params["_linked_memory"] = ["1"]
+            return self.dispatch(method, path, params, body)
         if "chat" in scopes:
             if peer and method in ("GET", "POST", "DELETE") and re.fullmatch(
                     r"/api/study/turns/[a-f0-9-]{36}", path):
@@ -223,7 +296,10 @@ class Gateway:
                 or re.fullmatch(r"/api/groups/grp_[\w-]+", path)
                 or re.fullmatch(r"/api/groups/grp_[\w-]+/(schedules|goals)", path)
             ):
-                return self.dispatch(method, path, parse_qs(url.query, max_num_fields=12), {})
+                params = parse_qs(url.query, max_num_fields=12)
+                if path == "/api/spaces":
+                    params["_linked_memory"] = ["1"]
+                return self.dispatch(method, path, params, {})
             if method == "POST" and path == "/api/groups":
                 allowed_create_keys = (
                     "name",

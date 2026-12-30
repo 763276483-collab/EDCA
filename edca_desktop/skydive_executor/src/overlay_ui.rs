@@ -6,8 +6,8 @@
 //! - Excluded from screen captures via WDA_EXCLUDEFROMCAPTURE; supports negative multi-monitor coords.
 //! Derived from SayHand commit 7e628357a21cf06a6713ba03131ba428dfce9b7b (MIT).
 use crate::displays::{display_for_point, list as list_displays, Display, RectPx};
-use crate::input_hook::{HitAction, HitZones};
-use crate::protocol::AnnotationSpec;
+use crate::input_hook::{BallMotion, HitAction, HitZones};
+use crate::protocol::{AnnotationSpec, HostEvent, OverlayPosition};
 use anyhow::Result;
 use std::mem::size_of;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
@@ -32,6 +32,9 @@ const CF_UNICODETEXT: u32 = 13;
 const TYPE_CHARS_PER_SEC: f32 = 34.0;
 const TYPE_SOFT_CHARS: f32 = 3.2;
 const STROKE_ANIM_SEC: f32 = 0.34;
+const INK_ANIM_SEC: f32 = 0.20;
+// The stroke, waver and contrasting rims extend at most 14 logical px past the text.
+const INK_PAD: f32 = 14.0;
 
 #[derive(Clone, Debug, Default)]
 pub struct BallState {
@@ -42,6 +45,7 @@ pub struct BallState {
     pub show_stop: bool,
     pub continuous_mic: bool,
     pub display_index: usize,
+    pub position: Option<OverlayPosition>,
     pub compact_idle: bool,
     pub action_btn_id: Option<String>,
     pub action_btn_label: Option<String>,
@@ -51,6 +55,7 @@ pub struct BallState {
 pub struct ReplyCardState {
     pub card_id: String,
     pub anchor_rect: RectPx,
+    pub position: Option<OverlayPosition>,
     pub title: String,
     pub body: String,
     pub pinned: bool,
@@ -75,14 +80,11 @@ pub struct OverlayModel {
 /// Animation clocks kept on the render thread for smooth 60 FPS Skydive typing & stroke reveals.
 struct AnimState {
     started: Instant,
-    ball_text: String,
-    ball_text_at: Instant,
-    ball_text_base: f32,
     card_id: String,
     card_body: String,
     card_body_at: Instant,
     card_body_base: f32,
-    ann_sig: usize,
+    annotations: Vec<AnnotationSpec>,
     ann_at: Instant,
 }
 
@@ -91,14 +93,11 @@ impl Default for AnimState {
         let now = Instant::now();
         Self {
             started: now,
-            ball_text: String::new(),
-            ball_text_at: now,
-            ball_text_base: 0.0,
             card_id: String::new(),
             card_body: String::new(),
             card_body_at: now,
             card_body_base: 0.0,
-            ann_sig: 0,
+            annotations: Vec::new(),
             ann_at: now,
         }
     }
@@ -136,13 +135,7 @@ fn thinking_dots(elapsed_sec: f32) -> [f32; 3] {
 }
 
 impl AnimState {
-    fn sync_from_model(&mut self, model: &OverlayModel, ball_display_text: &str, now: Instant) {
-        if ball_display_text != self.ball_text {
-            let common = common_prefix_chars(&self.ball_text, ball_display_text) as f32;
-            self.ball_text_base = if common >= 2.0 { common } else { 0.0 };
-            self.ball_text = ball_display_text.to_string();
-            self.ball_text_at = now;
-        }
+    fn sync_from_model(&mut self, model: &OverlayModel, now: Instant) {
         if let Some(card) = &model.reply_card {
             if card.card_id != self.card_id || card.body != self.card_body {
                 let common = if card.card_id == self.card_id {
@@ -159,14 +152,11 @@ impl AnimState {
             self.card_id.clear();
             self.card_body.clear();
         }
-        let sig = model.annotations.len().wrapping_mul(31)
-            ^ model
-                .annotations
-                .first()
-                .map(|a| format!("{a:?}").len())
-                .unwrap_or(0);
-        if sig != self.ann_sig {
-            self.ann_sig = sig;
+        // A new target can have exactly the same serialized length. Pointer motion
+        // and unrelated updates, however, must not restart a partially drawn ring.
+        let strokes = |a: &&AnnotationSpec| !matches!(a, AnnotationSpec::VirtualCursor { .. });
+        if self.annotations.iter().filter(strokes).ne(model.annotations.iter().filter(strokes)) {
+            self.annotations.clone_from(&model.annotations);
             self.ann_at = now;
         }
     }
@@ -175,12 +165,6 @@ impl AnimState {
         if !model.ball.visible && model.annotations.is_empty() && model.reply_card.is_none() {
             return false;
         }
-        let ball_typing = typewriter_progress(
-            self.ball_text.chars().count(),
-            self.ball_text_base,
-            now.saturating_duration_since(self.ball_text_at).as_secs_f32(),
-        )
-        .1 > 0.01;
         let card_typing = model.reply_card.is_some()
             && typewriter_progress(
                 self.card_body.chars().count(),
@@ -192,9 +176,9 @@ impl AnimState {
             && now.saturating_duration_since(self.ann_at).as_secs_f32() < STROKE_ANIM_SEC + 0.08;
         let active_orb = matches!(
             model.ball.state.as_str(),
-            "listening" | "continuous" | "processing" | "executing"
+            "listening" | "processing" | "executing"
         );
-        ball_typing || card_typing || ann_anim || active_orb
+        card_typing || ann_anim || active_orb
     }
 }
 
@@ -205,11 +189,13 @@ fn common_prefix_chars(a: &str, b: &str) -> usize {
 #[derive(Clone, Debug)]
 pub struct ComputedLayout {
     pub bounds: RectPx,
+    annotation_scales: Vec<f32>,
     pub ball_scale: f32,
     pub ball_compact: bool,
     pub ball_rect: Option<RectPx>,
+    pub orb_rect: Option<RectPx>,
     pub stop_rect: Option<RectPx>,
-    pub mic_rect: Option<RectPx>,
+    pub continuous_off_rect: Option<RectPx>,
     pub quick_fix_rect: Option<RectPx>,
     pub card_scale: f32,
     pub card_rect: Option<RectPx>,
@@ -235,20 +221,104 @@ pub fn clamp_rect_to_work(x: i32, y: i32, w: i32, h: i32, work: RectPx, margin: 
 }
 
 fn ball_display_text(ball: &BallState) -> String {
-    if !ball.transcript.is_empty() && !ball.action_label.is_empty() {
-        format!("{} · {}", ball.transcript, ball.action_label)
-    } else if !ball.transcript.is_empty() {
-        ball.transcript.clone()
-    } else if !ball.action_label.is_empty() {
-        ball.action_label.clone()
-    } else {
-        "Skydive · 按住 F8 说话".into()
+    let status = ball.action_label.trim();
+    let text = if ball.state == "followup" { "" } else { ball.transcript.trim() };
+    let caption = match (status.is_empty(), text.is_empty()) {
+        (false, false) => format!("{status} · {text}"),
+        (false, true) => status.to_owned(),
+        (true, false) => text.to_owned(),
+        (true, true) if ball.state == "followup" => "可接着说".into(),
+        (true, true) => "Skydive".into(),
+    };
+    caption.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn single_line(text: &str, width: i32, size: f32) -> String {
+    let capacity = width as f32 / (size + 0.5);
+    let mut used = 0.0;
+    let mut end = 0;
+    for (i, c) in text.char_indices() {
+        if used + 1.0 <= capacity {
+            end = i;
+        }
+        used += if c == ' ' { 0.35 } else if c.is_ascii_digit() { 0.65 } else { 1.0 };
+        if used > capacity {
+            return if capacity < 1.0 { String::new() } else { format!("{}…", &text[..end]) };
+        }
     }
+    text.to_owned()
+}
+
+fn ink_color(color: &str) -> D2D1_COLOR_F {
+    let value = color.trim();
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    let rgb = if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        None
+    }.unwrap_or_else(|| match value {
+        "cyan" => 0x22d3ee,
+        "violet" => 0x9461ff,
+        "amber" => 0xffb020,
+        _ => 0xff493f,
+    });
+    rgba((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 1.0)
+}
+
+/// Oval around the *outside* of a line of text. An inscribed ellipse would
+/// cross the first and last glyphs. Soften each axis independently, ensuring
+/// clearance at the 45° points, even on very wide lines and tiny selections.
+fn ink_path(rect: RectPx, k: f32, elapsed: f32) -> Vec<Vector2> {
+    const N: usize = 192;
+    let axis = |lo: i32, hi: i32| {
+        let half = (hi - lo) as f32 * 0.5;
+        let radius = half + (half * 0.25).clamp(7.0 * k, 10.0 * k);
+        let blend = ((radius / (half + 4.5 * k)).powi(2) - 1.0).clamp(0.0001, 1.0);
+        (lo as f32 + half, radius, blend)
+    };
+    let (cx, rx, bx) = axis(rect.left, rect.right);
+    let (cy, ry, by) = axis(rect.top, rect.bottom);
+    let mut points = Vec::with_capacity(N + 1);
+    for i in 0..=N {
+        let theta = std::f32::consts::TAU * (i as f32 / N as f32 - 0.3125);
+        let (s, c) = theta.sin_cos();
+        // A small stable pen wobble, with a slightly raised finish at the join.
+        let lift = ((i as f32 / N as f32 - 0.94) / 0.06).max(0.0);
+        let x = cx + rx * c / (c * c + bx * s * s).sqrt();
+        let y = cy + ry * s / (s * s + by * c * c).sqrt();
+        points.push(Vector2 {
+            X: x + k * 0.45 * (3.0 * theta + 0.6).sin(),
+            Y: y + k * (0.55 * (4.0 * theta).cos() - lift * 0.8),
+        });
+    }
+    // Reveal by arc length. Equal angular steps would pause at the ends of long lines.
+    if elapsed < INK_ANIM_SEC {
+        let dist = |a: Vector2, b: Vector2| (a.X - b.X).hypot(a.Y - b.Y);
+        let length: f32 = points.windows(2).map(|p| dist(p[0], p[1])).sum();
+        let mut remaining = length * (1.0 - 0.96 * (1.0 - elapsed.max(0.0) / INK_ANIM_SEC).powi(2));
+        for i in 1..points.len() {
+            let (a, b) = (points[i - 1], points[i]);
+            let d = dist(a, b);
+            if remaining <= d {
+                let t = remaining / d.max(f32::EPSILON);
+                points[i] = Vector2 { X: a.X + (b.X - a.X) * t, Y: a.Y + (b.Y - a.Y) * t };
+                points.truncate(i + 1);
+                break;
+            }
+            remaining -= d;
+        }
+    }
+    points
 }
 
 /// Pure layout calculator (tested without any Win32 windows).
 pub fn compute_layout(model: &OverlayModel, displays: &[Display]) -> Option<ComputedLayout> {
-    let disp = displays.get(model.ball.display_index).or_else(|| displays.first())?;
+    // A removed monitor or an obsolete position falls back to the normal top row.
+    let placed = model.ball.position.and_then(|p| {
+        displays.iter().find(|d| d.bounds().contains(p.x, p.y)).map(|d| (p, d))
+    });
+    let disp = placed.map(|(_, d)| d).or_else(|| displays.get(model.ball.display_index))
+        .or_else(|| displays.first())?;
     let mut hit_zones: Vec<(HitAction, RectPx)> = Vec::new();
     let mut union: Option<RectPx> = None;
 
@@ -265,11 +335,51 @@ pub fn compute_layout(model: &OverlayModel, displays: &[Display]) -> Option<Comp
     };
 
     let k = disp.scale_factor();
+    let edge = (4.0 * k).round() as i32;
+    let reversed = placed.is_some_and(|(p, _)| p.x > disp.work.center().0);
+    // A header or a first line can sit underneath the normal top-center orb.
+    // Move only our own pill and its hit zones; document coordinates stay fixed.
+    let ball_origin = |w: i32, h: i32| {
+        if let Some((p, _)) = placed {
+            let orb_x = if reversed { w - h + h / 2 } else { h / 2 };
+            let min_x = disp.work.left + edge;
+            let min_y = disp.work.top + edge;
+            return (
+                (p.x - orb_x).clamp(min_x, (disp.work.right - edge - w).max(min_x)),
+                (p.y - h / 2).clamp(min_y, (disp.work.bottom - edge - h).max(min_y)),
+            );
+        }
+        let x = disp.work.left + (disp.work.width() - w) / 2;
+        let y = disp.work.top + (12.0 * k).round() as i32;
+        let gap = (18.0 * k).ceil() as i32;
+        let free = |left: i32, top: i32| model.annotations.iter().all(|ann| match ann {
+            AnnotationSpec::Ellipse { rect, .. } => left + w + gap <= rect.left
+                || left - gap >= rect.right || top + h + gap <= rect.top || top - gap >= rect.bottom,
+            _ => true,
+        });
+        for p in [(x, y), (disp.work.right - w - 4, y), (disp.work.left + 4, y)] {
+            if free(p.0, p.1) {
+                return p;
+            }
+        }
+        let bottom = disp.work.bottom - h - gap;
+        for ann in &model.annotations {
+            if let AnnotationSpec::Ellipse { rect, .. } = ann {
+                let below = rect.bottom.saturating_add(gap);
+                if below >= y && below <= bottom && free(x, below) {
+                    return (x, below);
+                }
+            }
+        }
+        (x, y)
+    };
     let mut ball_rect = None;
+    let mut orb_rect = None;
     let mut stop_rect = None;
-    let mut mic_rect = None;
+    let mut continuous_off_rect = None;
     let mut quick_fix_rect = None;
     let is_compact_idle = model.ball.compact_idle
+        && !model.ball.continuous_mic
         && model.ball.state == "idle"
         && model.ball.transcript.is_empty()
         && model.ball.action_btn_id.is_none();
@@ -278,8 +388,7 @@ pub fn compute_layout(model: &OverlayModel, displays: &[Display]) -> Option<Comp
         if is_compact_idle {
             // Idle collapses cleanly into a compact top-center floating orb (left-click opens input bar!)
             let orb_d = (44.0 * k).round() as i32;
-            let x = disp.x + (disp.w as i32 - orb_d) / 2;
-            let y = disp.work.top + (12.0 * k).round() as i32;
+            let (x, y) = ball_origin(orb_d, orb_d);
             let br = RectPx {
                 left: x,
                 top: y,
@@ -287,7 +396,7 @@ pub fn compute_layout(model: &OverlayModel, displays: &[Display]) -> Option<Comp
                 bottom: y + orb_d,
             };
             ball_rect = Some(br);
-            mic_rect = Some(br);
+            orb_rect = Some(br);
             hit_zones.push((HitAction::OpenInputBar, br));
             let halo = (14.0 * k).round() as i32;
             include(RectPx {
@@ -305,12 +414,21 @@ pub fn compute_layout(model: &OverlayModel, displays: &[Display]) -> Option<Comp
                 .as_ref()
                 .map(|l| (l.chars().count() as f32 * 13.0 + 28.0).clamp(92.0, 180.0))
                 .unwrap_or(0.0);
-            let pill_w = ((204.0 + (text_len.min(44) as f32) * 12.5 + qf_extra) * k).round() as i32;
-            let max_pill_w = ((disp.work.width() as f32) - 40.0 * k).max(260.0 * k) as i32;
-            let pill_w = pill_w.clamp((240.0 * k) as i32, ((780.0 * k) as i32).min(max_pill_w));
+            let mic_extra = if model.ball.continuous_mic { 84.0 } else { 0.0 };
+            let pill_w = ((174.0 + (text_len.min(42) as f32) * 14.5 + qf_extra + mic_extra) * k).round() as i32;
+            let narrow = (disp.work.width() as f32) < 480.0 * k;
+            let margin = if narrow { 8.0 } else { 40.0 };
             let pill_h = (48.0 * k).round() as i32;
-            let x = disp.x + (disp.w as i32 - pill_w) / 2;
-            let y = disp.work.top + (12.0 * k).round() as i32;
+            let max_pill_w = (disp.work.width() - (margin * k).round() as i32).max(1);
+            let mut pill_w = pill_w.max((240.0 * k) as i32).min((780.0 * k) as i32).min(max_pill_w);
+            if let Some((p, _)) = placed {
+                // Keep the orb stable when the transcript grows. On the right half
+                // of a display the strip expands left, away from the outer edge.
+                let room = if reversed { p.x - disp.work.left } else { disp.work.right - p.x };
+                let minimum = ((236.0 + mic_extra + qf_extra) * k).round() as i32;
+                pill_w = pill_w.min((room + pill_h / 2 - edge).max(minimum));
+            }
+            let (x, y) = ball_origin(pill_w, pill_h);
             let br = RectPx {
                 left: x,
                 top: y,
@@ -326,26 +444,19 @@ pub fn compute_layout(model: &OverlayModel, displays: &[Display]) -> Option<Comp
                 bottom: br.bottom + halo,
             });
 
-            let orb_w = (48.0 * k).round() as i32;
-            let mr = RectPx {
-                left: br.left,
-                top: br.top,
-                right: br.left + orb_w,
-                bottom: br.bottom,
+            let orb_left = if reversed { br.right - pill_h } else { br.left };
+            let mr = RectPx { left: orb_left, right: orb_left + pill_h, ..br };
+            orb_rect = Some(mr);
+            let orb_action = match model.ball.state.as_str() {
+                "listening" | "processing" | "executing" => HitAction::Inactive,
+                _ => HitAction::OpenInputBar,
             };
-            mic_rect = Some(mr);
-            hit_zones.push((
-                if model.ball.state == "idle" {
-                    HitAction::OpenInputBar
-                } else {
-                    HitAction::ToggleMic
-                },
-                mr,
-            ));
+            hit_zones.push((orb_action, mr));
 
-            let mut right_edge = br.right - (7.0 * k) as i32;
+            let text_start = if reversed { br.left + (14.0 * k) as i32 } else { mr.right };
+            let mut right_edge = if reversed { mr.left } else { br.right - (7.0 * k) as i32 };
             if model.ball.show_stop {
-                let sw = (72.0 * k).round() as i32;
+                let sw = (if narrow { 56.0 * k } else { 72.0 * k }).round() as i32;
                 let sr = RectPx {
                     left: right_edge - sw,
                     top: br.top + (7.0 * k) as i32,
@@ -356,6 +467,17 @@ pub fn compute_layout(model: &OverlayModel, displays: &[Display]) -> Option<Comp
                 hit_zones.push((HitAction::Stop, sr));
                 right_edge = sr.left - (6.0 * k) as i32;
             }
+            if model.ball.continuous_mic {
+                let off = RectPx {
+                    left: right_edge - (if narrow { 64.0 * k } else { 78.0 * k }).round() as i32,
+                    top: br.top + (9.0 * k) as i32,
+                    right: right_edge,
+                    bottom: br.bottom - (9.0 * k) as i32,
+                };
+                continuous_off_rect = Some(off);
+                hit_zones.push((HitAction::ContinuousOff, off));
+                right_edge = off.left - (6.0 * k) as i32;
+            }
             if let (Some(qid), Some(qlbl)) = (&model.ball.action_btn_id, &model.ball.action_btn_label) {
                 let qw = ((qlbl.chars().count() as f32 * 12.5 + 22.0).clamp(84.0, 168.0) * k).round() as i32;
                 let qr = RectPx {
@@ -364,14 +486,44 @@ pub fn compute_layout(model: &OverlayModel, displays: &[Display]) -> Option<Comp
                     right: right_edge,
                     bottom: br.bottom - (8.0 * k) as i32,
                 };
-                quick_fix_rect = Some(qr);
-                hit_zones.push((HitAction::QuickFix(qid.clone()), qr));
+                if qr.left >= text_start + (66.0 * k) as i32 {
+                    quick_fix_rect = Some(qr);
+                    hit_zones.push((HitAction::QuickFix(qid.clone()), qr));
+                }
             }
+            // Last in hit-test order: never steal the stop, mic or quick-action button.
+            hit_zones.push((HitAction::BallGrip, br));
         }
     }
 
+    let mut annotation_scales = Vec::with_capacity(model.annotations.len());
     for ann in &model.annotations {
+        let k = match ann {
+            AnnotationSpec::Ellipse { rect, .. } => {
+                let (x, y) = rect.center();
+                displays[display_for_point(displays, x, y)].scale_factor()
+            }
+            AnnotationSpec::VirtualCursor { x, y, .. } =>
+                displays[display_for_point(displays, *x, *y)].scale_factor(),
+            _ => k,
+        };
+        annotation_scales.push(k);
         match ann {
+            AnnotationSpec::Ellipse { rect, .. } => {
+                let pad = (INK_PAD * k).ceil() as i32;
+                for d in displays {
+                    let screen = d.bounds();
+                    let ink = RectPx {
+                        left: rect.left.saturating_sub(pad).max(screen.left),
+                        top: rect.top.saturating_sub(pad).max(screen.top),
+                        right: rect.right.saturating_add(pad).min(screen.right),
+                        bottom: rect.bottom.saturating_add(pad).min(screen.bottom),
+                    };
+                    if ink.left < ink.right && ink.top < ink.bottom {
+                        include(ink);
+                    }
+                }
+            }
             AnnotationSpec::Box { rect, .. } | AnnotationSpec::NumberBadge { rect, .. } => {
                 include(RectPx {
                     left: rect.left - (32.0 * k) as i32,
@@ -425,6 +577,7 @@ pub fn compute_layout(model: &OverlayModel, displays: &[Display]) -> Option<Comp
         let dock_spec = crate::floating_dock::DockCardSpec {
             card_id: card.card_id.clone(),
             anchor_rect: card.anchor_rect,
+            position: card.position,
             title: card.title.clone(),
             body: card.body.clone(),
             pinned: card.pinned,
@@ -505,11 +658,13 @@ pub fn compute_layout(model: &OverlayModel, displays: &[Display]) -> Option<Comp
     let bounds = union?;
     Some(ComputedLayout {
         bounds,
+        annotation_scales,
         ball_scale: k,
         ball_compact: is_compact_idle,
         ball_rect,
+        orb_rect,
         stop_rect,
-        mic_rect,
+        continuous_off_rect,
         quick_fix_rect,
         card_scale,
         card_rect,
@@ -889,7 +1044,8 @@ impl RealOverlayWindow {
         let t = &self.target;
         let t_all = now.saturating_duration_since(anim.started).as_secs_f32();
         let pulse = 0.5 + 0.5 * (t_all * 3.1).sin();
-        let ann_p = stroke_progress(now.saturating_duration_since(anim.ann_at).as_secs_f32());
+        let elapsed = now.saturating_duration_since(anim.ann_at).as_secs_f32();
+        let ann_p = stroke_progress(elapsed);
 
         unsafe {
             t.BindDC(
@@ -908,8 +1064,29 @@ impl RealOverlayWindow {
             let brush = t.CreateSolidColorBrush(&rgba(124, 92, 255, 1.0), None)?;
 
             // 1. Progressive stroke-by-stroke annotations & luminous comet trail
-            for ann in &model.annotations {
+            for (ann, &k) in model.annotations.iter().zip(&layout.annotation_scales) {
                 match ann {
+                    AnnotationSpec::Ellipse { rect, color, .. } => {
+                        let points = ink_path(*rect, k, elapsed);
+                        let Ok(path) = self.factory.CreatePathGeometry() else { continue };
+                        let Ok(sink) = path.Open() else { continue };
+                        sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddLines(&points[1..]);
+                        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        if sink.Close().is_err() {
+                            continue;
+                        }
+                        // A dark keyline and fine light rim work on both paper and dark mode.
+                        // Deliberately leave the interior transparent with no hook hit zones.
+                        for (width, ink) in [
+                            (5.4, rgba(18, 24, 39, 0.76)),
+                            (3.9, rgba(255, 255, 255, 0.95)),
+                            (2.6, ink_color(color)),
+                        ] {
+                            brush.SetColor(&ink);
+                            t.DrawGeometry(&path, &brush, width * k, &self.stroke);
+                        }
+                    }
                     AnnotationSpec::Trail { points, .. } if points.len() >= 2 => {
                         let total = points.len().saturating_sub(1).max(1) as f32;
                         for (idx, win) in points.windows(2).enumerate() {
@@ -1071,7 +1248,6 @@ impl RealOverlayWindow {
                         self.draw_text(&number.to_string(), nr, 14.0 * k, rgba(255, 255, 255, 1.0), true, true);
                     }
                     AnnotationSpec::VirtualCursor { x, y, label, clicking, .. } => {
-                        let k = layout.ball_scale;
                         let cx = *x as f32;
                         let cy = *y as f32;
                         // Outer cyan target halo (pulsing on click)
@@ -1195,6 +1371,7 @@ impl RealOverlayWindow {
                 );
                 // Restrained cyan-blue status hairline border
                 let border_col = match model.ball.state.as_str() {
+                    "followup" => rgba(52, 211, 153, 0.80),
                     "listening" | "continuous" => rgba(34, 211, 238, 0.78),
                     "processing" => rgba(56, 189, 248, 0.72),
                     "executing" => rgba(56, 189, 248, 0.85),
@@ -1218,14 +1395,12 @@ impl RealOverlayWindow {
                     None,
                 );
 
-                // Luminous breathing Skydive orb (centered in compact mode, left-aligned in pill mode)
-                let orb_cx = if layout.ball_compact {
-                    (br.left + br.right) as f32 * 0.5
-                } else {
-                    (br.left as f32) + 24.0 * k
-                };
+                let orb = layout.orb_rect.unwrap_or(br);
+                let reversed = orb.left > br.left;
+                let orb_cx = (orb.left + orb.right) as f32 * 0.5;
                 let orb_cy = (br.top + br.bottom) as f32 * 0.5;
                 let (orb_core, orb_halo) = match model.ball.state.as_str() {
+                    "followup" => (rgba(52, 211, 153, 1.0), rgba(52, 211, 153, 0.22 + 0.12 * pulse)),
                     "listening" | "continuous" => (rgba(34, 211, 238, 1.0), rgba(34, 211, 238, 0.28 + 0.18 * pulse)),
                     "processing" => (rgba(56, 189, 248, 1.0), rgba(56, 189, 248, 0.28 + 0.16 * pulse)),
                     "executing" => (rgba(14, 165, 233, 1.0), rgba(56, 189, 248, 0.34 + 0.18 * pulse)),
@@ -1261,7 +1436,7 @@ impl RealOverlayWindow {
                 );
 
                 if !layout.ball_compact {
-                    let mut text_left = br.left + (44.0 * k) as i32;
+                    let mut text_left = br.left + (if reversed { 14.0 } else { 44.0 } * k) as i32;
                     if matches!(model.ball.state.as_str(), "processing" | "executing") {
                         for (idx, a) in thinking_dots(t_all).into_iter().enumerate() {
                             brush.SetColor(&rgba(56, 189, 248, a));
@@ -1280,33 +1455,39 @@ impl RealOverlayWindow {
                         text_left += (28.0 * k) as i32;
                     }
 
-                    let label_text = ball_display_text(&model.ball);
-                    let (shown, dot_a) = typewriter_progress(
-                        label_text.chars().count(),
-                        anim.ball_text_base,
-                        now.saturating_duration_since(anim.ball_text_at).as_secs_f32(),
-                    );
                     let right_bound = layout
                         .quick_fix_rect
+                        .or(layout.continuous_off_rect)
                         .or(layout.stop_rect)
                         .map(|s| s.left - (8.0 * k) as i32)
-                        .unwrap_or(br.right - (14.0 * k) as i32);
+                        .unwrap_or(if reversed { orb.left } else { br.right - (14.0 * k) as i32 });
                     let tr = RectPx {
                         left: text_left,
                         top: br.top + (4.0 * k) as i32,
                         right: right_bound,
                         bottom: br.bottom - (4.0 * k) as i32,
                     };
-                    self.draw_writing_text(
-                        &label_text,
-                        tr,
-                        14.0 * k,
-                        rgba(241, 245, 255, 0.98),
-                        rgba(56, 189, 248, 1.0),
-                        shown,
-                        dot_a,
-                        true,
-                    );
+                    // Show status on the very first frame. Only the reply body types in.
+                    let size = if (tr.width() as f32) < 170.0 * k { 12.0 * k } else { 14.0 * k };
+                    let caption = single_line(&ball_display_text(&model.ball), tr.width(), size);
+                    let followup = model.ball.state == "followup";
+                    let color = if followup { rgba(187, 247, 222, 1.0) } else { rgba(241, 245, 255, 0.98) };
+                    self.draw_text(&caption, tr, size, color, followup, true);
+                    if let Some(off) = layout.continuous_off_rect {
+                        brush.SetColor(&rgba(13, 104, 94, 0.90));
+                        t.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: off.left as f32, top: off.top as f32,
+                                    right: off.right as f32, bottom: off.bottom as f32,
+                                },
+                                radiusX: 12.0 * k,
+                                radiusY: 12.0 * k,
+                            },
+                            &brush,
+                        );
+                        self.draw_text("常听中 ×", off, 12.5 * k, rgba(207, 255, 243, 1.0), true, true);
+                    }
 
                     // Optional quick-fix button inside top pill (e.g. "授权当前窗口")
                     if let (Some(qr), Some(qlbl)) = (layout.quick_fix_rect, &model.ball.action_btn_label) {
@@ -1546,8 +1727,44 @@ impl Drop for RealOverlayWindow {
     }
 }
 
+// Resolve drag motion on the render thread, never inside the low-level hook.
+// The cursor stays in physical desktop pixels. Only the grab offset scales.
+fn layout_frame(
+    model: &mut OverlayModel,
+    displays: &[Display],
+    motion: Option<BallMotion>,
+) -> (Option<ComputedLayout>, Option<OverlayPosition>) {
+    let Some(m) = motion.filter(|_| model.ball.visible && !displays.is_empty()) else {
+        return (compute_layout(model, displays), None);
+    };
+    let (x, y) = m.pointer;
+    let d = displays[display_for_point(displays, x, y)];
+    let work = d.work;
+    let scale = (if model.ball.compact_idle && !model.ball.continuous_mic
+        && model.ball.state == "idle" { 44.0 } else { 48.0 }) * d.scale_factor()
+        / m.diameter.max(1) as f32;
+    let mut cx = x - (m.offset.0 as f32 * scale).round() as i32;
+    if let Some(width) = m.strip_width {
+        // A caption drag anchors the bar, not its left end. When the orb
+        // changes sides at the middle of the monitor, the grip stays put.
+        let shift = ((width - m.diameter) as f32 * scale * 0.5).round() as i32;
+        cx += if cx > work.center().0 { shift } else { -shift };
+    }
+    let old = model.ball.position.replace(OverlayPosition {
+        x: cx.clamp(work.left, work.right - 1),
+        y: (y - (m.offset.1 as f32 * scale).round() as i32).clamp(work.top, work.bottom - 1),
+    });
+    let layout = compute_layout(model, displays);
+    let drop = layout.as_ref().and_then(|l| l.orb_rect).filter(|_| m.released).map(|orb| {
+        let (x, y) = orb.center();
+        OverlayPosition { x, y }
+    });
+    model.ball.position = drop.or(old);
+    (layout, drop)
+}
+
 enum OverlayCmd {
-    Render(OverlayModel),
+    Render,
     Quit,
 }
 
@@ -1560,7 +1777,7 @@ pub struct OverlayController {
 }
 
 impl OverlayController {
-    pub fn start(sim_mode: bool, zones: HitZones) -> Self {
+    pub fn start(sim_mode: bool, zones: HitZones, events: Arc<dyn Fn(HostEvent) + Send + Sync>) -> Self {
         let model = Arc::new(Mutex::new(OverlayModel::default()));
         if sim_mode {
             return Self {
@@ -1573,16 +1790,22 @@ impl OverlayController {
         }
         let (tx, rx) = channel::<OverlayCmd>();
         let z = zones.clone();
+        let shared = model.clone();
+        let (notify, releases) = channel::<HostEvent>();
+        std::thread::spawn(move || {
+            for event in releases { events(event); }
+        });
         let handle = std::thread::spawn(move || {
             let mut win = RealOverlayWindow::new().ok();
             let mut current = OverlayModel::default();
             let mut anim = AnimState::default();
             let mut displays = list_displays();
             let mut last_disp_poll = Instant::now();
+            let mut dragging = false;
 
             loop {
                 let now = Instant::now();
-                let wait = if anim.needs_fast_tick(&current, now) {
+                let wait = if dragging || anim.needs_fast_tick(&current, now) {
                     Duration::from_millis(16) // 60 FPS during active Skydive typing/stroke animation
                 } else if current.ball.visible {
                     Duration::from_millis(45) // gentle orb breathing when idle
@@ -1593,22 +1816,14 @@ impl OverlayController {
                 let mut dirty = false;
                 match rx.recv_timeout(wait) {
                     Ok(OverlayCmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
-                    Ok(OverlayCmd::Render(m)) => {
-                        current = m;
-                        let lbl = ball_display_text(&current.ball);
-                        anim.sync_from_model(&current, &lbl, Instant::now());
+                    Ok(OverlayCmd::Render) => {
                         dirty = true;
-                        // Drain any coalesced updates
+                        // Sample the newest model, including locally committed drops.
                         while let Ok(cmd) = rx.try_recv() {
-                            match cmd {
-                                OverlayCmd::Quit => return,
-                                OverlayCmd::Render(m2) => {
-                                    current = m2;
-                                    let lbl2 = ball_display_text(&current.ball);
-                                    anim.sync_from_model(&current, &lbl2, Instant::now());
-                                }
-                            }
+                            if matches!(cmd, OverlayCmd::Quit) { return; }
                         }
+                        current = shared.lock().unwrap().clone();
+                        anim.sync_from_model(&current, Instant::now());
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         let mut msg = MSG::default();
@@ -1629,7 +1844,14 @@ impl OverlayController {
                         }
                         last_disp_poll = Instant::now();
                     }
-                    if let Some(layout) = compute_layout(&current, &displays) {
+                    let motion = z.motion_frame();
+                    dragging = current.ball.visible && motion.is_some_and(|m| !m.released);
+                    let (layout, dropped) = layout_frame(&mut current, &displays, motion);
+                    if let Some(pos) = dropped {
+                        shared.lock().unwrap().ball.position = Some(pos);
+                        let _ = notify.send(HostEvent::BallPosition { x: pos.x, y: pos.y });
+                    }
+                    if let Some(layout) = layout {
                         z.set_all(layout.hit_zones.clone());
                         if let Some(w) = win.as_mut() {
                             let _ = w.render(&current, &layout, &anim, Instant::now());
@@ -1668,7 +1890,7 @@ impl OverlayController {
                     .unwrap_or_default(),
             );
         } else if let Some(tx) = &self.tx {
-            let _ = tx.send(OverlayCmd::Render(snapshot));
+            let _ = tx.send(OverlayCmd::Render);
         }
         layout
     }
@@ -1716,6 +1938,265 @@ mod tests {
     }
 
     #[test]
+    fn dragging_the_orb_across_displays_keeps_the_grab_offset_and_only_saves_on_release() {
+        use crate::input_hook::{GuardCore, GuardEv, MouseEv};
+        use crate::keys::Combo;
+        let displays = [mk_disp(0, 0, 1920, 1080, 100, true), mk_disp(-2560, -300, 2560, 1440, 200, false)];
+        let mut model = OverlayModel {
+            ball: BallState { visible: true, compact_idle: true, state: "idle".into(), ..Default::default() },
+            ..Default::default()
+        };
+        let zones = HitZones::default();
+        let mut core = GuardCore::new(Combo::parse("Ctrl+Alt+Esc").unwrap(), None, Arc::default(), zones.clone());
+        let layout = compute_layout(&model, &displays).unwrap();
+        let (x, y) = layout.orb_rect.unwrap().center();
+        zones.set_all(layout.hit_zones);
+        let now = Instant::now();
+        let down = MouseEv::Button(0, true);
+        let up = MouseEv::Button(0, false);
+        let (ev, v) = core.mouse(down, (x + 4, y), false, now);
+        assert!(v.hide && ev.is_none() && v.warp.is_none());
+        for i in 1..=1000 {
+            let (ev, v) = core.mouse(MouseEv::Move(-2, 0), (x - 2 * i, 250), false, now);
+            assert!(ev.is_none() && !v.hide && v.warp.is_none());
+        }
+        let (live, drop) = layout_frame(&mut model, &displays, zones.motion_frame());
+        let live = live.unwrap();
+        assert_eq!(live.ball_scale, 2.0);
+        assert_eq!(live.orb_rect.unwrap().center(), (x - 2000 - 8, 250));
+        assert_eq!(drop, None);
+        assert_eq!(model.ball.position, None);
+        zones.set_all(live.hit_zones);
+        let (ev, v) = core.mouse(up, (-1080, 266), false, now);
+        assert!(ev.is_none() && v.hide && v.warp.is_none());
+        let (_, drop) = layout_frame(&mut model, &displays, zones.motion_frame());
+        let pos = OverlayPosition { x: -1088, y: 266 };
+        assert_eq!(drop, Some(pos));
+        assert_eq!(model.ball.position, Some(pos));
+        assert_eq!(zones.motion_frame(), None);
+        let mut saved = compute_layout(&model, &displays).unwrap();
+        assert_eq!(saved.orb_rect.unwrap().center(), (pos.x, pos.y));
+        zones.set_all(std::mem::take(&mut saved.hit_zones));
+        assert!(core.mouse(down, (pos.x, pos.y), false, now).1.hide);
+        let (ev, v) = core.mouse(up, (pos.x + 2, pos.y), false, now);
+        assert!(v.hide);
+        assert_eq!(ev, Some(GuardEv::Hit(HitAction::OpenInputBar)));
+        assert!(zones.motion_frame().is_none());
+        assert_eq!(compute_layout(&model, &displays[..1]).unwrap().ball_rect, layout.ball_rect);
+    }
+
+    #[test]
+    fn dragging_caption_across_center_keeps_pointer_inside_and_reports_physical_orb_position() {
+        let displays = [mk_disp(0, 0, 1920, 1080, 100, true)];
+        let mut m = OverlayModel {
+            ball: BallState {
+                visible: true, state: "continuous".into(), action_label: "常听中".into(),
+                continuous_mic: true, show_stop: true, ..Default::default()
+            },
+            ..Default::default()
+        };
+        let before = compute_layout(&m, &displays).unwrap().ball_rect.unwrap();
+        let motion = BallMotion {
+            pointer: (1460, 420), offset: (-36, 0), diameter: 48,
+            strip_width: Some(before.width()), released: true,
+        };
+        let (after, position) = layout_frame(&mut m, &displays, Some(motion));
+        let layout = after.unwrap();
+        let bar = layout.ball_rect.unwrap();
+        let (x, y) = layout.orb_rect.unwrap().center();
+        assert!(bar.contains(1460, 420) && (bar.center().0 - 1496).abs() <= 1);
+        assert_eq!(position, Some(OverlayPosition { x, y }));
+        assert_eq!(compute_layout(&m, &displays).unwrap().ball_rect, Some(bar));
+        let encoded = serde_json::to_value(HostEvent::BallPosition { x, y }).unwrap();
+        assert_eq!(encoded, serde_json::json!({"event":"ball_position","x":x,"y":y}));
+        let cmd = serde_json::json!({"type":"overlay_ball","visible":true,"position":position});
+        match serde_json::from_value::<crate::protocol::Command>(cmd).unwrap() {
+            crate::protocol::Command::OverlayBall { position: saved, .. } => assert_eq!(saved, position),
+            _ => panic!("unexpected overlay command"),
+        }
+    }
+
+    #[test]
+    fn status_drag_clamps_to_all_edges_and_maintains_separate_stop_and_mic_targets() {
+        use crate::input_hook::{GuardCore, GuardEv, MouseEv};
+        use crate::keys::Combo;
+        for (scale, width) in [(100, 1920), (125, 1680), (150, 1920), (200, 640)] {
+            let d = mk_disp(-(width as i32), -360, width, 1200, scale, true);
+            for x in [d.x, -1] {
+                for y in [d.y, d.work.bottom - 1] {
+                    let mut model = OverlayModel {
+                        ball: BallState {
+                            visible: true, state: "executing".into(), continuous_mic: true, show_stop: true,
+                            action_label: "处理任务中".into(), position: Some(OverlayPosition { x, y }),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let l = compute_layout(&model, &[d]).unwrap();
+                    let br = l.ball_rect.unwrap();
+                    assert!(br.left >= d.work.left && br.right <= d.work.right);
+                    assert!(br.top >= d.work.top && br.bottom <= d.work.bottom);
+                    let orb = l.orb_rect.unwrap();
+                    assert_eq!(orb.left == br.left, x == d.x);
+                    let zones = HitZones::default();
+                    zones.set_all(l.hit_zones);
+                    let mut core = GuardCore::new(Combo::parse("Ctrl+Alt+Esc").unwrap(), None, Arc::default(), zones.clone());
+                    let now = Instant::now();
+                    let down = MouseEv::Button(0, true);
+                    let up = MouseEv::Button(0, false);
+                    let a = (if x == d.x { orb.right + 12 } else { br.left + 30 }, br.center().1);
+                    assert_eq!(zones.at(a.0, a.1), Some(HitAction::BallGrip));
+                    let (ev, v) = core.mouse(down, a, false, now);
+                    assert!(ev.is_none() && v.hide);
+                    let (ev, v) = core.mouse(up, l.stop_rect.unwrap().center(), false, now);
+                    assert!(ev.is_none() && v.hide);
+                    assert!(layout_frame(&mut model, &[d], zones.motion_frame()).1.is_some());
+                    for (r, action) in [
+                        (l.continuous_off_rect.unwrap(), HitAction::ContinuousOff),
+                        (l.stop_rect.unwrap(), HitAction::Stop)
+                    ] {
+                        let (ev, v) = core.mouse(down, r.center(), false, now);
+                        assert!(v.hide);
+                        assert_eq!(ev, Some(GuardEv::Hit(action)));
+                        assert!(core.mouse(up, r.center(), false, now).1.hide);
+                        assert!(zones.motion_frame().is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ink_animation_clears_the_text_even_on_wide_lines() {
+        for k in [1.0, 1.25, 1.5, 2.0] {
+            for (w, h) in [(1, 1), (27, 34), (132, 25), (1650, 18), (510, 310)] {
+                let r = RectPx { left: -1800, top: -350, right: -1800 + w, bottom: -350 + h };
+                let path = ink_path(r, k, INK_ANIM_SEC);
+                assert!(ink_path(r, k, 0.1).len() < path.len());
+                assert_eq!(path, ink_path(r, k, 5.0));
+                for segment in path.windows(2) {
+                    for step in 0..=8 {
+                        let t = step as f32 / 8.0;
+                        let x = segment[0].X + (segment[1].X - segment[0].X) * t;
+                        let y = segment[0].Y + (segment[1].Y - segment[0].Y) * t;
+                        let dx = (r.left as f32 - x).max(x - r.right as f32);
+                        let dy = (r.top as f32 - y).max(y - r.bottom as f32);
+                        let clearance = dx.max(dy) / k;
+                        assert!((2.7..=INK_PAD - 2.7).contains(&clearance),
+                            "{r:?} scale {k} clearance {clearance}");
+                    }
+                }
+            }
+        }
+        let color = ink_color("#23BC5F");
+        assert_eq!((color.r, color.g, color.b), (35.0/255.0, 188.0/255.0, 95.0/255.0));
+    }
+
+    #[test]
+    fn ink_is_click_through_on_the_target_monitor_and_restarts_only_for_new_targets() {
+        let displays = [mk_disp(0, 0, 1920, 1080, 100, true), mk_disp(-2560, -200, 2560, 1440, 200, false)];
+        let rect = RectPx { left: -1450, top: -170, right: -1270, bottom: -114 };
+        let mut model = OverlayModel {
+            annotations: vec![
+                AnnotationSpec::Ellipse { id: "paper".into(), rect, color: String::new() },
+                AnnotationSpec::VirtualCursor { id: "tip".into(), x: -1250, y: -90, label: String::new(), clicking: false },
+            ],
+            ..Default::default()
+        };
+        let layout = compute_layout(&model, &displays).unwrap();
+        assert_eq!(layout.annotation_scales, [2.0, 2.0]);
+        assert_eq!(layout.bounds.left, rect.left - 28);
+        assert!(layout.hit_zones.is_empty());
+        model.ball = BallState { visible: true, display_index: 1, show_stop: true, ..Default::default() };
+        let layout = compute_layout(&model, &displays).unwrap();
+        let br = layout.ball_rect.unwrap();
+        assert!(br.right < rect.left || br.left > rect.right || br.top > rect.bottom);
+        let mut anim = AnimState::default();
+        let now = Instant::now();
+        anim.sync_from_model(&model, now);
+        if let AnnotationSpec::VirtualCursor { x, .. } = &mut model.annotations[1] { *x += 1 }
+        let later = now + Duration::from_secs(1);
+        anim.sync_from_model(&model, later);
+        assert_eq!(anim.ann_at, now);
+        if let AnnotationSpec::Ellipse { rect, .. } = &mut model.annotations[0] { rect.left += 1 }
+        anim.sync_from_model(&model, later);
+        assert_eq!(anim.ann_at, later);
+    }
+
+    #[test]
+    fn orb_keeps_focus_during_work_and_can_never_open_the_mic() {
+        let displays = [mk_disp(0, 0, 1920, 1080, 100, true)];
+        for state in ["idle", "stopped", "continuous", "followup", "listening", "processing", "executing"] {
+            for continuous_mic in [false, true] {
+                let model = OverlayModel {
+                    ball: BallState {
+                        visible: true, state: state.into(), show_stop: true, continuous_mic,
+                        action_label: "操作状态".into(), ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let layout = compute_layout(&model, &displays).unwrap();
+                let zones = HitZones::default();
+                zones.set_all(layout.hit_zones.clone());
+                let rect = layout.ball_rect.unwrap();
+                let expected = match state {
+                    "processing" | "executing" | "listening" => HitAction::Inactive,
+                    _ => HitAction::OpenInputBar,
+                };
+                assert_eq!(zones.at(rect.left + 24, rect.top + 24), Some(expected));
+                let (x, y) = layout.stop_rect.unwrap().center();
+                assert_eq!(zones.at(x, y), Some(HitAction::Stop));
+                assert_eq!(layout.continuous_off_rect.is_some(), continuous_mic);
+                if let Some(off) = layout.continuous_off_rect {
+                    let (x, y) = off.center();
+                    assert_eq!(zones.at(x, y), Some(HitAction::ContinuousOff));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn followup_caption_stays_visible_without_hiding_mic_or_stop() {
+        let status = "可接着说 · 还可 3 轮";
+        for (scale, width) in [(100, 1920), (125, 1366), (150, 1920), (200, 1280), (200, 640)] {
+            let displays = [mk_disp(-(width as i32), 0, width, 1280, scale, false)];
+            for state in ["idle", "continuous", "followup"] {
+                let model = OverlayModel {
+                    ball: BallState {
+                        visible: true, state: state.into(), show_stop: true, continuous_mic: true,
+                        action_label: status.into(), compact_idle: true, ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let layout = compute_layout(&model, &displays).unwrap();
+                assert!(!layout.ball_compact);
+                let pill = layout.ball_rect.unwrap();
+                let mic = layout.continuous_off_rect.unwrap();
+                let stop = layout.stop_rect.unwrap();
+                assert!(pill.left >= displays[0].x && pill.right <= 0);
+                assert!(mic.right < stop.left && stop.right <= pill.right);
+                let k = layout.ball_scale;
+                let available = mic.left - (8.0 * k) as i32 - pill.left - (44.0 * k) as i32;
+                let size = if (available as f32) < 170.0 * k { 12.0 * k } else { 14.0 * k };
+                assert_eq!(single_line(&ball_display_text(&model.ball), available, size), status);
+            }
+        }
+    }
+
+    #[test]
+    fn status_precedes_long_transcripts_and_followup_drops_previous_words() {
+        let mut ball = BallState {
+            state: "processing".into(), action_label: "处理中".into(),
+            transcript: "刚才的话".repeat(30), ..Default::default()
+        };
+        let caption = single_line(&ball_display_text(&ball), 200, 14.0);
+        assert!(caption.starts_with("处理中 · ") && caption.ends_with('…'));
+        ball.state = "followup".into();
+        ball.action_label = "可接着说".into();
+        assert_eq!(ball_display_text(&ball), "可接着说");
+    }
+
+    #[test]
     fn negative_monitor_and_mixed_dpi_layout_clamps_reply_card_and_stop_button() {
         let displays = vec![
             mk_disp(0, 0, 2560, 1440, 150, true),
@@ -1730,6 +2211,7 @@ mod tests {
                 show_stop: true,
                 continuous_mic: false,
                 display_index: 1,
+                position: None,
                 compact_idle: false,
                 action_btn_id: None,
                 action_btn_label: None,
@@ -1743,6 +2225,7 @@ mod tests {
             }],
             reply_card: Some(ReplyCardState {
                 card_id: "card1".into(),
+                position: None,
                 anchor_rect: RectPx {
                     left: -200,
                     top: 300,

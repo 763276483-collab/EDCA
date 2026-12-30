@@ -222,21 +222,23 @@ class CuratorTests(unittest.TestCase):
     def test_legacy_db_additive_migration_and_deletion(self):
         import sqlite3
         path = Path(self.temp.name) / "legacy.sqlite3"
-        old = DesktopDB(path)
+        # Build the old shape in a separate file. A genuine pre-curator database
+        # does not contain views, triggers or provenance from the current schema.
+        old = DesktopDB(":memory:")
         mid = old.create_memory("personal", "旧记忆", "原话")["memory_id"]
+        columns = [r[1] for r in old.conn.execute("PRAGMA table_info(memories)") if r[1] != "curation_json"]
+        row = old.conn.execute(f"SELECT {','.join(columns)} FROM memories WHERE memory_id=?", (mid,)).fetchone()
         old.close()
         with sqlite3.connect(path) as raw:
-            # Recreate the pre-curator table without requiring SQLite DROP COLUMN.
-            columns = [r[1] for r in raw.execute("PRAGMA table_info(memories)") if r[1] != "curation_json"]
-            raw.execute(f"CREATE TABLE legacy AS SELECT {','.join(columns)} FROM memories")
-            raw.execute("DROP TABLE memories")
-            raw.execute("ALTER TABLE legacy RENAME TO memories")
-            raw.execute("DROP TABLE curation_sources")
+            raw.execute("CREATE TABLE memories AS SELECT " + ",".join("? AS " + c for c in columns), tuple(row))
+            self.assertIsNone(raw.execute("SELECT 1 FROM sqlite_master WHERE name='curation_sources'").fetchone())
         raw.close()
         upgraded = DesktopDB(path)
         try:
             self.assertEqual(upgraded.get_memory(mid)["summary"], "旧记忆")
             self.assertNotIn("curation", upgraded.get_memory(mid))
+            self.assertFalse(upgraded.conn.execute("SELECT 1 FROM edca_stale_fusions").fetchone())
+            self.assertEqual(upgraded.conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
         finally:
             upgraded.close()
         first = self.message("s")
@@ -271,7 +273,12 @@ class CuratorTests(unittest.TestCase):
         h = self.call("prepare", text=TEXT)["handle"]
         self.save(h, self.review(h, result(item())))
         pack = self.app.service().retrieve_k2_pack("松果阅读", ["personal"])
-        self.assertIn("|原文|", pack["records_text"])
+        # The record came from a pasted document without a known speaker.
+        # The delivered body is a curated summary, not a verbatim quotation.
+        self.assertIn("|来源未知|", pack["records_text"])
+        self.assertNotIn("|用户", pack["records_text"])
+        self.assertNotIn("|助手", pack["records_text"])
+        self.assertNotIn("|原文|", pack["records_text"])
         self.assertEqual(pack["total_records_chars"], len(pack["records_text"]))
         h = self.manual()
         r = self.review(h, result(item(memory="松果首版旧方案。", status="历史")))

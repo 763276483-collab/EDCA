@@ -108,6 +108,18 @@ class LocalReleaseTests(unittest.TestCase):
         db.delete_memory(mid)
         self.assertEqual(12, len(self.request(path, **compress)["nodes"]))
 
+    def test_search_with_known_revision_never_returns_stale_or_mixed_nodes(self):
+        db = self.app.main_db
+        mid = db.create_memory("personal", "before", "quote")["memory_id"]
+        path = "/api/memories/graph?space=personal"
+        rev = self.request(path)["stats"]["revision"]
+        query = path + "&known=" + rev + "&q=bef"
+        self.assertEqual(self.request(query), {"revision": rev, "matches": [
+            {"memory_id": mid, "match_score": .92, "match_clues": ["bef"]}]})
+        self.assertIn("nodes", self.request(path + "&q=bef"))
+        db.delete_memory(mid)
+        self.assertEqual(self.request(query)["nodes"], [])
+
     def test_local_request_guards(self):
         self.request("/api/health", status=403, Host="invalid.test")
         self.request("/api/settings", "PATCH", [], status=400)

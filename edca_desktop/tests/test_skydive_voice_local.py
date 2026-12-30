@@ -11,7 +11,9 @@ from unittest.mock import patch
 
 import numpy as np
 
-from core.desktop_assistant.skydive_voice import SkydiveVoiceController
+from core.desktop_assistant.skydive_voice import (
+    SkydiveVoiceController, _PTT_PREVIEW_INTERVAL, _PTT_PREVIEW_LIMIT,
+)
 
 
 def voiced(samples=8000):
@@ -154,6 +156,115 @@ class TestVoiceLocal(unittest.TestCase):
             self.assertEqual(len(self.finals), 1)
             self.assertEqual(self.stops[0][0], "voice_stop")
             self.assertFalse(self.voice.is_current(timing["generation"]))
+
+    def test_ptt_preview_is_display_only_and_slow_display_does_not_delay_release(self):
+        v = self.voice
+        seen = queue.Queue()
+        unblock = threading.Event()
+        self.addCleanup(unblock.set)
+
+        def display(text, generation):
+            seen.put((text, generation))
+            unblock.wait(3)
+
+        v._on_ptt_preview = display
+        self.asr.result = ("停", "")
+        pcm = voiced(_PTT_PREVIEW_INTERVAL * 2)
+        with patch.object(v, "start_stream"):
+            v.on_ptt_press()
+            v.feed_audio_chunk(pcm[:_PTT_PREVIEW_INTERVAL])
+            text, generation = seen.get(timeout=2)
+            self.assertTrue(v.is_current(generation))
+            self.assertEqual(text, "停")
+            self.assertFalse(self.stops or self.finals or self.previews)
+            worker = v._ptt_preview_worker
+            self.asr.result = ("输入停止两个字", "")
+            v.feed_audio_chunk(pcm[_PTT_PREVIEW_INTERVAL:])
+            v.on_ptt_release()
+            self.done.get(timeout=2)
+            self.assertFalse(v.is_current(generation))
+            self.assertEqual([f[0] for f in self.finals], ["输入停止两个字"])
+            np.testing.assert_array_equal(self.asr.pcm[-1], pcm)
+            unblock.set()
+            worker.join(2)
+            self.assertFalse(worker.is_alive() or self.stops or self.previews)
+            self.assertTrue(seen.empty())
+            self.assertEqual(len(self.asr.pcm), 2)
+
+    def test_ptt_slow_decode_coalesces_prefixes_and_skips_duplicates(self):
+        v = self.voice
+        v._on_ptt_preview = lambda *x: self.previews.append(x)
+        self.asr.resume.clear()
+        pcm = voiced(_PTT_PREVIEW_INTERVAL * 4)
+        with patch.object(v, "start_stream"):
+            v.on_ptt_press()
+            a, b, c, d = np.split(pcm, 4)
+            v.feed_audio_chunk(a)
+            self.assertTrue(self.asr.entered.wait(2))
+            worker = v._ptt_preview_worker
+            self.asr.result = ("点击输入框", "")
+            v.feed_audio_chunk(b)
+            v.feed_audio_chunk(c)
+            self.assertIs(worker, v._ptt_preview_worker)
+            self.asr.resume.set()
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual([len(x) for x in self.asr.pcm], [len(a), 3 * len(a)])
+            self.assertEqual(self.previews, [("点击输入框", v._generation)])
+            self.asr.entered.clear()
+            self.asr.resume.clear()
+            v.feed_audio_chunk(d)
+            self.assertTrue(self.asr.entered.wait(2))
+            worker = v._ptt_preview_worker
+            self.asr.resume.set()
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(len(self.previews), 1)
+            self.assertFalse(self.finals or self.stops)
+
+    def test_ptt_release_and_cancel_discard_inflight_and_queued_previews(self):
+        v = self.voice
+        v._on_ptt_preview = lambda *x: self.previews.append(x)
+        part = voiced(_PTT_PREVIEW_INTERVAL)
+        with patch.object(v, "start_stream"):
+            for barrier in (v.on_ptt_release, v.cancel_pending, v.stop_stream):
+                with self.subTest(barrier=barrier.__name__):
+                    v.on_ptt_press()
+                    self.asr.pcm.clear()
+                    self.asr.entered.clear()
+                    self.asr.resume.clear()
+                    self.asr.result = ("停", "")
+                    v.feed_audio_chunk(part)
+                    self.assertTrue(self.asr.entered.wait(2))
+                    worker = v._ptt_preview_worker
+                    v.feed_audio_chunk(part)
+                    self.asr.result = ("复制", "")
+                    barrier()
+                    if barrier != v.on_ptt_release:
+                        v.on_ptt_press()
+                    self.asr.resume.set()
+                    worker.join(2)
+                    self.assertFalse(worker.is_alive() or self.previews or self.stops)
+                    if barrier == v.on_ptt_release:
+                        self.done.get(timeout=2)
+                        self.assertEqual([f[0] for f in self.finals], ["复制"])
+                        self.assertEqual([len(x) for x in self.asr.pcm], [len(part), 2 * len(part)])
+                    else:
+                        self.assertEqual(len(self.asr.pcm), 1)
+                    v.cancel_pending()
+
+    def test_ptt_early_preview_limit_does_not_truncate_final_audio(self):
+        v = self.voice
+        v._on_ptt_preview = lambda *x: self.previews.append(x)
+        pcm = voiced(_PTT_PREVIEW_LIMIT + _PTT_PREVIEW_INTERVAL)
+        with patch.object(v, "start_stream"):
+            v.on_ptt_press()
+            v.feed_audio_chunk(pcm)
+            self.assertIsNone(v._ptt_preview_worker)
+            v.on_ptt_release()
+            self.done.get(timeout=2)
+            self.assertEqual(len(self.asr.pcm), 1)
+            np.testing.assert_array_equal(self.asr.pcm[0], pcm)
 
     def test_silence_dc_impulses_and_steady_noise_are_not_commands(self):
         silence = np.zeros(16000, np.float32)

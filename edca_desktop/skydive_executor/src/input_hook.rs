@@ -8,6 +8,7 @@ use crate::keys::{modifier, Combo, Hold, ALT, CTRL, ESC, MOUSE4, MOUSE5, RIGHT_A
 use crate::pointer_lease::{Lease, Verdict};
 use anyhow::{anyhow, Result};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,8 +43,10 @@ impl Touch {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HitAction {
     Stop,
-    ToggleMic,
+    ContinuousOff,
+    Inactive, // swallow a busy orb click without activating an underlying app
     OpenInputBar,
+    BallGrip, // non-button area of the status strip
     HideBall,
     QuickFix(String),
     CardPin(String),
@@ -82,21 +85,83 @@ impl OwnWindows {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BallMotion {
+    pub pointer: (i32, i32),
+    pub offset: (i32, i32),
+    pub diameter: i32,
+    pub strip_width: Option<i32>,
+    pub released: bool,
+}
+
+#[derive(Clone, Copy)]
+struct BallPress {
+    start: (i32, i32),
+    orb: RectPx,
+    strip: Option<RectPx>,
+    opens_input: bool,
+    dragging: bool,
+}
+
 #[derive(Clone, Default)]
-pub struct HitZones(Arc<Mutex<Vec<(HitAction, RectPx)>>>);
+pub struct HitZones {
+    targets: Arc<Mutex<Vec<(HitAction, RectPx)>>>,
+    motion: Arc<Mutex<VecDeque<BallMotion>>>,
+}
 
 impl HitZones {
     pub fn set_all(&self, zones: Vec<(HitAction, RectPx)>) {
-        *self.0.lock().unwrap() = zones;
+        *self.targets.lock().unwrap() = zones;
     }
 
     pub fn at(&self, x: i32, y: i32) -> Option<HitAction> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(_, r)| r.contains(x, y))
-            .map(|(a, _)| a.clone())
+        self.press_at((x, y)).map(|(hit, _)| hit)
+    }
+
+    fn press_at(&self, start: (i32, i32)) -> Option<(HitAction, Option<BallPress>)> {
+        let zones = self.targets.lock().unwrap();
+        let (hit, target) = zones.iter().find(|(_, r)| r.contains(start.0, start.1))?;
+        let press = match hit {
+            HitAction::OpenInputBar | HitAction::Inactive | HitAction::BallGrip => {
+                let (_, orb) = zones.iter().find(|(a, _)| matches!(a, HitAction::OpenInputBar | HitAction::Inactive))?;
+                Some(BallPress {
+                    start, orb: *orb, strip: (*hit == HitAction::BallGrip).then_some(*target),
+                    opens_input: *hit == HitAction::OpenInputBar, dragging: false,
+                })
+            }
+            _ => None,
+        };
+        Some((hit.clone(), press))
+    }
+
+    // Coalesce mouse reports locally. The renderer samples the latest position
+    // once per frame, while each physical release survives until consumed.
+    fn move_ball(&self, press: BallPress, pointer: (i32, i32), released: bool) {
+        let (x, y) = press.strip.unwrap_or(press.orb).center();
+        let mut q = self.motion.lock().unwrap();
+        if q.back().is_some_and(|p| !p.released) {
+            q.pop_back();
+        }
+        q.push_back(BallMotion {
+            pointer,
+            offset: (press.start.0 - x, press.start.1 - y),
+            diameter: press.orb.height(),
+            strip_width: press.strip.map(RectPx::width),
+            released,
+        });
+    }
+
+    pub fn motion_frame(&self) -> Option<BallMotion> {
+        let mut q = self.motion.lock().unwrap();
+        let m = *q.front()?;
+        if m.released {
+            q.pop_front();
+        }
+        Some(m)
+    }
+
+    fn cancel_drag(&self) {
+        self.motion.lock().unwrap().retain(|m| m.released);
     }
 }
 
@@ -130,6 +195,7 @@ pub struct GuardCore {
     chord: Option<Chord>,
     ours: u8,
     hidden_buttons: u8,
+    ball_press: Option<BallPress>,
     last_cursor: Option<(i32, i32)>,
 }
 
@@ -153,6 +219,7 @@ impl GuardCore {
             chord,
             ours: 0,
             hidden_buttons: 0,
+            ball_press: None,
             last_cursor: None,
         }
     }
@@ -307,6 +374,27 @@ impl GuardCore {
             self.last_cursor = Some(at);
             return (None, Verdict::default());
         }
+        if matches!(m, MouseEv::Move(..) | MouseEv::Button(0, false)) {
+            if let Some(mut press) = self.ball_press.take() {
+                self.last_cursor = Some(at);
+                let threshold = ((press.orb.height() + 5) / 11).max(3) as u32;
+                press.dragging |= at.0.abs_diff(press.start.0).max(at.1.abs_diff(press.start.1)) >= threshold;
+                let released = m == MouseEv::Button(0, false);
+                if press.dragging {
+                    self.zones.move_ball(press, at, released);
+                }
+                if released {
+                    self.hidden_buttons &= !1;
+                    let click = !press.dragging && press.opens_input
+                        && self.zones.at(at.0, at.1) == Some(HitAction::OpenInputBar);
+                    return (click.then_some(GuardEv::Hit(HitAction::OpenInputBar)),
+                        Verdict { hide: true, ..Default::default() });
+                }
+                // Keep passing physical motion to Windows and the existing
+                // takeover guard; the application never saw the button-down.
+                self.ball_press = Some(press);
+            }
+        }
         if let MouseEv::Button(b @ 3.., down) = m {
             let want = if b == 3 { MOUSE4 } else { MOUSE5 };
             if self.talk == Some(want) {
@@ -347,8 +435,13 @@ impl GuardCore {
             MouseEv::Button(b, true) => {
                 let hand = self.lease.home().unwrap_or(at);
                 if b == 0 {
-                    if let Some(hit) = self.zones.at(hand.0, hand.1) {
+                    if let Some((hit, press)) = self.zones.press_at(hand) {
                         self.hidden_buttons |= 1;
+                        self.ball_press = press;
+                        if self.ball_press.is_some() {
+                            self.last_cursor = Some(at);
+                            return (None, Verdict { hide: true, ..Default::default() });
+                        }
                         if matches!(hit, HitAction::Stop) {
                             self.lease.revoke();
                         }
@@ -469,7 +562,7 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
                 let at = (m.pt.x, m.pt.y);
                 // Let normal mouse clicks/drags/scrolls inside our own floating input bar & reply card work natively!
                 let releasing = matches!(mev, MouseEv::Button(_, false));
-                if !injected && !releasing && own_wins.is_point_own(at.0, at.1) {
+                if !injected && !releasing && core.ball_press.is_none() && own_wins.is_point_own(at.0, at.1) {
                     core.last_cursor = Some(at);
                     return false;
                 }
@@ -558,7 +651,9 @@ impl HookGuard {
                 }
             }
             HOOK_STATE.with(|c| {
-                *c.borrow_mut() = None;
+                if let Some((core, ..)) = c.borrow_mut().take() {
+                    core.zones.cancel_drag();
+                }
             });
         });
         let tid = rx

@@ -63,6 +63,14 @@ export interface FusionSourceRef {
 
 export interface FusionMetadata {
   topic: string;
+  auto_eligible?: boolean;
+  state?: "equivalent" | "complementary" | "review";
+  source_groups?: number[];
+  source_weights?: number[];
+  source_claims?: number[];
+  evidence_groups?: number;
+  effective_support?: number;
+  support_floor?: number;
   strategy: "synthesize" | "merge_keep_sources" | "supersede_sources";
   fused_at: string;
   source_ids: string[];
@@ -90,7 +98,61 @@ export const CURATION_STATUS_LABELS: Record<string, string> = {
   user_confirmed: "用户手动确认",
 };
 
+export type ComparisonMember = Pick<MemoryItem, "memory_id" | "speaker" | "source_agent" | "recorded_at" |
+  "effective_at" | "category" | "curation_status" | "kind" | "modality" | "pinned" | "valid_to" |
+  "entities" | "keywords" | "summary" | "verbatim_quote"> & { truncated: boolean };
+export interface ConflictPair {
+  conflict_id: string;
+  version: number;
+  space_id: string;
+  space_name: string;
+  reason: string;
+  members: [ComparisonMember, ComparisonMember];
+  related: boolean;
+  can_select: boolean;
+  can_unlink: boolean;
+  preview_token: string;
+}
+export interface ConflictPage { index: number; total: number; pair: ConflictPair | null }
+export interface ConflictResolution { ok: true; undo: string | null; seconds: number }
+
+export type ReviewView = "known" | "review" | "current";
+
+export interface MemoryReviewInput {
+  space_id: string;
+  date: string;
+  minute?: string;
+  view: ReviewView;
+  q?: string;
+  focus_tags?: string[];
+  changes_only?: boolean;
+  page: number;
+  revision?: string;
+}
+
+export interface MemoryReviewResult {
+  space_id: string;
+  view: ReviewView;
+  through: string;
+  now: string;
+  local_mirror: boolean;
+  total: number;
+  page: number;
+  page_size: number;
+  revision: string;
+  counts: Record<ReviewView | "later" | "replaced", number>;
+  items: Array<{
+    memory_id: string; category: string; speaker: string; modality: string;
+    summary: string; labels: string[]; recorded_at: string; effective_at: string;
+    shortened: boolean; disputed: boolean; pending: boolean;
+    difference: "later" | "replaced" | "";
+  }>;
+}
+
 export interface MemoryItem {
+  revision?: string;
+  detail_deferred?: boolean;
+  has_unresolved_conflict?: boolean;
   curation?: Pick<Candidate, "topic" | "kind" | "status" | "use_when" | "tags" | "effective_at" | "action" | "evidence">;
   fusion?: FusionMetadata | null;
   is_fused?: boolean;
@@ -219,7 +281,45 @@ export interface GraphEdge {
   shared_terms: string[];
 }
 
+export interface FusionAssessment {
+  state: "equivalent" | "complementary" | "review" | "blocked";
+  allowed: boolean;
+  can_supersede: boolean;
+  auto_eligible?: boolean;
+  reason: string;
+  reason_code: string;
+  labels: string[];
+  source_count: number;
+  source_weights: number[];
+  source_groups: number[];
+  source_claims: number[];
+  evidence_groups: number;
+  claim_count: number;
+  effective_support: number;
+  support_floor?: number;
+  shared_terms: string[];
+  proposed_summary: string;
+}
+
+export interface FusionPreview {
+  assessment: FusionAssessment;
+  preview_token: string;
+  topic: string;
+  sources: Pick<FusionSourceRef, "memory_id" | "summary" | "source_agent" | "recorded_at">[];
+}
+
+export interface FusionSubmission {
+  source_ids: string[];
+  space_id: string;
+  preview_token: string;
+  topic: string;
+  summary: string;
+  strategy: "merge_keep_sources" | "supersede_sources";
+  pinned: boolean;
+}
+
 export interface FusionSuggestion {
+  assessment?: FusionAssessment;
   id: string;
   topic: string;
   space_id: string;
@@ -229,12 +329,19 @@ export interface FusionSuggestion {
   proposed_summary: string;
 }
 
+export interface GraphMatch {
+  memory_id: string;
+  match_score: number;
+  match_clues: string[];
+}
+
 export interface MemoryGraphPayload {
   nodes: MemoryItem[];
   edges: GraphEdge[];
   suggestions: FusionSuggestion[];
   spaces: Array<{ space_id: string; name: string; kind: string; description?: string; excluded: number }>;
   stats: {
+    revision?: string;
     memory_count: number;
     fused_count: number;
     edge_count: number;
@@ -459,6 +566,50 @@ async function req<T>(method: string, path: string, body?: unknown, signal?: Abo
 }
 
 export type StudyTurn = {state: "running" | "complete" | "failed" | "cancelled"; text: string; error: string};
+export type SkydiveMode = "default" | "ptt" | "text";
+export interface SkydiveLive {
+  active: boolean;
+  session_id?: string;
+  session_mode?: SkydiveMode;
+  bar_visible?: boolean;
+  busy?: boolean;
+  mic_enabled?: boolean;
+  continuous_voice?: boolean;
+  stream_active?: boolean;
+  decoding?: boolean;
+  mic_issue?: boolean;
+  hotkey_conflict?: boolean;
+  wake_pending?: boolean;
+  followup_remaining?: number;
+  screen_context?: boolean;
+  manual_screen_pause?: boolean;
+  screen_context_state?: string;
+  sent?: number;
+  reused?: number;
+  pending?: boolean;
+  choices?: number;
+  voice_filter?: { ignored: number; local: number; model_requests: number };
+  events?: Array<{
+    kind: string; source: string; result: string; total_ms: number | null;
+    asr_ms: number | null; first_ms: number | null;
+  }>;
+}
+export interface CommandPreview {
+  ok: true;
+  preview_only: true;
+  kind: string;
+  title: string;
+  detail: string;
+  needs_wake: boolean;
+  blocked: boolean;
+  confirmation: boolean;
+}
+export interface OverlayTextStyle {
+  font_size: number;
+  text_color: string;
+  bold: boolean;
+}
+
 export const edcaApi = {
   studyAgents: () => req<{agents: {agent_type: string; display_name: string}[]}>("GET", "/api/study/agents"),
   studyModels: (agent: string) => req<GroupModelsResponse>("GET", "/api/study/models?agent_type=" + encodeURIComponent(agent)),
@@ -470,14 +621,28 @@ export const edcaApi = {
     if (params.q) qs.set("q", params.q);
     return req<MemoryGraphPayload>("GET", `/api/memories/graph?${qs.toString()}`, undefined, signal);
   },
-  fuseMemories: (payload: {
-    source_ids: string[];
-    summary?: string;
-    topic?: string;
-    space_id?: string;
-    strategy?: "merge_keep_sources" | "supersede_sources";
-    pinned?: boolean;
-  }) => req<{ memory: MemoryItem }>("POST", "/api/memories/fuse", payload),
+  refreshMemoryGraph: (params: { space: string; q: string }, known: string, signal: AbortSignal) => {
+    const qs = new URLSearchParams({ ...params, view: "stars" });
+    if (known) qs.set("known", known);
+    return req<MemoryGraphPayload | { revision: string; matches: GraphMatch[] }>(
+      "GET", `/api/memories/graph?${qs}`, undefined, signal);
+  },
+  memoryDetail: (id: string, signal: AbortSignal) =>
+    req<{ memories: MemoryItem[] }>("POST", "/api/memories/batch", { ids: [id] }, signal),
+  compareConflict: (space_id: string, memory_id: string, index: number, signal: AbortSignal) =>
+    req<ConflictPage>("POST", "/api/local/conflict-review", { space_id, memory_id, index }, signal),
+  decideConflict: (pair: ConflictPair, winner?: string) =>
+    req<ConflictResolution>("POST", "/api/local/conflict-review", {
+      conflict_id: pair.conflict_id, version: pair.version, preview_token: pair.preview_token,
+      action: winner ? "select" : "unlink", winner_memory_id: winner,
+    }),
+  undoConflict: (undo: string) => req<{ ok: true }>("POST", "/api/local/conflict-review", { undo }),
+  reviewMemories: (payload: MemoryReviewInput, signal?: AbortSignal) =>
+    req<MemoryReviewResult>("POST", "/api/local/memory-review", payload, signal),
+  previewFusion: (payload: { source_ids: string[]; space_id?: string }, signal?: AbortSignal) =>
+    req<FusionPreview>("POST", "/api/memories/fuse/preview", payload, signal),
+  fuseMemories: (payload: FusionSubmission) =>
+    req<{ memory: MemoryItem }>("POST", "/api/memories/fuse", payload),
   prepare: (payload: { space_id: string; session_ids: string[]; text: string; existing_ids: string[] }) =>
     req<CuratorBatch>("POST", "/api/curation/prepare", payload),
   getPrompt: (handle: string) => req<{ prompt: string }>("POST", "/api/curation/prompt", { handle }),
@@ -533,10 +698,10 @@ export const edcaApi = {
       curation_status?: string;
     }
   ) => req<{ memory: MemoryItem }>("PATCH", `/api/memories/${memory_id}/metadata`, patch),
-  reviseMemory: (memory_id: string, summary: string) =>
-    req<{ memory: MemoryItem }>("POST", `/api/memories/${memory_id}/revise`, { summary, verbatim_quote: summary }),
-  pinMemory: (memory_id: string, pinned: boolean, confirm = false) =>
-    req<{ memory: MemoryItem }>("POST", `/api/memories/${memory_id}/pin`, { pinned, confirm }),
+  reviseMemory: (memory_id: string, summary: string, expected_revision?: string) =>
+    req<{ memory: MemoryItem }>("POST", `/api/memories/${memory_id}/revise`, { summary, verbatim_quote: summary, expected_revision }),
+  pinMemory: (memory_id: string, pinned: boolean | undefined, confirm = false, expected_revision?: string) =>
+    req<{ memory: MemoryItem }>("POST", `/api/memories/${memory_id}/pin`, { pinned, confirm, expected_revision }),
   deleteMemory: (memory_id: string, mode: "memory_only" | "memory_and_source") =>
     req<any>("DELETE", `/api/memories/${memory_id}?mode=${mode}`, { mode }),
   listRecurationJobs: () => req<{ jobs: RecurationJob[] }>("GET", "/api/recuration/jobs"),
@@ -688,12 +853,22 @@ export const edcaApi = {
   patchSettings: (patch: Record<string, unknown>) => req<any>("PATCH", "/api/settings", patch),
   showDesktopAssistant: () => req<{ok: boolean}>("POST", "/api/desktop-assistant/show", {}),
   getDesktopAssistantStatus: () => req<{
+    live?: SkydiveLive;
     enabled: boolean;
     remote_enabled: boolean;
     engine?: "legacy_note" | "skydive_voice";
     ptt_hotkey?: string;
+    wake_word?: string;
+    followup?: boolean;
+    ball_position?: { x: number; y: number } | null;
+    card_position?: { x: number; y: number } | null;
+    card_style?: OverlayTextStyle;
+    bar_style?: OverlayTextStyle;
     continuous_voice?: boolean;
     external_vision?: boolean;
+    screen_on_request?: boolean;
+    screen_context?: boolean;
+    foreground_control?: boolean;
     continuous_watch?: boolean;
     allowed_apps?: string[];
     bar_layout?: { x: number; y: number; width: number } | null;
@@ -723,11 +898,24 @@ export const edcaApi = {
     };
     skydive?: {
       active: boolean;
+      session_id?: string;
+      session_mode?: SkydiveMode;
+      stop_hotkey?: string;
       executor_running: boolean;
       executor_binary_available?: boolean;
       hotkey_conflict?: boolean;
       allowed_apps?: string[];
+      screen_on_request?: boolean;
+      screen_context?: boolean;
+      manual_screen_pause?: boolean;
+      screen_context_state?: string;
+      screen_context_stats?: { sent?: number; reused?: number; samples?: number; reason?: string };
+      stopped_reason?: string;
+      foreground_control?: boolean;
+      continuous_watch?: boolean;
       bar_visible?: boolean;
+      card_style?: OverlayTextStyle;
+      bar_style?: OverlayTextStyle;
       last_diagnosis?: {
         error_code: string;
         user_message: string;
@@ -740,6 +928,13 @@ export const edcaApi = {
       } | null;
       mic_enabled?: boolean;
       continuous_voice?: boolean;
+      wake_word?: string;
+      wake_pending?: boolean;
+      followup?: boolean;
+      followup_remaining?: number;
+      followup_chat?: boolean;
+      busy?: boolean;
+      voice_filter?: { ignored: number; local: number; model_requests: number };
       voice?: { stream_active?: boolean; decoding?: boolean; mic_error?: string;
         asr?: { available: boolean; loaded?: boolean; error?: string; reason?: string; model_dir?: string } };
       model?: {
@@ -758,7 +953,14 @@ export const edcaApi = {
         stage_timings_ms: Record<string, number>;
       }>;
     };
-  }>("GET", "/api/desktop-assistant/status"),
+  }>("GET", "/api/desktop-assistant/status?view=panel"),
+  skydiveLive: () => req<SkydiveLive>("GET", "/api/desktop-assistant/skydive/live"),
+  skydiveScreenPause: (paused: boolean, session_id: string) =>
+    req<{ok: boolean; paused: boolean; waiting: boolean}>("POST", "/api/desktop-assistant/skydive/screen-pause", {paused, session_id}),
+  skydiveQuickStart: (mode: Exclude<SkydiveMode, "default">) =>
+    req<{ok: boolean; active: boolean; status: SkydiveLive}>("POST", "/api/desktop-assistant/skydive/quick-start", {mode}),
+  skydivePreviewCommand: (text: string, signal?: AbortSignal) =>
+    req<CommandPreview>("POST", "/api/desktop-assistant/skydive/preview-command", {text}, signal),
   patchDesktopAssistantConfig: (patch: Record<string, unknown>) => req<any>("PATCH", "/api/desktop-assistant/config", patch),
   stopDesktopAssistant: (reason = "ui_stop") => req<any>("POST", "/api/desktop-assistant/stop", { reason }),
   skydiveStatus: () => req<any>("GET", "/api/desktop-assistant/skydive/status"),
@@ -785,9 +987,9 @@ export const edcaApi = {
   }) => req<any>("POST", "/api/desktop-assistant/skydive/model/test", payload || {}),
   skydiveToggle: (enabled: boolean) =>
     req<any>("POST", "/api/desktop-assistant/skydive/toggle", { enabled }),
-  skydivePreviewEffect: (text = "") =>
-    req<any>("POST", "/api/desktop-assistant/skydive/preview-effect", { text }),
-  skydiveInputBar: (opts: { visible?: boolean; focus?: boolean } = {}) =>
+  skydivePreviewEffect: (text = "", require_active = false) =>
+    req<{ok: boolean}>("POST", "/api/desktop-assistant/skydive/preview-effect", { text, require_active }),
+  skydiveInputBar: (opts: { visible?: boolean; focus?: boolean; require_active?: boolean } = {}) =>
     req<any>("POST", "/api/desktop-assistant/skydive/input-bar", opts),
   skydiveAuthorizeApp: (app_name: string) =>
     req<any>("POST", "/api/desktop-assistant/skydive/authorize-app", { app_name }),
@@ -1181,6 +1383,9 @@ export interface DeviceLinkMirrorSync {
   enabled: boolean;
   host_online: boolean | null;
   failover_active: boolean;
+  failover_blocked?: boolean;
+  quarantine_count?: number;
+  last_error_code?: string;
   last_sync_at: string;
   last_host_seen_at: string;
   synced_count: number;

@@ -16,8 +16,6 @@ import weakref
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-import numpy as np
-
 _RELEASE_ROOT = Path(__file__).resolve().parent.parent.parent
 for _sub in ("edca_v08_m1_3", "edca_v08_m1_2", "edca_v08"):
     _p = _RELEASE_ROOT / _sub
@@ -26,9 +24,10 @@ for _sub in ("edca_v08_m1_3", "edca_v08_m1_2", "edca_v08"):
 
 from edca.ingest import detect_kind_and_modality
 from edca.tokenizer import lexical_coverage, tokenize_terms
-from edca_m12.models_adapter import FrozenBGEAdapter, batch_cosine_non_negative
+from edca_m12.models_adapter import FrozenBGEAdapter
 from edca_m12.question_parser import parse_question
-from edca_m12.temporal import iso_lte, parse_iso_dt, resolve_temporal_perspective
+from .memory_clock import iso_lte, parse_iso_dt, safe_parse_dt, resolve_temporal_perspective
+from .memory_lineage import shareable
 from edca_m13.packer import evaluate_common_trigger, pack_candidates_shared_prefix
 
 from .db import (
@@ -39,7 +38,18 @@ from .db import (
     now_iso,
     turn_content_matches,
 )
-from .memory_index import MemoryIndexManager, SpaceMemorySnapshot, normalize_model_key
+from .memory_index import (
+    VECTOR_SUPPORT, MemoryIndexManager, SpaceMemorySnapshot, normalize_model_key,
+    normalize_query, score_scan_vectors, vector_scores,
+)
+from .memory_lexicon import score_visible
+from . import recall_rules as recall
+from .memory_windows import windowed_rows
+from .memory_scope import rerank_scope
+from .memory_retention import reserve_current_answer
+from .memory_value_notice import candidate_value_notice
+from .memory_evidence import fold_allowed
+from . import memory_adaptive
 from .privacy import AGENT_DATA_BOUNDARY_NOTICE, is_curation_exchange, sanitize_for_agent_boundary
 from .semantic import (
     CURATION_STATUS_LABELS,
@@ -66,7 +76,12 @@ def _is_noise_only_lexical_match(
         return False
     if not matched_terms:
         return False
-    return all(t.strip().lower() in _AUTO_INJECT_NOISE_TERMS or t.strip() in _AUTO_INJECT_NOISE_TERMS for t in matched_terms)
+    return all(_noise_term(t) for t in matched_terms)
+
+
+def _noise_term(term):
+    word = term.strip()
+    return word.lower() in _AUTO_INJECT_NOISE_TERMS or word in _AUTO_INJECT_NOISE_TERMS
 
 
 _DURABLE_CUE_RE = re.compile(
@@ -112,6 +127,7 @@ def classify_auto_memory_candidate(text: str, role: str) -> Dict[str, Any]:
 
 _GLOBAL_MODEL_INIT_LOCK = threading.Lock()
 _GLOBAL_BGE_LOAD_LOCK = threading.Lock()
+_GLOBAL_UIE_CACHE_LOCK = threading.Lock()
 _GLOBAL_BGE_CACHE: Dict[str, FrozenBGEAdapter] = {}
 _GLOBAL_UIE_WORKER_CACHE: Dict[Tuple[str, Tuple[str, ...]], Any] = {}
 
@@ -185,10 +201,11 @@ class _UIESingleThreadWorker:
             return (False, "uie_extract_timeout")
 
 
-class SharedBGEHolder:
+class _SharedModelHolder:
+    """Only the latest load may publish. A path comparison cannot distinguish A → B → A."""
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self.adapter: Optional[FrozenBGEAdapter] = None
+        self._request = object()
         self.status: str = "unloaded"
         self.model_dir: str = ""
         self.error: Optional[str] = None
@@ -198,8 +215,10 @@ class SharedBGEHolder:
         with self._lock:
             self._ready_listeners.append(cb)
 
-    def _notify_ready(self) -> None:
+    def _notify_ready(self, request=None) -> None:
         with self._lock:
+            if request is not None and self._request is not request:
+                return
             cbs = list(self._ready_listeners)
         for cb in cbs:
             try:
@@ -207,144 +226,141 @@ class SharedBGEHolder:
             except Exception:
                 pass
 
-    def load_async(self, model_dir: str) -> None:
-        if not model_dir:
-            self.status = "unavailable"
-            self.error = "未配置本地 BGE 模型目录（当前使用纯词面检索模式）"
-            return
-        resolved = str(Path(model_dir).resolve()) if Path(model_dir).exists() else model_dir
-        hit_cache = False
+    def _load_failed(self, request: object, exc: Exception) -> None:
         with self._lock:
-            if resolved in _GLOBAL_BGE_CACHE:
-                self.adapter = _GLOBAL_BGE_CACHE[resolved]
-                self.model_dir = resolved
-                self.status = "ready"
-                self.error = None
-                hit_cache = True
-            elif self.status == "loading" and self.model_dir == resolved:
+            if self._request is request:
+                self.status, self.error = "unavailable", f"本地模型加载失败 ({type(exc).__name__})"
+
+
+class SharedBGEHolder(_SharedModelHolder):
+    def __init__(self) -> None:
+        super().__init__()
+        self.adapter: Optional[FrozenBGEAdapter] = None
+
+    def load_async(self, model_dir: str) -> None:
+        resolved = str(Path(model_dir).resolve()) if model_dir and Path(model_dir).exists() else model_dir
+        request = object()
+        with self._lock:
+            if resolved and VECTOR_SUPPORT and self.status == "loading" and self.model_dir == resolved:
                 return
-            else:
-                self.status = "loading"
-                self.model_dir = resolved
-                self.error = None
-        if hit_cache:
-            self._notify_ready()
+            self._request = request
+            self.model_dir, self.adapter = resolved or "", None
+            if not resolved or not VECTOR_SUPPORT:
+                self.status = "unavailable"
+                self.error = ("未配置本地 BGE 模型目录（当前使用纯词面检索模式）"
+                              if not resolved else "NumPy 不可用，当前使用纯词面检索")
+                return
+            cached = _GLOBAL_BGE_CACHE.get(resolved)
+            self.adapter, self.error = cached, None
+            self.status = "ready" if cached is not None else "loading"
+        if cached is not None:
+            self._notify_ready(request)
             return
 
         def _worker() -> None:
-            from .bge_onnx import load_bundled_bge
-            # Single-flight BGE loading across concurrent holders (avoids transformers lazy-import race
-            # while still letting BGE and UIE-nano initialize in parallel).
-            with _GLOBAL_BGE_LOAD_LOCK:
-                cached = _GLOBAL_BGE_CACHE.get(resolved)
-                if cached is not None:
-                    ad = cached
-                else:
-                    ad = load_bundled_bge(resolved)
-                    if ad is None:
-                        with _GLOBAL_MODEL_INIT_LOCK:
-                            try:
-                                import torch  # type: ignore  # noqa: F401
-                            except Exception:
-                                pass
-                        ad = FrozenBGEAdapter(model_path=resolved, device="cpu", local_files_only=Path(resolved).exists())
-                    if ad.available:
-                        _GLOBAL_BGE_CACHE[resolved] = ad
-            became_ready = False
+            try:
+                from .bge_onnx import load_bundled_bge
+                # Single-flight BGE loading across concurrent holders (avoids transformers lazy-import race
+                # while still letting BGE and UIE-nano initialize in parallel).
+                with _GLOBAL_BGE_LOAD_LOCK:
+                    with self._lock:
+                        if self._request is not request:
+                            return
+                    cached = _GLOBAL_BGE_CACHE.get(resolved)
+                    if cached is not None:
+                        ad = cached
+                    else:
+                        ad = load_bundled_bge(resolved)
+                        if ad is None:
+                            with _GLOBAL_MODEL_INIT_LOCK:
+                                try:
+                                    import torch  # type: ignore  # noqa: F401
+                                except Exception:
+                                    pass
+                            ad = FrozenBGEAdapter(model_path=resolved, device="cpu", local_files_only=Path(resolved).exists())
+                        if ad.available:
+                            _GLOBAL_BGE_CACHE[resolved] = ad
+            except Exception as exc:
+                self._load_failed(request, exc)
+                return
             with self._lock:
-                if ad.available:
-                    self.adapter, self.status, self.error = ad, "ready", None
-                    became_ready = True
-                else:
-                    self.adapter, self.status, self.error = None, "unavailable", ad.unavailable_reason
-            if became_ready:
-                self._notify_ready()
+                if self._request is not request:
+                    return
+                if not ad.available:
+                    self.status, self.error = "unavailable", ad.unavailable_reason
+                    return
+                self.adapter, self.status, self.error = ad, "ready", None
+            self._notify_ready(request)
 
         threading.Thread(target=_worker, daemon=True, name="edca-bge-loader").start()
 
     def info(self) -> Dict[str, Any]:
+        with self._lock:
+            status, path, error, adapter = self.status, self.model_dir, self.error, self.adapter
         return {
-            "status": self.status,
-            "model_dir": self.model_dir,
-            "retrieval_mode": "hybrid_bge_lexical" if self.status == "ready" else "lexical_only",
-            "error": self.error,
-            "metadata": self.adapter.metadata() if self.adapter and self.adapter.available else None,
+            "status": status,
+            "model_dir": path,
+            "retrieval_mode": "hybrid_bge_lexical" if status == "ready" else "lexical_only",
+            "error": error,
+            "metadata": adapter.metadata() if adapter and adapter.available else None,
         }
 
 
-class SharedUIEHolder:
-    """Thread-safe write-time-only PaddleNLP UIE-nano holder with dedicated worker thread & offline task_path."""
+class SharedUIEHolder(_SharedModelHolder):
+    """Write-only UIE-nano holder sharing one worker per model directory and schema."""
 
     def __init__(self, schema: Optional[Sequence[str]] = None) -> None:
-        self._lock = threading.Lock()
+        super().__init__()
         self._worker: Optional[_UIESingleThreadWorker] = None
         self.schema: List[str] = list(schema) if schema is not None else ["人物", "地点", "时间", "金额"]
-        self.status: str = "unloaded"
-        self.model_dir: str = ""
-        self.error: Optional[str] = None
+        self._cache_key = None
         self.write_calls: int = 0
         self.query_calls: int = 0
-        self._ready_listeners: List[Callable[[], None]] = []
-
-    def add_ready_listener(self, cb: Callable[[], None]) -> None:
-        with self._lock:
-            self._ready_listeners.append(cb)
-
-    def _notify_ready(self) -> None:
-        with self._lock:
-            cbs = list(self._ready_listeners)
-        for cb in cbs:
-            try:
-                cb()
-            except Exception:
-                pass
 
     def load_async(self, model_dir: str) -> None:
-        if not model_dir:
-            self.status = "unavailable"
-            self.error = "未配置本地 UIE-nano 模型目录（当前使用规则关键词抽取）"
-            return
-        resolved = str(Path(model_dir).resolve()) if Path(model_dir).exists() else model_dir
+        resolved = str(Path(model_dir).resolve()) if model_dir and Path(model_dir).exists() else model_dir
         cache_key = (resolved, tuple(self.schema))
-        cached_ready = False
+        request = object()
         with self._lock:
-            if cache_key in _GLOBAL_UIE_WORKER_CACHE:
-                wk = _GLOBAL_UIE_WORKER_CACHE[cache_key]
-                self._worker = wk
-                self.model_dir = resolved
-                if wk.ready_event.is_set():
-                    self.status = "ready" if wk.available else "unavailable"
-                    self.error = wk.error
-                    cached_ready = bool(wk.available)
-                    if not cached_ready:
-                        return
-            if not cached_ready:
-                if self.status == "loading" and self.model_dir == resolved:
-                    return
-                self.status = "loading"
-                self.model_dir = resolved
-                self.error = None
-        if cached_ready:
-            self._notify_ready()
+            if resolved and self.status == "loading" and self._cache_key == cache_key:
+                return
+            self._request, self._cache_key = request, cache_key
+            self.model_dir, self._worker = resolved or "", None
+            if not resolved:
+                self.status = "unavailable"
+                self.error = "未配置本地 UIE-nano 模型目录（当前使用规则关键词抽取）"
+                return
+            wk = _GLOBAL_UIE_WORKER_CACHE.get(cache_key)
+            ready = wk is not None and wk.ready_event.is_set() and wk.available
+            self._worker = wk if ready else None
+            self.status, self.error = ("ready" if ready else "loading"), None
+        if ready:
+            self._notify_ready(request)
             return
 
         def _waiter() -> None:
+            try:
+                with _GLOBAL_UIE_CACHE_LOCK:
+                    with self._lock:
+                        if self._request is not request:
+                            return
+                    worker = _GLOBAL_UIE_WORKER_CACHE.get(cache_key)
+                    if worker is None or (worker.ready_event.is_set() and not worker.available):
+                        worker = _UIESingleThreadWorker(resolved, list(cache_key[1]))
+                        _GLOBAL_UIE_WORKER_CACHE[cache_key] = worker
+                worker.ready_event.wait()
+            except Exception as exc:
+                self._load_failed(request, exc)
+                return
             with self._lock:
-                wk = _GLOBAL_UIE_WORKER_CACHE.get(cache_key)
-                if wk is None:
-                    wk = _UIESingleThreadWorker(resolved, self.schema)
-                    _GLOBAL_UIE_WORKER_CACHE[cache_key] = wk
-            wk.ready_event.wait()
-            became_ready = False
-            with self._lock:
-                self._worker = wk
-                if wk.available:
-                    self.status, self.error = "ready", None
-                    became_ready = True
-                else:
-                    self.status, self.error = "unavailable", wk.error
-            if became_ready:
-                self._notify_ready()
+                if self._request is not request:
+                    return
+                self._worker = worker
+                if not worker.available:
+                    self.status, self.error = "unavailable", worker.error
+                    return
+                self.status, self.error = "ready", None
+            self._notify_ready(request)
 
         threading.Thread(target=_waiter, daemon=True, name="edca-uie-waiter").start()
 
@@ -353,16 +369,19 @@ class SharedUIEHolder:
         with self._lock:
             if self.status != "ready" or self._worker is None:
                 return []
-            wk = self._worker
+            wk, request, schema = self._worker, self._request, tuple(self.schema)
         ok, payload = wk.extract(text)
-        if not ok:
-            self.error = f"extract_error: {payload}"
-            return []
-        self.error = None
-        self.write_calls += 1
+        with self._lock:
+            if self._request is not request:
+                return []
+            if not ok:
+                self.error = f"extract_error: {payload}"
+                return []
+            self.error = None
+            self.write_calls += 1
         raw_dict = payload[0] if isinstance(payload, list) and payload else {}
         out: List[Dict[str, Any]] = []
-        for etype in self.schema:
+        for etype in schema:
             for item in raw_dict.get(etype, []):
                 etext = str(item.get("text", "")).strip()
                 if etext:
@@ -377,19 +396,21 @@ class SharedUIEHolder:
         return out
 
     def info(self) -> Dict[str, Any]:
-        return {
-            "status": self.status,
-            "model_dir": self.model_dir,
-            "schema": self.schema,
-            "backend": getattr(self._worker, "backend", None),
-            "write_only": True,
-            "write_calls": self.write_calls,
-            "query_calls": self.query_calls,
-            "error": self.error,
-        }
+        with self._lock:
+            return {
+                "status": self.status,
+                "model_dir": self.model_dir,
+                "schema": list(self.schema),
+                "backend": getattr(self._worker, "backend", None),
+                "write_only": True,
+                "write_calls": self.write_calls,
+                "query_calls": self.query_calls,
+                "error": self.error,
+            }
 
 
-_ASKING_PRIOR_RE = re.compile(r"(之前|原来|此前|以前|原先|改之前)")
+_COMPARE_RE = recall.COMPARE_RE
+_ASKING_PRIOR_RE = recall.ASKING_PRIOR_RE
 _ANAPHORA_CUE_RE = re.compile(r"(那次|那个|上次|之前|它)")
 _ASKING_EXPERIENCE_RE = re.compile(
     r"(经验|踩坑|避坑|教训|复盘|报错|异常|失败|bug|故障|排查|解决|修复|架构|选型|方案|优化|怎么解决|为什么会|注意事项|最佳实践|套路|坑)",
@@ -986,11 +1007,12 @@ class AsyncEnrichmentWorker:
         vec: Optional[List[float]] = None
         v_model: Optional[str] = None
         bge_err: Optional[str] = None
-        if job.get("need_bge") and self.bge.status == "ready" and self.bge.adapter is not None:
+        adapter = self.bge.adapter if job.get("need_bge") and self.bge.status == "ready" else None
+        if adapter is not None:
             try:
-                vecs, _ = self.bge.adapter.encode_memories([text])
+                vecs, _ = adapter.encode_memories([text])
                 if vecs:
-                    vec, v_model = vecs[0], self.bge.adapter.model_path
+                    vec, v_model = vecs[0], adapter.model_path
             except Exception as exc:
                 bge_err = f"bge_{type(exc).__name__}"[:48]
         if self._stop.is_set():
@@ -1047,10 +1069,13 @@ class RetrievalAndMemoryService:
         self._public_request = False
         self._public_ref = None
         self._public_space = ""
+        self._focus_tags = frozenset()
+        self._project_boundary = None
 
     def _prepare_public_reference(self, query, spaces, budget, deadline):
         # Called on the per-request copy only, after space and session filtering.
-        if not self._public_request or not spaces or self._public_ref:
+        if (not self._public_request or not spaces or self._public_ref
+                or self._focus_tags or not recall.allows_public(query)):
             return
         from learn.recall import select_reference, render
         self._public_space = spaces[0]
@@ -1169,33 +1194,24 @@ class RetrievalAndMemoryService:
             eff_imp = importance
             eff_conf = confidence
 
-        # Hook <-> MCP same-turn coordination (only positively proven equivalent statements!)
-        allow_syn_mcp = is_cross_session_mcp_eligible_turn_key(eff_turn_key)
-        recent_turn_mems = self.db.find_turn_memory(
-            space_id=space_id,
-            turn_key=eff_turn_key,
-            source_agent=agent_type,
-            session_id=session_id,
-            connection_id=connection_id,
-            source_channel=source_channel,
-            allow_synthetic_mcp_session=allow_syn_mcp,
-            candidate_text=expected_msg_text,
-            candidate_entities=clean_ent,
-            window_seconds=180,
-        )
-
-        def _is_same_turn_match(m: Dict[str, Any]) -> bool:
-            return turn_content_matches(
-                expected_msg_text,
-                clean_ent,
-                str(m.get("verbatim_quote") or ""),
-                str(m.get("summary") or ""),
-                m.get("entities") or [],
-            )
-
+        # Only MCP may enrich an earlier hook. Hook deduplication, permission
+        # checks and corroboration must happen together inside the commit lock.
         if source_channel == "mcp":
+            allow_syn_mcp = is_cross_session_mcp_eligible_turn_key(eff_turn_key)
+            recent_turn_mems = self.db.find_turn_memory(
+                space_id=space_id,
+                turn_key=eff_turn_key,
+                source_agent=agent_type,
+                session_id=session_id,
+                connection_id=connection_id,
+                source_channel=source_channel,
+                allow_synthetic_mcp_session=allow_syn_mcp,
+                candidate_text=expected_msg_text,
+                candidate_entities=clean_ent,
+                window_seconds=180,
+            )
             hook_match = next(
-                (m for m in recent_turn_mems if m.get("curation_status") in ("local_auto", "pending_semantic") and _is_same_turn_match(m)),
+                (m for m in recent_turn_mems if m.get("curation_status") in ("local_auto", "pending_semantic")),
                 None,
             )
             if hook_match is not None:
@@ -1236,22 +1252,13 @@ class RetrievalAndMemoryService:
                     merged_from_hook = True
                 else:
                     write_blocked_reason = commit_res.get("reason")
-        elif source_channel == "hook":
-            mcp_match = next(
-                (m for m in recent_turn_mems if m.get("curation_status") == "llm_curated" and _is_same_turn_match(m)),
-                None,
-            )
-            if mcp_match is not None:
-                self.db.add_evidence_link(mcp_match["memory_id"], message_id, relation_type="corroborating")
-                self.db.mark_extraction_task_skipped(message_id, lease_owner=lease_owner, reason="corroborated_existing")
-                existing_mem_id = mcp_match["memory_id"]
-                skipped_duplicate_hook = True
 
-        if not merged_from_hook and not skipped_duplicate_hook and write_blocked_reason is None:
+        if not merged_from_hook and write_blocked_reason is None:
             vec, v_model = None, None
-            if not use_async_enrich and self.bge.status == "ready" and self.bge.adapter is not None:
-                vecs, _ = self.bge.adapter.encode_memories([expected_msg_text])
-                vec, v_model = vecs[0], self.bge.adapter.model_path
+            adapter = self.bge.adapter if not use_async_enrich and self.bge.status == "ready" else None
+            if adapter is not None:
+                vecs, _ = adapter.encode_memories([expected_msg_text])
+                vec, v_model = vecs[0], adapter.model_path
             summary_val = expected_msg_text[:200] if has_llm_structured else expected_msg_text[:80]
             enrichment_spec = (
                 {"need_bge": want_bge, "need_uie": want_uie, "max_attempts": 3}
@@ -1687,21 +1694,27 @@ class RetrievalAndMemoryService:
                     extraction_status = str(task["status"])
                     retryable = (task["status"] in ("pending", "retry_wait"))
             elif task is not None and task["status"] == "completed" and task.get("result_memory_id"):
-                existing_mem_id = str(task["result_memory_id"])
+                target = self.db.get_memory(str(task["result_memory_id"]), include_vectors=False)
+                if (target and target.get("kind") != "fused" and target.get("space_id") == space_id
+                        and target.get("status") in ("active", "pending_confirm")):
+                    existing_mem_id = target["memory_id"]
+                    skipped_duplicate_hook = source_channel == "hook" and task.get("result_action") == "skipped_duplicate"
                 extraction_status = "completed"
-                if source_channel == "hook" and task.get("result_action") == "skipped_duplicate":
-                    skipped_duplicate_hook = True
             else:
                 # Legacy migrated row (no extraction task) or already completed/skipped/cancelled
                 extraction_status = str(task["status"]) if task is not None else "completed"
                 from .privacy import redact_sensitive_text as _redact
                 redacted_in_text, _ = _redact(text)
                 cand_ent_dup = redacted_ent or []
-                row = self.db.conn.execute(
-                    "SELECT memory_id FROM memories WHERE source_message_id = ? AND status != 'deleted' ORDER BY recorded_at DESC LIMIT 1",
-                    (msg["message_id"],),
-                ).fetchone()
-                cand_mem = self.db.get_memory(str(row["memory_id"])) if row else None
+                with self.db._lock:
+                    row = self.db.conn.execute(
+                        "SELECT memory_id FROM memories WHERE source_message_id=? AND space_id=? "
+                        "AND deleted_at IS NULL AND status IN ('active','pending_confirm') AND kind<>'fused' "
+                        "AND memory_id NOT IN (SELECT memory_id FROM edca_withheld_sources) "
+                        "ORDER BY recorded_at DESC LIMIT 1",
+                        (msg["message_id"], space_id),
+                    ).fetchone()
+                    cand_mem = self.db.get_memory(str(row["memory_id"]), include_vectors=False) if row else None
                 if cand_mem is None:
                     turn_matches = self.db.find_turn_memory(
                         space_id=space_id,
@@ -1802,14 +1815,33 @@ class RetrievalAndMemoryService:
         return out_res
 
     def read_authorized_fragment(self, connection_id: str, memory_id: str) -> Tuple[int, Dict[str, Any]]:
-        st = self.db.get_settings()
+        # A source, its context and its grant must all describe the same committed
+        # state. A re-entrant callback or another SQLite connection can still
+        # change it while we own this process's RLock. Discard that whole read.
+        db = self.db
+        guard = getattr(db, "failover_blocked", None)
+        if guard and guard():
+            return 403, {"ok": False, "error": "offline_memory_unavailable"}
+        with db._lock:
+            if db.conn.in_transaction:
+                return (409, {"ok": False, "error": "busy_transaction"})
+            version = db.conn.execute("PRAGMA data_version").fetchone()[0]
+            changes = db.conn.total_changes
+            result = self._read_fragment_locked(connection_id, memory_id)
+            if (db.conn.in_transaction or changes != db.conn.total_changes
+                    or version != db.conn.execute("PRAGMA data_version").fetchone()[0]):
+                return (409, {"ok": False, "error": "memory_changed"})
+            return result
+
+    def _read_fragment_locked(self, connection_id: str, memory_id: str) -> Tuple[int, Dict[str, Any]]:
+        st = self.db.get_settings(deadline=time.perf_counter() + 1.0)
         if st.get("private_mode"):
             return (403, {"ok": False, "error": "blocked_private_mode"})
         conn = self.db.get_connection(connection_id)
         if conn is None or not conn["authorized"] or conn["status"] in ("paused", "disconnected") or not conn["perms"].get("allow_read", True):
             return (403, {"ok": False, "error": "unauthorized_or_paused"})
-        mem = self.db.get_memory(memory_id)
-        if mem is None or mem.get("status") == "deleted":
+        mem = self.db.get_memory(memory_id, include_vectors=False)
+        if mem is None or mem.get("status") == "deleted" or not shareable(mem):
             return (404, {"ok": False, "error": "memory_not_found"})
         if mem["space_id"] not in conn["allowed_spaces"]:
             return (403, {"ok": False, "error": "space_not_authorized_for_connection"})
@@ -1831,6 +1863,8 @@ class RetrievalAndMemoryService:
             if crow:
                 src_msg_id = crow["message_id"]
         src_info = self.db.get_message_source_and_context(src_msg_id, window=2) if src_msg_id else {}
+        if src_info.get("space_id") != mem["space_id"]:
+            src_info = {}
         safe_ctx = [
             {**c, "text": sanitize_for_agent_boundary(c.get("text", ""))}
             for c in src_info.get("session_context", [])
@@ -1849,22 +1883,19 @@ class RetrievalAndMemoryService:
             }
             for ev in ev_sources
         ]
-        conflict_peers: List[Dict[str, Any]] = []
-        if hasattr(self.db, "get_unresolved_conflict_peers"):
-            cmap = self.db.get_unresolved_conflict_peers([mem["memory_id"]], allowed_spaces=conn["allowed_spaces"])
-            for pid in cmap.get(mem["memory_id"], []):
-                pm = self.db.get_memory(pid)
-                if pm and pm.get("status") != "deleted":
-                    sp_p = all_sp.get(pm["space_id"])
-                    if sp_p and not sp_p.get("excluded"):
-                        conflict_peers.append({
-                            "memory_id": pm["memory_id"],
-                            "space_id": pm["space_id"],
-                            "summary": sanitize_for_agent_boundary(pm.get("summary", "")),
-                            "verbatim_quote": sanitize_for_agent_boundary(pm.get("verbatim_quote", "")),
-                            "recorded_at": pm.get("recorded_at"),
-                            "status": pm.get("status"),
-                        })
+        group, direct = {}, []
+        if hasattr(self.db, "get_space_unresolved_conflict_map"):
+            checked = recall.fragment_relationships(self.db, mem, now_iso())
+            if checked is None:
+                return 409, {"ok": False, "error": "incomplete_conflict_group",
+                             "hint": "相关记录存在未解决的冲突，当前无法完整核对。"}
+            group, direct = checked
+        conflict_peers = [{
+            "memory_id": pm["memory_id"], "space_id": pm["space_id"],
+            "summary": sanitize_for_agent_boundary(pm.get("summary", "")),
+            "verbatim_quote": sanitize_for_agent_boundary(pm.get("verbatim_quote", "")),
+            "recorded_at": pm.get("recorded_at"), "status": pm.get("status"),
+        } for pm in direct]
         return (200, {
             "ok": True,
             "boundary_notice": AGENT_DATA_BOUNDARY_NOTICE,
@@ -1880,7 +1911,8 @@ class RetrievalAndMemoryService:
                 "recorded_at": mem.get("recorded_at"),
                 "effective_at": mem.get("effective_at"),
                 "valid_to": mem.get("valid_to"),
-                "status": mem.get("status"),
+                "status": mem.get("copy_status") or mem.get("status"),
+                **({"copy_status": mem["copy_status"]} if mem.get("copy_status") else {}),
                 "keywords": mem.get("keywords", []),
                 "category": mem.get("category", ""),
                 "importance": mem.get("importance"),
@@ -1889,8 +1921,13 @@ class RetrievalAndMemoryService:
                 "curation_status": mem.get("curation_status", "pending_semantic"),
                 "curation_status_label": mem.get("curation_status_label", ""),
                 "conflict_status": "unresolved" if conflict_peers else "none",
+                **({"pending_before_revision": True} if mem.get("pending_before_revision") else {}),
                 "unresolved_conflicts": conflict_peers,
+                **({"conflict_group": group} if group else {}),
                 "evidence_sources": safe_ev_sources,
+                **({"fusion_sources": [{"memory_id": src["memory_id"],
+                                        "summary": sanitize_for_agent_boundary(src["summary"])}
+                                       for src in mem["fusion"]["sources"]]} if mem.get("fusion") else {}),
                 "previous_version": prev,
                 "session_id": src_info.get("session_id"),
                 "source_file_path": None if is_remote else src_info.get("source_file_path"),
@@ -1920,6 +1957,8 @@ class RetrievalAndMemoryService:
             "timed_out": True,
             "retryable": True,
             "close_reason": reason,
+            **({"hint": "本地记忆索引准备中，本次未提供片段，请稍后重试。"}
+               if reason == "index_build_budget_exceeded" else {}),
             "retrieval_mode": "not_executed",
             "semantic_executed": False,
             "degraded": False,
@@ -1999,6 +2038,8 @@ class RetrievalAndMemoryService:
             }
         try:
             ro_svc = RetrievalAndMemoryService(ro_view, self.bge, self.uie, memory_index=None)  # type: ignore[arg-type]
+            ro_svc._focus_tags = self._focus_tags
+            ro_svc._project_boundary = self._project_boundary
             res = ro_svc._retrieve_k2_pack_legacy(
                 query, allowed_spaces, connection_id, agent_type, session_id,
                 recent_history, query_time, explicit_as_of, max_k, budget_chars,
@@ -2031,9 +2072,17 @@ class RetrievalAndMemoryService:
         connection_id: Optional[str], agent_type: str, explicit_search: bool,
         auto_inject: Optional[bool], source_channel: Optional[str],
     ) -> bool:
-        if bool(auto_inject) or source_channel in ("hook", "group_chat"):
+        if bool(auto_inject) or source_channel in ("hook", "group_chat", "local_assistant"):
             return True
         return bool(connection_id is not None and not explicit_search and agent_type != "ui_search")
+
+    def _incomplete_group(self, t0, budget):
+        # A hidden peer may represent a different authorization scope. No IDs or counts.
+        result = self._early_return("conflict_pending", t0)
+        notice = "[冲突待确认] 当前范围无法完整核对，请在记忆库检查。"[:max(0, budget)]
+        result.update(has_unresolved_conflict=True, conflict_memory_ids=[], records_text=notice,
+                      total_records_chars=len(notice), boundary_notice=AGENT_DATA_BOUNDARY_NOTICE if notice else "")
+        return result
 
     def _apply_conflict_aware_packing(
         self,
@@ -2046,6 +2095,9 @@ class RetrievalAndMemoryService:
         eff_k: int,
         budget_chars: int,
         explicit_search: bool,
+        groups=(),
+        allow_fold=False,
+        deadline=None,
     ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], bool, List[str]]:
         """Pack top candidates while preserving unresolved conflict pairs atomically.
 
@@ -2054,6 +2106,9 @@ class RetrievalAndMemoryService:
         If `budget_chars` cannot fit all members of a conflict pair, refuses to emit
         only one side silently and returns an explicit budget warning instead.
         """
+        before_fold = len(ranked_top)
+        if allow_fold and 1 <= eff_k <= 3:
+            ranked_top = recall.fold_lineage(ranked_top, conflict_peers_by_id)
         conflict_ids_seen: List[str] = []
         conflict_id_set = set()
         for r in ranked_top:
@@ -2061,8 +2116,6 @@ class RetrievalAndMemoryService:
             peers = conflict_peers_by_id.get(mid) or []
             if peers:
                 r["conflict_peer_ids"] = list(peers)
-                if not r["body"].startswith("[冲突待确认]"):
-                    r["body"] = f"[冲突待确认] {r['body']}"
                 for x in (mid, *peers):
                     if x not in conflict_id_set:
                         conflict_id_set.add(x)
@@ -2070,37 +2123,67 @@ class RetrievalAndMemoryService:
         has_conflict = bool(conflict_ids_seen)
         eff_k_pack = max(eff_k, len(ranked_top)) if has_conflict and explicit_search else eff_k
         req_seed = hashlib.sha256(f"{query}|{qtime}|{all_hits_count}".encode("utf-8")).hexdigest()[:12]
-        packed = pack_candidates_shared_prefix(ranked_top, query, max_k=eff_k_pack, budget_chars=budget_chars, request_seed=req_seed)
+        packed = pack_candidates_shared_prefix(windowed_rows(ranked_top, query), query,
+                                               max_k=eff_k_pack, budget_chars=budget_chars, request_seed=req_seed)
 
-        if self._public_reserve and not has_conflict and ranked_top and not packed["budget_blocked"]:
+        if (self._public_reserve and not has_conflict and ranked_top and not packed["budget_blocked"]
+                and len(packed["sent_items"]) == 1 and ranked_top[0].get("_category") == "项目经验"):
             # Reserve room only if the primary memory still fits and keeps first place.
-            smaller = pack_candidates_shared_prefix(ranked_top, query, max_k=eff_k_pack,
+            public_limit = min(220, budget_chars - self._public_reserve - 26)
+            smaller = pack_candidates_shared_prefix(windowed_rows(ranked_top, query, public_limit), query, max_k=eff_k_pack,
                 budget_chars=budget_chars-self._public_reserve,
-                max_single_record_chars=min(220,budget_chars-self._public_reserve-26),request_seed=req_seed)
+                max_single_record_chars=public_limit, request_seed=req_seed)
             if (not smaller["budget_blocked"] and smaller["sent_items"] and packed["sent_items"]
                     and smaller["sent_items"][0]["source_turn_id"]==packed["sent_items"][0]["source_turn_id"]):
                 packed = smaller
+        if (allow_fold and not has_conflict and eff_k == 2 and len(packed["sent_items"]) == 2
+                and recall.same_occurrence(*ranked_top[:2])
+                and fold_allowed(self.db, ranked_top[:2], deadline)):
+            packed["sent_items"] = packed["sent_items"][:1]
+            packed["records_text"] = packed["sent_items"][0]["line"]
+            packed["sent_count"] = 1
+            packed["duplicates_folded"] = 1
+        packed["lineage_folded"] = before_fold - len(ranked_top)
         ranked_by_id = {r["memory_id"]: r for r in ranked_top}
         delivered_items: List[Dict[str, Any]] = []
         for si in packed["sent_items"]:
             meta = ranked_by_id[si["source_turn_id"]]
-            if meta["curated"] and meta["actor"] != "user":
-                label = {"assistant": "助手原话", "tool": "工具"}.get(meta["actor"], "原文")
-                si["line"] = re.sub(r"^(\[[^|]+\|)[^|]+", lambda m: m[1] + label, si["line"], count=1)
+            overlay = meta.get("_overlay")
+            si["line"] = recall.label_record(si["line"], meta, si["raw_excerpt"])
+            if meta.get("conflict_peer_ids") and not si["raw_excerpt"].startswith("[冲突待确认]"):
+                # A late matching sentence may have displaced the original
+                # prefix. Restore the warning, then account for its full cost.
+                si["line"] = "[冲突待确认] " + si["line"]
             delivered_items.append({
                 "short_id": si["short_id"], "memory_id": meta["memory_id"], "space_id": meta["space_id"],
                 "summary": meta["summary"], "excerpt": si["raw_excerpt"], "line": si["line"],
+                "speaker": meta["actor"], "kind": meta.get("kind"), "modality": meta.get("modality"),
                 "source_agent": meta["source_agent"], "recorded_at": meta["recorded_at"], "effective_at": meta["effective_at"],
                 "status": meta["status"], "match_clues": meta["match_clues"], "raw_score": meta["raw_score"],
                 "previous_version": meta["previous_version"],
+                **({"is_fused": True, "source_count": len(overlay.sources)} if overlay else {}),
+                **({"pending_before_revision": True} if meta.get("_prior_pending") else {}),
                 "has_unresolved_conflict": bool(meta.get("conflict_peer_ids")),
                 "conflict_peer_ids": list(meta.get("conflict_peer_ids") or []),
             })
 
+        # Re-account for explicit source labels. Never overrun the original
+        # budget, trim a qualification off a quote, or skip a high-ranked row.
+        if not has_conflict and delivered_items:
+            limit = min(budget_chars, packed.get("budget_chars", budget_chars))
+            used = 0
+            for idx, item in enumerate(delivered_items):
+                used += (idx > 0) + len(item["line"])
+                if used > limit:
+                    del delivered_items[idx:]
+                    packed["sent_items"] = packed["sent_items"][:idx]
+                    packed.update(sent_count=idx, budget_blocked=not idx, truncated_by_budget=True,
+                                  records_text="\n".join(d["line"] for d in delivered_items))
+                    break
         if has_conflict and explicit_search:
             sent_ids = {it["memory_id"] for it in delivered_items}
             missing_conflict_members = [cid for cid in conflict_ids_seen if cid in ranked_by_id and cid not in sent_ids]
-            if missing_conflict_members:
+            if missing_conflict_members or len("\n".join(i["line"] for i in delivered_items)) > budget_chars:
                 # Never present only one side of an unresolved conflict when budget truncates the other!
                 warn_items: List[Dict[str, Any]] = []
                 for idx, cid in enumerate(conflict_ids_seen, start=1):
@@ -2111,7 +2194,9 @@ class RetrievalAndMemoryService:
                         "short_id": f"c{idx}",
                         "memory_id": meta["memory_id"],
                         "space_id": meta["space_id"],
-                        "summary": meta["summary"],
+                        "summary": "",
+                        "reference_only": True,
+                        "speaker": meta["actor"], "kind": meta.get("kind"), "modality": meta.get("modality"),
                         "excerpt": "",
                         "line": f"[c{idx}|冲突待确认] {meta['memory_id']}",
                         "source_agent": meta["source_agent"],
@@ -2120,21 +2205,12 @@ class RetrievalAndMemoryService:
                         "status": meta["status"],
                         "match_clues": meta["match_clues"],
                         "raw_score": meta["raw_score"],
-                        "previous_version": meta["previous_version"],
+                        "previous_version": None,
                         "has_unresolved_conflict": True,
                         "conflict_peer_ids": list(meta.get("conflict_peer_ids") or []),
                     })
                 # Keep user-facing warning text strictly within budget_chars; full IDs live in structured items/meta.
-                b_cap = max(0, int(budget_chars))
-                if b_cap >= 48:
-                    warn_text = "[冲突待确认] 存在未解决冲突且超出预算，请通过引用核对双方。"
-                elif b_cap >= 20:
-                    warn_text = "[冲突待确认] 超预算，请按引用核对双方"
-                elif b_cap >= 12:
-                    warn_text = "[冲突待确认，请查引用]"
-                else:
-                    warn_text = "[冲突待确认]"
-                warn_text = warn_text[:b_cap] if b_cap > 0 else ""
+                warn_text = recall.conflict_notice(groups, conflict_ids_seen, budget_chars, ranked_by_id)
                 packed = {
                     **packed,
                     "budget_blocked": True,
@@ -2144,6 +2220,33 @@ class RetrievalAndMemoryService:
                 delivered_items = warn_items
 
         return packed, delivered_items, has_conflict, conflict_ids_seen
+
+    def _legacy_candidate(self, m, plan, score, ls, ss, clues):
+        c = m.get("curation")
+        curated = isinstance(c, dict)
+        overlay = recall.overlay_info(m.get("kind"), c)
+        body = m["verbatim_quote"]
+        if overlay and not overlay.sources:
+            body = "[来源未核验] " + m["summary"]
+        elif curated:
+            body = f"[{c.get('topic', '')} · {c.get('status', '')}] {m['summary']}"
+        previous = (None if self._focus_tags or self._project_boundary or m["memory_id"] in plan.suppressed_previous
+                    else m.get("previous_version"))
+        body, presented_status = recall.presented_version(
+            m["memory_id"], body, m["status"], previous, curated, plan,
+            prior_pending=bool(m.get("pending_before_revision")))
+        return {
+            "source_turn_id": m["memory_id"], "memory_id": m["memory_id"], "space_id": m["space_id"],
+            "actor": "assistant" if overlay else m["speaker"], "curated": curated, "_overlay": overlay,
+            "kind": m.get("kind"), "modality": m.get("modality"),
+            "recorded_at": m["recorded_at"], "effective_at": str(c.get("effective_at", "")) if curated else m["effective_at"],
+            "status": presented_status, "summary": m["summary"], "body": body,
+            "_prior_pending": bool(m.get("pending_before_revision")),
+            "raw_score": round(score, 4), "lexical_score": round(ls, 4),
+            "semantic_score": round(ss, 4) if ss is not None else None,
+            "match_clues": clues, "source_agent": m["source_agent"], "previous_version": previous,
+            "_origin": m, "_category": m.get("category"), "_version_sig": self._build_mem_sig(m),
+        }
 
     def _retrieve_k2_pack_legacy(
         self, query: str, allowed_spaces: Sequence[str],
@@ -2159,6 +2262,8 @@ class RetrievalAndMemoryService:
         """Original unindexed SQLite retrieval path retained for fallback and A/B equivalence checks."""
         t0 = time.perf_counter() if t0 is None else t0
         boot_dl = deadline if deadline is not None else (t0 + 0.8)
+        if remaining_budget_ms is not None and remaining_budget_ms >= 0.0:
+            boot_dl = min(boot_dl, t0 + float(remaining_budget_ms) / 1000.0)
         mode_lbl = self._retrieve_mode_label()
         for_model = self._is_model_bound_call(connection_id, agent_type, auto_inject, source_channel, record_delivery)
         req_auto_inject = self._requires_auto_inject_perm(connection_id, agent_type, explicit_search, auto_inject, source_channel)
@@ -2181,7 +2286,7 @@ class RetrievalAndMemoryService:
         except LockBudgetExceeded:
             return self._timeout_busy_response(t0, mode_lbl, reason="settings_lock_budget_exceeded")
 
-        if for_model and st.get("private_mode"):
+        if (for_model or source_channel == "local_assistant") and st.get("private_mode"):
             return self._early_return("blocked_private_mode", t0)
         if for_model and connection_id is None:
             return self._early_return("unauthorized_or_paused", t0)
@@ -2201,10 +2306,10 @@ class RetrievalAndMemoryService:
             all_sp = {s["space_id"]: s for s in self.db.list_spaces(deadline=deadline)}
         except LockBudgetExceeded:
             return self._timeout_busy_response(t0, mode_lbl, reason="auth_lock_budget_exceeded")
-        effective_spaces = [s for s in effective_spaces if s in all_sp and not all_sp[s]["excluded"]]
+        effective_spaces = list(dict.fromkeys(s for s in effective_spaces if s in all_sp and not all_sp[s]["excluded"]))
         if explicit_spaces and not effective_spaces:
             return self._early_return("space_not_authorized_or_unavailable", t0)
-        if for_model and effective_spaces:
+        if (for_model or source_channel == "local_assistant") and effective_spaces:
             try:
                 if hasattr(self.db, "filter_excluded_session_spaces"):
                     allowed_sp, excluded_sp = self.db.filter_excluded_session_spaces(
@@ -2228,37 +2333,79 @@ class RetrievalAndMemoryService:
             except LockBudgetExceeded:
                 return self._timeout_busy_response(t0, mode_lbl, reason="auth_lock_budget_exceeded")
 
-        if not _ASKING_PRIOR_RE.search(query):
+        try:
+            temporal = resolve_temporal_perspective(
+                query, now_iso() if query_time is None else query_time, explicit_as_of=explicit_as_of)
+        except (ValueError, OverflowError, TypeError):
+            return self._early_return("invalid_time", t0, close_reason="invalid_calendar_or_timestamp")
+        qtime = temporal.query_time
+        if not temporal.parsed_date and not _ASKING_PRIOR_RE.search(query):
             self._prepare_public_reference(query,effective_spaces,budget_chars,deadline)
-        qtime = query_time or now_iso()
-        temporal = resolve_temporal_perspective(query, qtime, explicit_as_of=explicit_as_of)
         k_cutoff = temporal.knowledge_cutoff
         asking_prior = bool(_ASKING_PRIOR_RE.search(query))
         hide_superseded_or_hist = (temporal.mode == "current" and not asking_prior)
+        compare_versions = bool(_COMPARE_RE.search(query)) or (
+            asking_prior and temporal.mode == "current" and not temporal.parsed_date and not explicit_as_of)
+        ordinary = recall.current_lookup(query, recent_history, temporal)
 
         exclude_pending_confirm = req_auto_inject
         legacy_conflict_map: Dict[str, List[str]] = {}
         withheld_conflict_ids: set[str] = set()
         visible_mems: List[Dict[str, Any]] = []
-        raw_visible_mems: List[Dict[str, Any]] = []
         try:
-            for sp_id in effective_spaces:
-                for m in self.db.list_memories(space_id=sp_id, include_superseded=include_superseded_for_history, deadline=deadline):
-                    if m["status"] == "deleted" or not iso_lte(m["recorded_at"], k_cutoff):
+            read_fence = recall.scan_fence(self.db, effective_spaces, deadline)
+            by_space = [self.db.list_memories(space_id=sp_id, include_superseded=True, deadline=deadline)
+                        for sp_id in effective_spaces]
+            plan = recall.revision_plan(by_space, temporal, compare_versions, include_superseded_for_history,
+                                        db=self.db, spaces=list(effective_spaces), deadline=deadline)
+            compatible = None
+            if self._focus_tags or self._project_boundary:
+                boundary = self._project_boundary
+                allowed_project = recall.project_filter(boundary, {sid: all_sp[sid] for sid in effective_spaces}) if boundary else None
+                compatible = set()
+                for rows in by_space:
+                    for m in rows:
+                        tags = recall.tag_set(m.get("keywords", ()), m.get("entities", ()))
+                        if self._focus_tags and not self._focus_tags.issubset(tags):
+                            continue
+                        if not allowed_project or allowed_project(recall.scope_of(m), tags, m):
+                            compatible.add(m["memory_id"])
+            overlays = ((m["memory_id"], recall.overlay_info(m["kind"], m.get("curation")),
+                         m["recorded_at"], m["effective_at"], recall.tag_set(m["keywords"], m["entities"]))
+                        for rows in by_space for m in rows if m.get("kind") == "fused")
+            overlay_hidden = recall.overlay_exclusions(overlays, query, req_auto_inject, temporal, plan,
+                self._focus_tags, {m["memory_id"] for rows in by_space for m in rows if m.get("pinned")}, compatible)
+            raw_visible_mems = []
+            for rows in by_space:
+                for m in rows:
+                    mid = m["memory_id"]
+                    if (m["status"] == "deleted" or mid in plan.hidden or mid in overlay_hidden or
+                            not iso_lte(m["recorded_at"], k_cutoff)):
                         continue
-                    if (m["status"] == "superseded" or m["modality"] == "historical") and hide_superseded_or_hist:
+                    if hide_superseded_or_hist and m["modality"] == "historical":
+                        continue
+                    if compatible is not None and mid not in compatible:
                         continue
                     raw_visible_mems.append(m)
-            if hasattr(self.db, "get_unresolved_conflict_peers") and raw_visible_mems:
+            if hasattr(self.db, "get_space_unresolved_conflict_map"):
+                for sid in effective_spaces:
+                    legacy_conflict_map.update(self.db.get_space_unresolved_conflict_map(sid, deadline=deadline))
+            elif hasattr(self.db, "get_unresolved_conflict_peers") and raw_visible_mems:
                 legacy_conflict_map = self.db.get_unresolved_conflict_peers(
                     [m["memory_id"] for m in raw_visible_mems],
-                    allowed_spaces=effective_spaces,
-                    k_cutoff_iso=k_cutoff,
-                    deadline=deadline,
-                )
+                    allowed_spaces=effective_spaces, deadline=deadline)
+            if legacy_conflict_map:
+                cutoff_dt = parse_iso_dt(k_cutoff)
+                clocks = {m["memory_id"]: safe_parse_dt(m.get("recorded_at"))
+                          for rows in by_space for m in rows if m["memory_id"] in legacy_conflict_map}
+                legacy_conflict_map = {mid: recall.known_peers(peers, cutoff_dt, clocks.get)
+                                       for mid, peers in legacy_conflict_map.items()}
+            for mid, neighbors in plan.conflicts.items():
+                legacy_conflict_map[mid] = recall.merge_peers(legacy_conflict_map.get(mid, ()), neighbors)
             for m in raw_visible_mems:
                 is_conflicted = bool(legacy_conflict_map.get(m["memory_id"]))
-                if exclude_pending_confirm and (m["status"] == "pending_confirm" or is_conflicted):
+                if exclude_pending_confirm and (m["status"] == "pending_confirm" or
+                                                m.get("pending_before_revision") or is_conflicted):
                     if is_conflicted:
                         withheld_conflict_ids.add(m["memory_id"])
                     continue
@@ -2268,7 +2415,10 @@ class RetrievalAndMemoryService:
 
         if connection_id is not None and not explicit_search:
             fake_snap = {"user_memory_opt_out": False, "unresolved_temporal_reason": None, "visible_count": len(visible_mems) + len(withheld_conflict_ids)}
-            trig = evaluate_common_trigger(query, recent_history, qtime, fake_snap)
+            try:
+                trig = evaluate_common_trigger(query, recent_history, qtime, fake_snap)
+            except (ValueError, OverflowError):
+                return self._early_return("invalid_time", t0, close_reason="trigger_calendar")
             if not trig["allow_memory"]:
                 return self._early_return("skipped_by_trigger", t0, close_reason=trig["close_reason"])
 
@@ -2287,8 +2437,8 @@ class RetrievalAndMemoryService:
             extra_parts: List[str] = [*m.get("keywords", []), *m.get("entities", [])]
             if m.get("category"):
                 extra_parts.append(str(m["category"]))
-            if "curation" in m:
-                extra_parts.extend([m["curation"]["topic"], m["curation"]["use_when"]])
+            if isinstance(m.get("curation"), dict):
+                extra_parts.extend(str(m["curation"].get(field, "")) for field in ("topic", "use_when"))
             extra = " ".join(extra_parts)
             d_terms = tokenize_terms(f"{m['summary']} {m['verbatim_quote']} {extra}")
             lq = lexical_coverage(q_terms, d_terms)
@@ -2297,27 +2447,29 @@ class RetrievalAndMemoryService:
             all_matched = sorted(q_terms & d_terms)
             lex_scores.append(((1.0 - a_w) * lq + a_w * lh, all_matched[:8], a_w > 0.0, all_matched))
 
+        # A concurrent model switch must not relabel an in-flight embedding.
+        adapter = self.bge.adapter if VECTOR_SUPPORT and self.bge.status == "ready" else None
         use_bge = (
-            self.bge.status == "ready"
-            and self.bge.adapter is not None
+            adapter is not None
             and ((time.perf_counter() - t0) * 1000.0) < timeout_ms * 0.6
             and time.perf_counter() < deadline
         )
         bge_encoded = False
         valid_vectors_scored = 0
+        model_mismatch_skipped = 0
+        dim_mismatch_skipped = 0
         encode_ms = 0.0
         sem_scores: List[Optional[float]] = [None] * len(visible_mems)
-        if use_bge and self.bge.adapter is not None:
+        if use_bge and adapter is not None:
             t_enc0 = time.perf_counter()
-            q_vecs, _ = self.bge.adapter.encode_queries([query])
+            q_vecs, _ = adapter.encode_queries([query])
             encode_ms = (time.perf_counter() - t_enc0) * 1000.0
             bge_encoded = True
-            valid_idx = [i for i, m in enumerate(visible_mems) if m.get("_vector")]
-            if valid_idx:
-                sims = batch_cosine_non_negative(q_vecs[0], [visible_mems[i]["_vector"] for i in valid_idx], use_numpy=True)
-                valid_vectors_scored = len(valid_idx)
-                for idx, s_val in zip(valid_idx, sims):
-                    sem_scores[idx] = s_val
+            q32 = normalize_query(q_vecs)
+            if q32 is not None:
+                active_model_key = normalize_model_key(getattr(adapter, "model_path", ""))
+                valid_vectors_scored, model_mismatch_skipped, dim_mismatch_skipped = score_scan_vectors(
+                    visible_mems, q32, active_model_key, sem_scores)
 
         asking_experience = bool(_ASKING_EXPERIENCE_RE.search(query))
         ranked: List[Dict[str, Any]] = []
@@ -2337,70 +2489,48 @@ class RetrievalAndMemoryService:
                     score = min(1.0, score + 0.015)
             elif asking_experience and cat in ("项目约定", "项目决策") and score >= 0.20:
                 score = min(1.0, score + 0.03)
-            body_text = m["verbatim_quote"]
-            if "curation" in m:
-                c = m["curation"]
-                body_text = f"[{c['topic']} · {c['status']}] {m['summary']}"
-            if m["status"] == "superseded":
-                body_text = f"[旧计划/已被修订] {body_text}"
-            elif m.get("previous_version") and "curation" not in m:
-                body_text = f"[当前有效/已修订] {body_text}"
-            v_sig = memory_version_sig(
-                space_id=m["space_id"],
-                status=m["status"],
-                modality=m["modality"],
-                summary=m["summary"],
-                verbatim_quote=m["verbatim_quote"],
-                keywords_json=m.get("keywords", []),
-                entities_json=m.get("entities", []),
-                category=m.get("category", ""),
-                recorded_at=m["recorded_at"],
-                effective_at=m["effective_at"],
-                supersedes_id=m.get("supersedes_id"),
-                curation_json=m["curation"] if "curation" in m else None,
-            )
-            ranked.append({
-                "source_turn_id": m["memory_id"], "memory_id": m["memory_id"], "space_id": m["space_id"],
-                "actor": m["speaker"], "curated": "curation" in m,
-                "recorded_at": m["recorded_at"], "effective_at": m["curation"]["effective_at"] if "curation" in m else m["effective_at"],
-                "status": m["status"], "summary": m["summary"], "body": sanitize_for_agent_boundary(body_text),
-                "raw_score": round(score, 4), "lexical_score": round(ls, 4),
-                "semantic_score": round(ss, 4) if ss is not None else None,
-                "match_clues": clues, "source_agent": m["source_agent"], "previous_version": m.get("previous_version"),
-                "_version_sig": v_sig,
-            })
+            ranked.append(self._legacy_candidate(m, plan, score, ls, ss, clues))
 
         ranked.sort(key=lambda x: (-x["raw_score"], x["recorded_at"] or "", x["memory_id"]))
         eff_k = max_k if max_k is not None else (3 if st.get("experimental_k3_enabled") else 2)
+        adaptive = (eff_k == 2 and req_auto_inject and ordinary and not self._focus_tags
+                    and not self._project_boundary and not self._public_ref and not asking_experience
+                    and valid_vectors_scored >= 6 and _env_flag_enabled("EDCA_ADAPTIVE_SECOND", False)
+                    and memory_adaptive.eligible(query, active_model_key))
         ranked_top = list(ranked[:eff_k])
-        if explicit_search and legacy_conflict_map:
+        scope_reason = ""
+        if 1 <= eff_k <= 3 and not explicit_as_of and temporal.mode == "current" and not asking_prior:
+            selection = rerank_scope(query, ranked, ranked_top,
+                features=lambda r: recall.scope_of(r["_origin"]), score=lambda r: r["raw_score"],
+                tie_key=lambda r: (r["recorded_at"] or "", r["memory_id"]),
+                recent_history=recent_history, conflicted=lambda r: bool(legacy_conflict_map.get(r["memory_id"])))
+            if selection.top != ranked_top:
+                scope_reason = selection.reason
+            ranked_top = list(selection.top)
+            if eff_k == 2 and ordinary and _env_flag_enabled("EDCA_PRESERVE_CONFIRMED_ANSWER", True):
+                reserved = reserve_current_answer(
+                    query, ranked, ranked_top, ordinary=ordinary, now=temporal.knowledge_cutoff,
+                    origin=lambda r: r["_origin"], score=lambda r: r["raw_score"],
+                    lexical=lambda r: r["lexical_score"], scope_reason=selection.reason,
+                    conflicted=lambda r: bool(legacy_conflict_map.get(r["memory_id"])),
+                    budget_chars=budget_chars, deadline=deadline,
+                    allow_pair=len(effective_spaces) == 1 and not withheld_conflict_ids)
+                if reserved is not ranked_top:
+                    ranked_top, scope_reason = reserved, "confirmed_answer"
+        components = recall.Components()
+        if any(legacy_conflict_map.get(r["memory_id"]) for r in ranked_top):
+            by_id = {m["memory_id"]: m for m in visible_mems}
+            components = recall.complete_groups([r["memory_id"] for r in ranked_top], legacy_conflict_map, by_id)
+            if components.incomplete:
+                return self._incomplete_group(t0, budget_chars)
             ranked_by_all = {r["memory_id"]: r for r in ranked}
-            present_ids = {r["memory_id"] for r in ranked_top}
-            extra_peers: List[Dict[str, Any]] = []
-            for r in list(ranked_top):
-                for pid in legacy_conflict_map.get(r["memory_id"], []):
-                    if pid not in present_ids:
-                        present_ids.add(pid)
-                        if pid in ranked_by_all:
-                            extra_peers.append(ranked_by_all[pid])
-                        else:
-                            pm = next((m for m in visible_mems if m["memory_id"] == pid), None)
-                            if pm is not None:
-                                body_p = pm["verbatim_quote"]
-                                if "curation" in pm:
-                                    c = pm["curation"]
-                                    body_p = f"[{c['topic']} · {c['status']}] {pm['summary']}"
-                                v_sig_p = self._build_mem_sig(pm)
-                                extra_peers.append({
-                                    "source_turn_id": pm["memory_id"], "memory_id": pm["memory_id"], "space_id": pm["space_id"],
-                                    "actor": pm["speaker"], "curated": "curation" in pm,
-                                    "recorded_at": pm["recorded_at"], "effective_at": pm["curation"]["effective_at"] if "curation" in pm else pm["effective_at"],
-                                    "status": pm["status"], "summary": pm["summary"], "body": sanitize_for_agent_boundary(body_p),
-                                    "raw_score": 0.0, "lexical_score": 0.0, "semantic_score": None,
-                                    "match_clues": [], "source_agent": pm["source_agent"], "previous_version": pm.get("previous_version"),
-                                    "_version_sig": v_sig_p,
-                                })
-            ranked_top.extend(extra_peers)
+            for pid in components.extra:
+                ranked_top.append(ranked_by_all.get(pid) or self._legacy_candidate(by_id[pid], plan, 0.0, 0.0, None, []))
+        if (adaptive and not scope_reason and len(ranked) >= 6
+                and all(row["semantic_score"] is not None for row in ranked[:6])
+                and memory_adaptive.weak_second(query, ranked_top, ranked[5]["raw_score"], legacy_conflict_map)):
+            ranked_top = ranked_top[:1]
+            scope_reason = "isolated_first"
         t_pack0 = time.perf_counter()
         packed, delivered_items, has_unresolved_conflict, conflict_ids_out = self._apply_conflict_aware_packing(
             ranked_top=ranked_top,
@@ -2410,7 +2540,8 @@ class RetrievalAndMemoryService:
             all_hits_count=len(ranked),
             eff_k=eff_k,
             budget_chars=budget_chars,
-            explicit_search=explicit_search,
+            explicit_search=explicit_search or bool(components.groups),
+            groups=components.groups, allow_fold=ordinary, deadline=deadline,
         )
         pack_ms = (time.perf_counter() - t_pack0) * 1000.0
         expected_sigs: Dict[str, str] = {it["memory_id"]: next(r["_version_sig"] for r in ranked_top if r["memory_id"] == it["memory_id"]) for it in delivered_items}
@@ -2420,6 +2551,9 @@ class RetrievalAndMemoryService:
         if delivered_items or bge_encoded:
             if time.perf_counter() >= deadline:
                 return self._timeout_busy_response(t0, mode_lbl, bge_encoded=bge_encoded, valid_vectors_scored=valid_vectors_scored, reason="delivery_lock_budget_exceeded", stage_timings_ms={"encode_ms": round(encode_ms, 3), "pack_ms": round(pack_ms, 3)})
+            guard = getattr(self.db, "failover_blocked", None)
+            if guard and guard():
+                return self._early_return("offline_memory_unavailable", t0)
             t_dlv0 = time.perf_counter()
             ver = self.db.verify_and_record_deliveries(
                 connection_id=connection_id,
@@ -2432,6 +2566,8 @@ class RetrievalAndMemoryService:
                 record_delivery=record_delivery,
                 k_cutoff_iso=k_cutoff,
                 hide_superseded_or_hist=hide_superseded_or_hist,
+                read_fence=read_fence, effective_date=temporal.effective_date,
+                restored_ids=plan.restored.intersection(expected_sigs),
                 include_superseded_for_history=include_superseded_for_history,
                 require_auto_inject=req_auto_inject,
                 extra_session_ids=extra_session_ids,
@@ -2471,14 +2607,23 @@ class RetrievalAndMemoryService:
             delivery_recorded = bool(ver.get("delivery_recorded"))
 
         records_text = packed["records_text"] if (has_unresolved_conflict and packed["budget_blocked"]) else "\n".join(item["line"] for item in delivered_items)
+        advice = {}
+        if (len(delivered_items) == 2 and ordinary and "项目" in query
+                and not has_unresolved_conflict and not packed["budget_blocked"]
+                and _env_flag_enabled("EDCA_VALUE_NOTICE", True)):
+            advice = candidate_value_notice(
+                self.db, delivered_items, ordinary=ordinary, now=qtime, query=query,
+                connection_id=connection_id, deadline=deadline)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         sem_exec = bool(bge_encoded and valid_vectors_scored > 0)
         degraded = False
         degrade_reason: Optional[str] = None
-        if self.bge.status != "ready" or self.bge.adapter is None:
+        if adapter is None:
             degraded, degrade_reason = True, "bge_unavailable"
         elif not bge_encoded:
             degraded, degrade_reason = True, "bge_gate_skipped"
+        elif valid_vectors_scored == 0 and (model_mismatch_skipped > 0 or dim_mismatch_skipped > 0):
+            degraded, degrade_reason = True, "dim_or_model_mismatch"
         elif valid_vectors_scored == 0:
             degraded, degrade_reason = True, "zero_valid_vectors"
         return {
@@ -2493,12 +2638,18 @@ class RetrievalAndMemoryService:
             "has_unresolved_conflict": bool(has_unresolved_conflict or (not delivered_items and withheld_conflict_ids and req_auto_inject)),
             "conflict_memory_ids": conflict_ids_out if has_unresolved_conflict else (sorted(withheld_conflict_ids) if (not delivered_items and withheld_conflict_ids and req_auto_inject) else []),
             "temporal": temporal.to_dict(), "records_text": records_text,
+            "duplicates_folded": packed.get("duplicates_folded", 0),
+            "lineage_folded": packed.get("lineage_folded", 0),
+            "scope_reason": scope_reason,
+            **advice,
             "boundary_notice": AGENT_DATA_BOUNDARY_NOTICE if packed["records_text"] else "",
             "sent_count": packed["sent_count"], "budget_chars": budget_chars,
             "total_records_chars": len(records_text),
             "items": delivered_items, "all_hits_count": len(ranked),
             "memory_sigs": expected_sigs,
             "bge_encoded": bge_encoded, "valid_vectors_scored": valid_vectors_scored,
+            "model_mismatch_skipped_vectors": model_mismatch_skipped,
+            "dim_mismatch_skipped_vectors": dim_mismatch_skipped,
             "elapsed_ms": elapsed_ms,
             "stage_timings_ms": {
                 "lock_wait_ms": 0.0,
@@ -2521,14 +2672,40 @@ class RetrievalAndMemoryService:
         auto_inject: Optional[bool] = None, source_channel: Optional[str] = None,
         remaining_budget_ms: Optional[float] = None,
         extra_session_ids: Sequence[str] = (),
+        focus_tags: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         caller_source = _classify_caller_source(agent_type, session_id, source_channel)
         idx_meta: Dict[str, Any] = {}
         runner = self
         ref = None
         start = time.perf_counter() if t0 is None else t0
+        if deadline is not None and remaining_budget_ms is not None and remaining_budget_ms >= 0.0:
+            deadline = min(deadline, start + float(remaining_budget_ms) / 1000.0)
         until = deadline or start + min(800, remaining_budget_ms if remaining_budget_ms is not None else 800)/1000
+        guard = getattr(self.db, "failover_blocked", None)
+        if guard and guard():
+            return self._early_return("offline_memory_unavailable", start)
+        if focus_tags is not None:
+            import copy
+            runner = copy.copy(self)
+            try:
+                runner._focus_tags = recall.checked_focus(focus_tags)
+            except ValueError:
+                return self._early_return("invalid_focus_tags", start)
+        # Keep every restriction on the same request-local copy. An explicit tag
+        # never licenses a different project. Leave ordinary manual browsing broad.
+        if (not _attempt and _env_flag_enabled("EDCA_AUTO_PROJECT_BOUNDARY", True)
+                and (runner._focus_tags or recall.exclusive_request(query)
+                     or self._requires_auto_inject_perm(connection_id, agent_type, explicit_search,
+                                                        auto_inject, source_channel))):
+            boundary = recall.project_boundary(query)
+            if boundary:
+                if runner is self:
+                    import copy
+                    runner = copy.copy(self)
+                runner._project_boundary = boundary
         if (self.public_learning and connection_id and not explicit_as_of and not _attempt
+                and not runner._focus_tags and not runner._project_boundary and recall.allows_public(query)
                 and budget_chars>=80 and max_k!=0 and caller_source in ("mcp","hook","group_chat")):
             import copy
             from learn.recall import render, still_current
@@ -2540,12 +2717,19 @@ class RetrievalAndMemoryService:
             query, allowed_spaces, connection_id, agent_type, session_id,
             recent_history, query_time, explicit_as_of, max_k, budget_chars,
             record_delivery, include_superseded_for_history, explicit_search,
-            t0=t0, deadline=deadline, _attempt=_attempt,
+            t0=start, deadline=deadline, _attempt=_attempt,
             auto_inject=auto_inject, source_channel=source_channel,
             remaining_budget_ms=remaining_budget_ms,
             extra_session_ids=extra_session_ids, _idx_meta=idx_meta,
         )
-        ref = runner._public_ref if runner is not self else None
+        if guard and guard():
+            return self._early_return("offline_memory_unavailable", start)
+        if runner._focus_tags:
+            res["focus_applied"] = True
+        if runner._project_boundary:
+            res["project_boundary_applied"] = True
+        ref = (runner._public_ref if runner is not self and not runner._focus_tags
+               and not runner._project_boundary else None)
         eligible = res.get("status") in ("ok","empty") or (
             res.get("status")=="skipped_by_trigger" and res.get("close_reason") in
             ("common_trigger_general_knowledge","common_trigger_bare_topic","empty_visible_store"))
@@ -2568,6 +2752,14 @@ class RetrievalAndMemoryService:
                         res.pop("close_reason",None)
                 except Exception:
                     pass  # An unavailable public reference never blocks ordinary memories.
+        # An advisory has no effect on authorization, membership, saved
+        # delivery lines or the user's explicit conflict decisions.
+        if res.get("candidate_value_notice"):
+            tail = " " + res["candidate_value_notice"]
+            if not res.get("boundary_notice", "").endswith(tail):
+                res["boundary_notice"] = res.get("boundary_notice", "") + tail
+        if guard and guard():
+            return self._early_return("offline_memory_unavailable", start)
         res.setdefault("caller_source", caller_source)
         res.setdefault("timed_out", res.get("status") == "timeout_busy")
         res.setdefault("retryable", res.get("status") in ("timeout_busy", "busy_transaction"))
@@ -2592,6 +2784,8 @@ class RetrievalAndMemoryService:
     ) -> Dict[str, Any]:
         t0 = time.perf_counter() if t0 is None else t0
         boot_dl = deadline if deadline is not None else (t0 + 0.8)
+        if remaining_budget_ms is not None and remaining_budget_ms >= 0.0:
+            boot_dl = min(boot_dl, t0 + float(remaining_budget_ms) / 1000.0)
         mode_lbl = self._retrieve_mode_label()
         for_model = self._is_model_bound_call(connection_id, agent_type, auto_inject, source_channel, record_delivery)
         req_auto_inject = self._requires_auto_inject_perm(connection_id, agent_type, explicit_search, auto_inject, source_channel)
@@ -2631,7 +2825,7 @@ class RetrievalAndMemoryService:
             deadline = t0 + max(0.0, timeout_ms / 1000.0)
 
         # 1. Privacy & connection authorization checks ALWAYS run first.
-        if for_model and st.get("private_mode"):
+        if (for_model or source_channel == "local_assistant") and st.get("private_mode"):
             return self._early_return("blocked_private_mode", t0)
         if for_model and connection_id is None:
             return self._early_return("unauthorized_or_paused", t0)
@@ -2661,7 +2855,7 @@ class RetrievalAndMemoryService:
         effective_spaces = dedup_spaces
         if explicit_spaces and not effective_spaces:
             return self._early_return("space_not_authorized_or_unavailable", t0)
-        if for_model and effective_spaces:
+        if (for_model or source_channel == "local_assistant") and effective_spaces:
             try:
                 if hasattr(self.db, "filter_excluded_session_spaces"):
                     allowed_sp, excluded_sp = self.db.filter_excluded_session_spaces(
@@ -2685,28 +2879,34 @@ class RetrievalAndMemoryService:
             except LockBudgetExceeded:
                 return self._timeout_busy_response(t0, mode_lbl, reason="auth_lock_budget_exceeded")
 
-        if not _ASKING_PRIOR_RE.search(query):
+        try:
+            temporal = resolve_temporal_perspective(
+                query, now_iso() if query_time is None else query_time, explicit_as_of=explicit_as_of)
+        except (ValueError, OverflowError, TypeError):
+            return self._early_return("invalid_time", t0, close_reason="invalid_calendar_or_timestamp")
+        qtime = temporal.query_time
+        if not temporal.parsed_date and not _ASKING_PRIOR_RE.search(query):
             self._prepare_public_reference(query,effective_spaces,budget_chars,deadline)
-        qtime = query_time or now_iso()
 
         # 2. Early trigger gate: avoid loading DB/index on clearly non-memory queries
         #    (explicit_search=True from MCP edca_search_memory always bypasses this gate).
-        temporal = None
         if use_early_trigger and connection_id is not None and not explicit_search:
-            parsed = parse_question(
-                query=query,
-                history_turns=recent_history,
-                query_time=qtime,
-                explicit_as_of=explicit_as_of,
-                mode="enhanced",
-                is_pending_followup=False,
-            )
+            try:
+                parsed = parse_question(
+                    query=query,
+                    history_turns=recent_history,
+                    query_time=qtime,
+                    explicit_as_of=temporal.explicit_as_of,
+                    mode="enhanced",
+                    is_pending_followup=False,
+                )
+            except (ValueError, OverflowError):
+                # An older trigger cannot parse every valid ISO representation.
+                return self._early_return("invalid_time", t0, close_reason="trigger_calendar")
             if not parsed.get("needs_memory", True):
                 itype = parsed.get("intent_type", "not_needed")
                 if itype in _EARLY_CLOSE_INTENTS:
                     return self._early_return("skipped_by_trigger", t0, close_reason=f"common_trigger_{itype}")
-            # Reuse temporal perspective already computed by parse_question (avoid double parsing).
-            temporal = resolve_temporal_perspective(query, qtime, explicit_as_of=explicit_as_of)
 
         if not effective_spaces:
             if connection_id is not None and not explicit_search:
@@ -2749,8 +2949,9 @@ class RetrievalAndMemoryService:
                         res_fb["degrade_reason"] = res_fb.get("degrade_reason") or "index_fallback_legacy"
                     return res_fb
                 snapshots.append(snap)
-        except LockBudgetExceeded:
-            return self._timeout_busy_response(t0, mode_lbl, reason="index_lock_budget_exceeded", stage_timings_ms={"index_wait_ms": round((time.perf_counter() - t_idx0) * 1000.0, 3), "lock_wait_ms": round(float(idx_meta.get("build_lock_wait_ms", 0.0) + idx_meta.get("db_lock_wait_ms", 0.0)), 3)})
+        except LockBudgetExceeded as exc:
+            reason = "index_build_budget_exceeded" if exc.args == ("index_build_timeout",) else "index_lock_budget_exceeded"
+            return self._timeout_busy_response(t0, mode_lbl, reason=reason, stage_timings_ms={"index_wait_ms": round((time.perf_counter() - t_idx0) * 1000.0, 3), "lock_wait_ms": round(float(idx_meta.get("build_lock_wait_ms", 0.0) + idx_meta.get("db_lock_wait_ms", 0.0)), 3)})
         except Exception:
             if time.perf_counter() >= deadline:
                 return self._timeout_busy_response(t0, mode_lbl, reason="index_lock_budget_exceeded", stage_timings_ms={"index_wait_ms": round((time.perf_counter() - t_idx0) * 1000.0, 3)})
@@ -2766,13 +2967,32 @@ class RetrievalAndMemoryService:
         index_wait_ms = (time.perf_counter() - t_idx0) * 1000.0
         lock_wait_ms = float(idx_meta.get("build_lock_wait_ms", 0.0) + idx_meta.get("db_lock_wait_ms", 0.0))
 
-        if temporal is None:
-            temporal = resolve_temporal_perspective(query, qtime, explicit_as_of=explicit_as_of)
         k_cutoff_dt = parse_iso_dt(temporal.knowledge_cutoff)
         asking_prior = bool(_ASKING_PRIOR_RE.search(query))
         hide_superseded_or_hist = (temporal.mode == "current" and not asking_prior)
+        compare_versions = bool(_COMPARE_RE.search(query)) or (
+            asking_prior and temporal.mode == "current" and not temporal.parsed_date and not explicit_as_of)
+        ordinary = recall.current_lookup(query, recent_history, temporal)
 
         exclude_pending_confirm = req_auto_inject
+        read_fence = recall.snapshot_fence(snapshots)
+        try:
+            plan = recall.revision_plan((snap.revisions for snap in snapshots), temporal, compare_versions,
+                                        include_superseded_for_history, db=self.db,
+                                        spaces=[snap.space_id for snap in snapshots], deadline=deadline)
+        except LockBudgetExceeded:
+            return self._timeout_busy_response(t0, mode_lbl, reason="claim_lookup_lock_budget_exceeded")
+        compatible = None
+        if self._focus_tags or self._project_boundary:
+            boundary = self._project_boundary
+            allowed_project = recall.project_filter(boundary, {sid: all_sp[sid] for sid in effective_spaces}) if boundary else None
+            compatible = {e.memory_id for s in snapshots for e in s.entries
+                          if (not self._focus_tags or self._focus_tags.issubset(e.tags))
+                          and (not allowed_project or allowed_project(e.scope_features, e.tags, e))}
+        overlay_hidden = recall.overlay_exclusions(
+            (item for snapshot in snapshots for item in snapshot.overlays),
+            query, req_auto_inject, temporal, plan, self._focus_tags,
+            {e.memory_id for s in snapshots if s.overlays for e in s.entries if e.pinned}, compatible)
         # Filter visible entries across space snapshots (keeping snapshot index for fast vector lookup).
         idx_conflict_map: Dict[str, List[str]] = {}
         withheld_conflict_ids_idx: set[str] = set()
@@ -2780,10 +3000,14 @@ class RetrievalAndMemoryService:
         visible_per_snap: List[List[Tuple[int, int]]] = [[] for _ in snapshots]
         for s_idx, snap in enumerate(snapshots):
             v_bucket = visible_per_snap[s_idx]
+            def recorded(mid):
+                pos = snap.entry_index_by_id.get(mid)
+                return snap.entries[pos].recorded_at_dt if pos is not None else None
+
             for e_idx, e in enumerate(snap.entries):
-                if e.status == "deleted":
+                if e.status == "deleted" or e.memory_id in plan.hidden or e.memory_id in overlay_hidden:
                     continue
-                if not include_superseded_for_history and e.status == "superseded":
+                if compatible is not None and e.memory_id not in compatible:
                     continue
                 e_dt = e.recorded_at_dt
                 if e_dt is None:
@@ -2791,12 +3015,15 @@ class RetrievalAndMemoryService:
                         continue
                 elif e_dt > k_cutoff_dt:
                     continue
-                if hide_superseded_or_hist and (e.status == "superseded" or e.modality == "historical"):
+                if hide_superseded_or_hist and e.modality == "historical":
                     continue
-                c_peers = getattr(e, "unresolved_conflict_ids", ()) or ()
+                c_peers = e.unresolved_conflict_ids
                 if c_peers:
-                    idx_conflict_map[e.memory_id] = list(c_peers)
-                if exclude_pending_confirm and (e.status == "pending_confirm" or c_peers):
+                    c_peers = recall.known_peers(c_peers, k_cutoff_dt, recorded)
+                if c_peers or e.memory_id in plan.conflicts:
+                    c_peers = recall.merge_peers(c_peers, plan.conflicts.get(e.memory_id))
+                    idx_conflict_map[e.memory_id] = c_peers
+                if exclude_pending_confirm and (e.status == "pending_confirm" or e.pending_before_revision or c_peers):
                     if c_peers:
                         withheld_conflict_ids_idx.add(e.memory_id)
                     continue
@@ -2806,7 +3033,10 @@ class RetrievalAndMemoryService:
 
         if connection_id is not None and not explicit_search and not use_early_trigger:
             fake_snap = {"user_memory_opt_out": False, "unresolved_temporal_reason": None, "visible_count": len(visible_refs) + len(withheld_conflict_ids_idx)}
-            trig = evaluate_common_trigger(query, recent_history, qtime, fake_snap)
+            try:
+                trig = evaluate_common_trigger(query, recent_history, qtime, fake_snap)
+            except (ValueError, OverflowError):
+                return self._early_return("invalid_time", t0, close_reason="trigger_calendar")
             if not trig["allow_memory"]:
                 return self._early_return("skipped_by_trigger", t0, close_reason=trig["close_reason"], stage_timings_ms={"index_wait_ms": round(index_wait_ms, 3), "lock_wait_ms": round(lock_wait_ms, 3)})
 
@@ -2833,19 +3063,22 @@ class RetrievalAndMemoryService:
 
         lex_vals: List[float] = [0.0] * len(visible_refs)
         hist_sigs: List[bool] = [False] * len(visible_refs)
-        if q_len > 0 or weighted_h_terms:
+        if q_len and not weighted_h_terms:
+            for snap, visible in zip(snapshots, visible_per_snap):
+                score_visible(snap, visible, q_terms, lex_vals)
+        elif q_len > 0 or weighted_h_terms:
             for pos, (_s_idx, _e_idx, e) in enumerate(visible_refs):
                 d_terms = e.d_terms
                 if not d_terms:
                     continue
                 if q_len > 0:
-                    lq = sum(1 for tok in q_terms if tok in d_terms) / q_len
+                    lq = len(q_terms & d_terms) / q_len
                 else:
                     lq = 0.0
                 if weighted_h_terms:
                     lh = 0.0
                     for w, ht in weighted_h_terms:
-                        h_cov = sum(1 for tok in ht if tok in d_terms) / len(ht)
+                        h_cov = len(ht & d_terms) / len(ht)
                         val = w * h_cov
                         if val > lh:
                             lh = val
@@ -2858,9 +3091,10 @@ class RetrievalAndMemoryService:
                     lex_vals[pos] = lq
 
         # 5. Vectorized pre-normalized float32 dot-product semantic scoring.
+        # A concurrent model switch must not relabel an in-flight embedding.
+        adapter = self.bge.adapter if VECTOR_SUPPORT and self.bge.status == "ready" else None
         use_bge = (
-            self.bge.status == "ready"
-            and self.bge.adapter is not None
+            adapter is not None
             and ((time.perf_counter() - t0) * 1000.0) < timeout_ms * 0.6
             and time.perf_counter() < deadline
         )
@@ -2870,49 +3104,47 @@ class RetrievalAndMemoryService:
         dim_mismatch_skipped = 0
         encode_ms = 0.0
         sem_scores: List[Optional[float]] = [None] * len(visible_refs)
-        if use_bge and self.bge.adapter is not None:
+        if use_bge and adapter is not None:
             t_enc0 = time.perf_counter()
-            q_vecs, _ = self.bge.adapter.encode_queries([query])
+            q_vecs, _ = adapter.encode_queries([query])
             encode_ms = (time.perf_counter() - t_enc0) * 1000.0
             bge_encoded = True
-            if q_vecs and q_vecs[0]:
-                q64 = np.asarray(q_vecs[0], dtype=np.float64)
-                if q64.ndim == 1 and q64.size > 0 and np.all(np.isfinite(q64)):
-                    q_norm = float(np.linalg.norm(q64))
-                    if np.isfinite(q_norm) and q_norm > 1e-12:
-                        q32 = np.asarray(q64 / q_norm, dtype=np.float32)
-                        q_dim = int(q32.shape[0])
-                        active_model_key = normalize_model_key(getattr(self.bge.adapter, "model_path", ""))
-                        for s_idx, snap in enumerate(snapshots):
-                            if not snap.vector_groups or not visible_per_snap[s_idx]:
-                                continue
-                            vis_map = dict(visible_per_snap[s_idx])
-                            for grp in snap.vector_groups:
-                                # Strict dim match and reject labeled vectors from different embedding models.
-                                if grp.dim != q_dim:
-                                    dim_mismatch_skipped += sum(1 for e_idx in grp.entry_indices.tolist() if e_idx in vis_map)
-                                    continue
-                                if grp.model_key and active_model_key and grp.model_key != active_model_key:
-                                    model_mismatch_skipped += sum(1 for e_idx in grp.entry_indices.tolist() if e_idx in vis_map)
-                                    continue
-                                sims = np.maximum(0.0, grp.matrix @ q32)
-                                for row_pos, e_idx in enumerate(grp.entry_indices.tolist()):
-                                    vis_pos = vis_map.get(e_idx)
-                                    if vis_pos is not None:
-                                        sem_scores[vis_pos] = float(sims[row_pos])
-                                        valid_vectors_scored += 1
+            q32 = normalize_query(q_vecs)
+            if q32 is not None:
+                q_dim = int(q32.shape[0])
+                active_model_key = normalize_model_key(getattr(adapter, "model_path", ""))
+                for s_idx, snap in enumerate(snapshots):
+                    if not snap.vector_groups or not visible_per_snap[s_idx]:
+                        continue
+                    vis_map = dict(visible_per_snap[s_idx])
+                    for grp in snap.vector_groups:
+                        # Strict dim match and reject labeled vectors from different embedding models.
+                        if grp.dim != q_dim:
+                            dim_mismatch_skipped += sum(1 for e_idx in grp.entry_indices.tolist() if e_idx in vis_map)
+                            continue
+                        if grp.model_key and active_model_key and grp.model_key != active_model_key:
+                            model_mismatch_skipped += sum(1 for e_idx in grp.entry_indices.tolist() if e_idx in vis_map)
+                            continue
+                        sims = vector_scores(grp.matrix, q32)
+                        for row_pos, e_idx in enumerate(grp.entry_indices.tolist()):
+                            vis_pos = vis_map.get(e_idx)
+                            if vis_pos is not None:
+                                sem_scores[vis_pos] = float(sims[row_pos])
+                                valid_vectors_scored += 1
 
         # 6. Hybrid scoring & lightweight top-K selection (deferring sanitization and DB lookups to top-K).
         asking_experience = bool(_ASKING_EXPERIENCE_RE.search(query))
         eff_k = max_k if max_k is not None else (3 if st.get("experimental_k3_enabled") else 2)
         scored_tuples: List[Tuple[float, str, str, int, float, Optional[float]]] = []
+        # Without a history signal, positive lexical coverage means that
+        # at least one query word matched. No sort or normalization per row.
+        substantive = {t for t in q_terms if not _noise_term(t)} if req_auto_inject else set()
         for pos, (_s_idx, _e_idx, e) in enumerate(visible_refs):
             ls = lex_vals[pos]
             ss = sem_scores[pos]
-            if req_auto_inject and ss is None and not hist_sigs[pos] and q_terms and e.d_terms:
-                matched_all = sorted(q_terms & e.d_terms)
-                if _is_noise_only_lexical_match(matched_all, ss, hist_sigs[pos]):
-                    continue
+            if (req_auto_inject and ss is None and not hist_sigs[pos] and ls > 0
+                    and substantive.isdisjoint(e.d_terms)):
+                continue
             score = (0.65 * ss + 0.35 * ls) if ss is not None else ls
             if score <= 0.0:
                 continue
@@ -2927,55 +3159,79 @@ class RetrievalAndMemoryService:
             scored_tuples.append((-round(score, 4), e.recorded_at, e.memory_id, pos, ls, ss))
 
         all_hits_count = len(scored_tuples)
-        top_tuples = heapq.nsmallest(eff_k, scored_tuples, key=lambda x: (x[0], x[1], x[2]))
+        adaptive = (eff_k == 2 and req_auto_inject and ordinary and not self._focus_tags
+                    and not self._project_boundary and not self._public_ref and not asking_experience
+                    and valid_vectors_scored >= 6 and _env_flag_enabled("EDCA_ADAPTIVE_SECOND", False)
+                    and memory_adaptive.eligible(query, active_model_key))
+        sample = heapq.nsmallest(6 if adaptive else eff_k, scored_tuples, key=lambda x: (x[0], x[1], x[2]))
+        top_tuples = sample[:eff_k] if adaptive else sample
 
-        if explicit_search and idx_conflict_map:
-            vis_pos_by_id = {e.memory_id: pos for pos, (_s, _ei, e) in enumerate(visible_refs)}
-            tuple_by_id = {visible_refs[t[3]][2].memory_id: t for t in scored_tuples}
-            present_top_ids = {visible_refs[t[3]][2].memory_id for t in top_tuples}
-            expanded_top = list(top_tuples)
-            for t in list(top_tuples):
-                mid_t = visible_refs[t[3]][2].memory_id
-                for pid in idx_conflict_map.get(mid_t, []):
-                    if pid in present_top_ids or pid not in vis_pos_by_id:
-                        continue
-                    present_top_ids.add(pid)
-                    if pid in tuple_by_id:
-                        expanded_top.append(tuple_by_id[pid])
-                    else:
-                        ppos = vis_pos_by_id[pid]
-                        pe = visible_refs[ppos][2]
-                        expanded_top.append((0.0, pe.recorded_at, pe.memory_id, ppos, 0.0, None))
-            top_tuples = expanded_top
+        scope_reason = ""
+        if 1 <= eff_k <= 3 and not explicit_as_of and temporal.mode == "current" and not asking_prior:
+            selection = rerank_scope(query, scored_tuples, top_tuples,
+                features=lambda t: visible_refs[t[3]][2].scope_features, score=lambda t: -t[0],
+                tie_key=lambda t: (t[1] or "", t[2]),
+                recent_history=recent_history, conflicted=lambda t: bool(idx_conflict_map.get(t[2])))
+            if selection.top != top_tuples:
+                scope_reason = selection.reason
+            top_tuples = list(selection.top)
+            if eff_k == 2 and ordinary and _env_flag_enabled("EDCA_PRESERVE_CONFIRMED_ANSWER", True):
+                reserved = reserve_current_answer(
+                    query, scored_tuples, top_tuples, ordinary=ordinary, now=temporal.knowledge_cutoff,
+                    origin=lambda t: visible_refs[t[3]][2], score=lambda t: -t[0],
+                    lexical=lambda t: round(t[4], 4), scope_reason=selection.reason,
+                    conflicted=lambda t: bool(idx_conflict_map.get(t[2])),
+                    budget_chars=budget_chars, deadline=deadline,
+                    allow_pair=len(effective_spaces) == 1 and not withheld_conflict_ids_idx)
+                if reserved is not top_tuples:
+                    top_tuples, scope_reason = reserved, "confirmed_answer"
+        components = recall.Components()
+        if any(idx_conflict_map.get(t[2]) for t in top_tuples):
+            vis_pos_by_id = {e.memory_id: pos for pos, (_, _, e) in enumerate(visible_refs)}
+            components = recall.complete_groups([t[2] for t in top_tuples], idx_conflict_map, vis_pos_by_id)
+            if components.incomplete:
+                return self._incomplete_group(t0, budget_chars)
+            tuple_by_id = {t[2]: t for t in scored_tuples}
+            for pid in components.extra:
+                ppos = vis_pos_by_id[pid]
+                pe = visible_refs[ppos][2]
+                top_tuples.append(tuple_by_id.get(pid, (0.0, pe.recorded_at, pe.memory_id, ppos, 0.0, None)))
 
         ranked_top: List[Dict[str, Any]] = []
         for neg_rscore, _rec_at, _mid, pos, ls, ss in top_tuples:
             _s_idx, _e_idx, e = visible_refs[pos]
             body_text = e.verbatim_quote
-            if e.curated:
+            if e.overlay and not e.overlay.sources:
+                body_text = "[来源未核验] " + e.summary
+            elif e.curated:
                 body_text = f"[{e.curation_topic} · {e.curation_status_field}] {e.summary}"
-            if e.status == "superseded":
-                body_text = f"[旧计划/已被修订] {body_text}"
-            elif e.has_previous_version and not e.curated:
-                body_text = f"[当前有效/已修订] {body_text}"
+            show_prev = (e.has_previous_version and not self._focus_tags and not self._project_boundary
+                         and e.memory_id not in plan.suppressed_previous)
+            body_text, presented_status = recall.presented_version(
+                e.memory_id, body_text, e.status, show_prev, e.curated, plan,
+                prior_pending=e.pending_before_revision)
             clues = sorted(q_terms & e.d_terms)[:8] if (q_terms and e.d_terms) else []
-            if e.has_previous_version and time.perf_counter() >= deadline:
+            if show_prev and time.perf_counter() >= deadline:
                 return self._timeout_busy_response(t0, mode_lbl, bge_encoded=bge_encoded, valid_vectors_scored=valid_vectors_scored, reason="prev_lookup_budget_exceeded")
             try:
-                prev_ver = self.db.get_previous_version_brief(e.supersedes_id, deadline=deadline) if e.has_previous_version else None
+                prev_ver = self.db.get_previous_version_brief(e.supersedes_id, deadline=deadline) if show_prev else None
             except LockBudgetExceeded:
                 return self._timeout_busy_response(t0, mode_lbl, bge_encoded=bge_encoded, valid_vectors_scored=valid_vectors_scored, reason="prev_lookup_lock_budget_exceeded")
             ranked_top.append({
                 "source_turn_id": e.memory_id,
                 "memory_id": e.memory_id,
                 "space_id": e.space_id,
-                "actor": e.speaker,
+                "actor": "assistant" if e.overlay else e.speaker,
+                "kind": e.kind, "modality": e.modality,
+                "_overlay": e.overlay,
                 "curated": e.curated,
                 "recorded_at": e.recorded_at,
                 "effective_at": e.curation_effective_at if e.curated else e.effective_at,
-                "status": e.status,
+                "status": presented_status, "_prior_pending": e.pending_before_revision,
+                "_category": e.category, "_origin": e,
                 "summary": e.summary,
-                "body": sanitize_for_agent_boundary(body_text),
+                "body": body_text,
+                "_text_cache": snapshots[_s_idx].window_cache,
                 "raw_score": -neg_rscore,
                 "lexical_score": round(ls, 4),
                 "semantic_score": round(ss, 4) if ss is not None else None,
@@ -2985,25 +3241,22 @@ class RetrievalAndMemoryService:
                 "_version_sig": e.version_sig,
             })
 
-        # Ensure conflict map only references peers actually present & visible in current snapshots
-        visible_id_set = {e.memory_id for _s, _ei, e in visible_refs}
-        filtered_idx_conflict_map = {
-            mid: [pid for pid in peers if pid in visible_id_set]
-            for mid, peers in idx_conflict_map.items()
-            if mid in visible_id_set
-        }
-        filtered_idx_conflict_map = {k: v for k, v in filtered_idx_conflict_map.items() if v}
 
+        if (adaptive and not scope_reason and len(sample) == 6 and all(t[5] is not None for t in sample)
+                and memory_adaptive.weak_second(query, ranked_top, -sample[-1][0], idx_conflict_map)):
+            ranked_top = ranked_top[:1]
+            scope_reason = "isolated_first"
         t_pack0 = time.perf_counter()
         packed, delivered_items, has_unresolved_conflict, conflict_ids_out = self._apply_conflict_aware_packing(
             ranked_top=ranked_top,
-            conflict_peers_by_id=filtered_idx_conflict_map,
+            conflict_peers_by_id=idx_conflict_map,
             query=query,
             qtime=qtime,
             all_hits_count=all_hits_count,
             eff_k=eff_k,
             budget_chars=budget_chars,
-            explicit_search=explicit_search,
+            explicit_search=explicit_search or bool(components.groups),
+            groups=components.groups, allow_fold=ordinary, deadline=deadline,
         )
         pack_ms = (time.perf_counter() - t_pack0) * 1000.0
         expected_sigs: Dict[str, str] = {it["memory_id"]: next(r["_version_sig"] for r in ranked_top if r["memory_id"] == it["memory_id"]) for it in delivered_items}
@@ -3013,6 +3266,9 @@ class RetrievalAndMemoryService:
         if delivered_items or bge_encoded:
             if time.perf_counter() >= deadline:
                 return self._timeout_busy_response(t0, mode_lbl, bge_encoded=bge_encoded, valid_vectors_scored=valid_vectors_scored, reason="delivery_lock_budget_exceeded", stage_timings_ms={"lock_wait_ms": round(lock_wait_ms, 3), "index_wait_ms": round(index_wait_ms, 3), "encode_ms": round(encode_ms, 3), "pack_ms": round(pack_ms, 3)})
+            guard = getattr(self.db, "failover_blocked", None)
+            if guard and guard():
+                return self._early_return("offline_memory_unavailable", t0)
             t_dlv0 = time.perf_counter()
             ver = self.db.verify_and_record_deliveries(
                 connection_id=connection_id,
@@ -3025,6 +3281,8 @@ class RetrievalAndMemoryService:
                 record_delivery=record_delivery,
                 k_cutoff_iso=temporal.knowledge_cutoff,
                 hide_superseded_or_hist=hide_superseded_or_hist,
+                read_fence=read_fence, effective_date=temporal.effective_date,
+                restored_ids=plan.restored.intersection(expected_sigs),
                 include_superseded_for_history=include_superseded_for_history,
                 require_auto_inject=req_auto_inject,
                 extra_session_ids=extra_session_ids,
@@ -3064,11 +3322,18 @@ class RetrievalAndMemoryService:
             delivery_recorded = bool(ver.get("delivery_recorded"))
 
         records_text = packed["records_text"] if (has_unresolved_conflict and packed["budget_blocked"]) else "\n".join(item["line"] for item in delivered_items)
+        advice = {}
+        if (len(delivered_items) == 2 and ordinary and "项目" in query
+                and not has_unresolved_conflict and not packed["budget_blocked"]
+                and _env_flag_enabled("EDCA_VALUE_NOTICE", True)):
+            advice = candidate_value_notice(
+                self.db, delivered_items, ordinary=ordinary, now=qtime, query=query,
+                connection_id=connection_id, deadline=deadline)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         sem_exec = bool(bge_encoded and valid_vectors_scored > 0)
         degraded = False
         degrade_reason: Optional[str] = None
-        if self.bge.status != "ready" or self.bge.adapter is None:
+        if adapter is None:
             degraded, degrade_reason = True, "bge_unavailable"
         elif not bge_encoded:
             degraded, degrade_reason = True, "bge_gate_skipped"
@@ -3088,6 +3353,10 @@ class RetrievalAndMemoryService:
             "has_unresolved_conflict": bool(has_unresolved_conflict or (not delivered_items and withheld_conflict_ids_idx and req_auto_inject)),
             "conflict_memory_ids": conflict_ids_out if has_unresolved_conflict else (sorted(withheld_conflict_ids_idx) if (not delivered_items and withheld_conflict_ids_idx and req_auto_inject) else []),
             "temporal": temporal.to_dict(), "records_text": records_text,
+            "duplicates_folded": packed.get("duplicates_folded", 0),
+            "lineage_folded": packed.get("lineage_folded", 0),
+            "scope_reason": scope_reason,
+            **advice,
             "boundary_notice": AGENT_DATA_BOUNDARY_NOTICE if packed["records_text"] else "",
             "sent_count": packed["sent_count"], "budget_chars": budget_chars,
             "total_records_chars": len(records_text),

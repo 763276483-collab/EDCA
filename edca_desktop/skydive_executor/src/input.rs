@@ -3,6 +3,7 @@
 //! Derived from SayHand commit 7e628357a21cf06a6713ba03131ba428dfce9b7b (MIT).
 use crate::keys::{extended, ALT, CTRL, SHIFT, WIN};
 use crate::pointer_lease::Lease;
+use crate::uia_observe::ObservedControl;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
-    IsIconic, IsWindow, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT,
+    IsIconic, IsWindow, SetForegroundWindow, ShowWindowAsync, WindowFromPoint, GA_ROOT,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
 };
 
@@ -44,6 +45,7 @@ impl Button {
 }
 
 pub trait InputSink: Send {
+    fn inspect_point(&self, hwnd: u64, pid: u32, x: i32, y: i32) -> Result<ObservedControl, &'static str>;
     fn cursor(&self) -> (i32, i32);
     fn move_to(&mut self, x: i32, y: i32) -> bool;
     fn button(&mut self, b: Button, down: bool) -> bool;
@@ -53,6 +55,12 @@ pub trait InputSink: Send {
     fn foreground(&self) -> u64;
     fn target_at(&self, _x: i32, _y: i32) -> u64 {
         self.foreground()
+    }
+    fn verify_point(&self, hwnd: u64, _pid: u32, x: i32, y: i32) -> Result<(), &'static str> {
+        if self.foreground() != hwnd || self.target_at(x, y) != hwnd {
+            return Err("foreground_window_changed");
+        }
+        Ok(())
     }
     fn release_all(&mut self);
     fn out_of_reach(&self) -> bool {
@@ -184,6 +192,10 @@ pub struct RealInput {
 }
 
 impl InputSink for RealInput {
+    fn inspect_point(&self, hwnd: u64, pid: u32, x: i32, y: i32) -> Result<ObservedControl, &'static str> {
+        crate::uia_observe::point_control(hwnd, pid, x, y)
+    }
+
     fn cursor(&self) -> (i32, i32) {
         let mut p = POINT::default();
         let _ = unsafe { GetCursorPos(&mut p) };
@@ -255,6 +267,10 @@ impl InputSink for RealInput {
         unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT).0 as u64 }
     }
 
+    fn verify_point(&self, hwnd: u64, pid: u32, x: i32, y: i32) -> Result<(), &'static str> {
+        crate::paper_capture::pointer_window(hwnd, pid, x, y).map(|_| ())
+    }
+
     fn out_of_reach(&self) -> bool {
         !we_are_elevated() && window_elevated(unsafe { GetForegroundWindow() })
     }
@@ -311,6 +327,29 @@ impl SimulatedInput {
 }
 
 impl InputSink for SimulatedInput {
+    fn inspect_point(&self, hwnd: u64, pid: u32, x: i32, y: i32) -> Result<ObservedControl, &'static str> {
+        let state = self.state.lock().unwrap();
+        if state.elevated { return Err("elevated_window_forbidden"); }
+        if pid != 4242 || hwnd != state.foreground { return Err("foreground_window_changed"); }
+        use crate::displays::RectPx;
+        let (name, role, class_name, child, rect) = match (x, y) {
+            (860..1220, 140..184) => ("右边的搜索框", "search", "Edit", 2001,
+                RectPx { left:860, top:140, right:1220, bottom:184 }),
+            (700..820, 140..184) => ("同步按钮", "button", "Button", 2002,
+                RectPx { left:700, top:140, right:820, bottom:184 }),
+            (500..620, 140..184) => ("付款", "button", "Button", 2003,
+                RectPx { left:500, top:140, right:620, bottom:184 }),
+            (100..1300, 100..850) => ("", "other", "Notepad", hwnd,
+                RectPx { left:100, top:100, right:1300, bottom:850 }),
+            _ => return Err("foreground_window_changed"),
+        };
+        Ok(crate::uia_observe::ObservedControl {
+            control_id: "point_1".into(), name: name.into(), role: role.into(), class_name: class_name.into(),
+            rect, hwnd: child, is_password: false, is_enabled: true, has_focus: false, is_sensitive: false,
+            risk_level: crate::uia_observe::classify_control_risk(name, role, false).into(), value_preview_len: 0,
+        })
+    }
+
     fn cursor(&self) -> (i32, i32) {
         self.state.lock().unwrap().cursor
     }
@@ -392,6 +431,7 @@ pub fn execute_move(
     ty: i32,
     smooth: bool,
     step_sleep_ms: u64,
+    binding: Option<(u64, u32)>,
 ) -> Result<Vec<(i32, i32)>, &'static str> {
     if stop_gen.load(Ordering::SeqCst) != gen_at_start || lease.is_revoked() {
         return Err("aborted_before_move");
@@ -405,6 +445,9 @@ pub fn execute_move(
     let mut trail = vec![(sx, sy)];
     let steps = if smooth { 10 } else { 1 };
     for i in 1..=steps {
+        if let Some((hwnd, pid)) = binding {
+            sink.verify_point(hwnd, pid, tx, ty)?;
+        }
         if sink.foreground() != fg {
             return Err("foreground_window_changed");
         }
@@ -427,6 +470,31 @@ pub fn execute_move(
     Ok(trail)
 }
 
+pub struct ClickBinding {
+    pub pid: u32,
+    pub expires_at_ms: u64,
+    pub control: Option<ObservedControl>,
+}
+
+impl ClickBinding {
+    fn validate(&self, sink: &dyn InputSink, hwnd: u64, x: i32, y: i32) -> Result<(), &'static str> {
+        // Hover can switch pages or expose a different control in the same HWND.
+        // Re-read the element at the actual cursor, even if the PID still matches.
+        let old = self.control.as_ref().ok_or("unsafe_click_target")?;
+        let new = sink.inspect_point(hwnd, self.pid, x, y)?;
+        if old.risk_level != "safe" || new.risk_level != "safe" {
+            return Err("unsafe_click_target");
+        }
+        if old.hwnd != new.hwnd || old.name != new.name || old.role != new.role
+            || old.rect != new.rect || old.class_name != new.class_name {
+            return Err("target_changed");
+        }
+        if crate::protocol::now_unix_ms() > self.expires_at_ms { return Err("request_expired"); }
+        if sink.cursor() != (x, y) { return Err("target_changed"); }
+        sink.verify_point(hwnd, self.pid, x, y)
+    }
+}
+
 /// Performs a single click, optionally returning cursor home via pointer lease.
 pub fn execute_click(
     sink: &mut dyn InputSink,
@@ -439,12 +507,19 @@ pub fn execute_click(
     return_pointer: bool,
     hold_ms: u64,
     expected_hwnd: u64,
+    binding: Option<ClickBinding>,
 ) -> Result<(), &'static str> {
     if stop_gen.load(Ordering::SeqCst) != gen_at_start || lease.is_revoked() {
         return Err("aborted_before_click");
     }
     if sink.out_of_reach_at(x, y) {
         return Err("elevated_window_forbidden");
+    }
+    if let Some(check) = &binding {
+        sink.verify_point(expected_hwnd, check.pid, x, y)?;
+        if stop_gen.load(Ordering::SeqCst) != gen_at_start || lease.is_revoked() {
+            return Err("aborted_before_click");
+        }
     }
     let _motion = lease.watch_motion();
     if return_pointer {
@@ -459,10 +534,20 @@ pub fn execute_click(
         return Err("aborted_before_click");
     }
     let (cx, cy) = sink.cursor();
+    if let Some(check) = &binding {
+        if let Err(reason) = check.validate(sink, expected_hwnd, cx, cy) {
+            let _ = lease.end();
+            return Err(reason);
+        }
+    }
     if sink.foreground() != expected_hwnd || sink.target_at(cx, cy) != expected_hwnd
         || cx.abs_diff(x) > 2 || cy.abs_diff(y) > 2 {
         let _ = lease.end();
         return Err("foreground_window_changed");
+    }
+    if stop_gen.load(Ordering::SeqCst) != gen_at_start || lease.is_revoked() {
+        let _ = lease.end();
+        return Err("aborted_before_click");
     }
     let ok = sink.button(button, true)
         && {
@@ -528,7 +613,10 @@ pub fn parse_safe_shortcut(keys: &str) -> Result<Vec<u16>, &'static str> {
 }
 
 /// Restores focus to a previously verified non-elevated target window.
-pub fn focus_window_verified(hwnd: u64) -> Result<u64, &'static str> {
+pub fn focus_window_verified(
+    hwnd: u64,
+    verify: impl Fn() -> Result<(), &'static str>,
+) -> Result<u64, &'static str> {
     if hwnd == 0 {
         return Err("invalid_target_hwnd");
     }
@@ -540,32 +628,70 @@ pub fn focus_window_verified(hwnd: u64) -> Result<u64, &'static str> {
         return Err("elevated_window_forbidden");
     }
     unsafe {
+        verify()?;
         if IsIconic(h).as_bool() {
-            let _ = ShowWindow(h, SW_RESTORE);
+            let _ = ShowWindowAsync(h, SW_RESTORE);
+            verify()?;
         }
-        // Gentle input pulse so Windows allows foreground handoff reliably.
-        let _ = SendInput(
-            &[INPUT {
-                r#type: INPUT_MOUSE,
-                ..Default::default()
-            }],
-            size_of::<INPUT>() as i32,
-        );
-        let _ = SetForegroundWindow(h);
+        // Foreground grants are controlled by Windows. Do not inject input
+        // or manufacture a foreground grant to bypass that decision.
+        if real_foreground() != hwnd { let _ = SetForegroundWindow(h); }
     }
-    let deadline = Instant::now() + Duration::from_millis(220);
-    while Instant::now() < deadline {
-        if real_foreground() == hwnd {
+    let deadline = Instant::now() + Duration::from_millis(360);
+    loop {
+        if real_foreground() == hwnd && !unsafe { IsIconic(h) }.as_bool() {
+            verify()?;
+            if real_foreground() != hwnd { return Err("focus_restore_failed"); }
             return Ok(hwnd);
         }
+        if Instant::now() >= deadline { break; }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let cur = real_foreground();
-    if cur == hwnd {
-        Ok(hwnd)
-    } else {
-        Err("focus_restore_failed")
+    verify()?;
+    Err("focus_restore_failed")
+}
+
+/// Only the named activation command can request UIA focus. The general
+/// focus_window command retains its ordinary Win32-only path.
+pub fn activate_window_verified(
+    target: &crate::protocol::AppActivation,
+    verify: impl Fn() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let h = HWND(target.hwnd as *mut core::ffi::c_void);
+    finish_activation(
+        focus_window_verified(target.hwnd, &verify),
+        &verify,
+        || crate::uia_observe::focus_top_level_once(target, &verify),
+        || real_foreground() == target.hwnd && !unsafe { IsIconic(h) }.as_bool(),
+        Duration::from_millis(220),
+    )
+}
+
+fn finish_activation(
+    primary: Result<u64, &'static str>,
+    verify: impl Fn() -> Result<(), &'static str>,
+    request_focus: impl FnOnce() -> Result<(), &'static str>,
+    ready: impl Fn() -> bool,
+    wait: Duration,
+) -> Result<(), &'static str> {
+    match primary {
+        Ok(_) => (),
+        Err("focus_restore_failed") => {
+            verify()?;
+            if !ready() {
+                let requested = request_focus();
+                verify()?;
+                requested?;
+                let deadline = Instant::now() + wait;
+                while !ready() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        Err(reason) => return Err(reason),
     }
+    verify()?;
+    if ready() { Ok(()) } else { Err("focus_restore_failed") }
 }
 
 /// Executes a strictly whitelisted local editing shortcut (Ctrl+A, Ctrl+C, Ctrl+Z, etc.).
@@ -667,6 +793,7 @@ pub fn execute_scroll_steps(
     delta_per_step: i32,
     steps: u32,
     interval_ms: u64,
+    binding: Option<(u64, u32)>,
 ) -> Result<u32, (&'static str, u32)> {
     let steps = steps.min(60);
     if steps == 0 {
@@ -677,6 +804,12 @@ pub fn execute_scroll_steps(
     }
     if sink.out_of_reach_at(x, y) {
         return Err(("elevated_window_forbidden", 0));
+    }
+    if let Some((hwnd, pid)) = binding {
+        sink.verify_point(hwnd, pid, x, y).map_err(|e| (e, 0))?;
+        if stop_gen.load(Ordering::SeqCst) != gen_at_start || lease.is_revoked() {
+            return Err(("aborted_before_scroll", 0));
+        }
     }
     let _motion = lease.watch_motion();
     let fg = sink.foreground();
@@ -689,8 +822,17 @@ pub fn execute_scroll_steps(
             return Err(("aborted_during_scroll", done));
         }
         let (cx, cy) = sink.cursor();
+        if let Some((hwnd, pid)) = binding {
+            sink.verify_point(hwnd, pid, cx, cy).map_err(|e| (e, done))?;
+            if cx.abs_diff(x) > 2 || cy.abs_diff(y) > 2 {
+                return Err(("target_changed", done));
+            }
+        }
         if sink.foreground() != fg || sink.target_at(cx, cy) != fg {
             return Err(("foreground_window_changed", done));
+        }
+        if stop_gen.load(Ordering::SeqCst) != gen_at_start || lease.is_revoked() {
+            return Err(("aborted_during_scroll", done));
         }
         if !sink.wheel(delta_per_step) {
             return Err(("scroll_input_failed", done));
@@ -734,7 +876,7 @@ mod tests {
         let mut sink = SimulatedInput::new(st.clone());
         let lease = Lease::default();
         let gen = AtomicU64::new(1);
-        let trail = execute_move(&mut sink, &lease, &gen, 1, 800, 400, true, 0).unwrap();
+        let trail = execute_move(&mut sink, &lease, &gen, 1, 800, 400, true, 0, None).unwrap();
         assert!(trail.len() >= 10);
         let s = st.lock().unwrap();
         assert_eq!(s.cursor, (800, 400));
@@ -767,8 +909,70 @@ mod tests {
             std::thread::sleep(Duration::from_millis(30));
             g2.fetch_add(1, Ordering::SeqCst);
         });
-        let res = execute_scroll_steps(&mut sink, &lease, &gen, 1, 500, 500, -120, 20, 25);
+        let res = execute_scroll_steps(&mut sink, &lease, &gen, 1, 500, 500, -120, 20, 25, None);
         assert!(matches!(res, Err(("aborted_during_scroll", done)) if done < 20));
+    }
+
+    #[test]
+    fn activation_fallback_is_single_shot_and_requires_a_real_restored_foreground() {
+        use std::cell::Cell;
+        let requests = Cell::new(0);
+        let ready = Cell::new(false);
+        let request = || { requests.set(requests.get() + 1); Ok(()) };
+        let check = || ready.get();
+        let failed = Err("focus_restore_failed");
+        let wait = Duration::ZERO;
+        // No UIA request for access denial, stale turns or an already restored foreground.
+        for reason in ["target_window_changed", "elevated_window_forbidden", "stale_stop_generation"] {
+            assert_eq!(finish_activation(Err(reason), || Ok(()), request, check, wait), Err(reason));
+            assert_eq!(finish_activation(failed, || Err(reason), request, check, wait), Err(reason));
+        }
+        ready.set(true);
+        assert!(finish_activation(Ok(1001), || Ok(()), request, check, wait).is_ok());
+        assert!(finish_activation(failed, || Ok(()), request, check, wait).is_ok());
+        assert_eq!(requests.get(), 0);
+        // SetFocus succeeding does not mean that the host granted foreground.
+        ready.set(false);
+        assert_eq!(finish_activation(failed, || Ok(()), request, check, wait), Err("focus_restore_failed"));
+        assert_eq!(requests.get(), 1);
+        let restore = || { ready.set(true); request() };
+        assert!(finish_activation(failed, || Ok(()), restore, check, wait).is_ok());
+        assert_eq!(requests.get(), 2);
+        // A successful focus request cannot override a stop or PID change during the call.
+        for reason in ["stale_stop_generation", "target_window_changed", "request_expired"] {
+            ready.set(false);
+            let verify = || if ready.get() { Err(reason) } else { Ok(()) };
+            assert_eq!(finish_activation(failed, verify, restore, check, wait), Err(reason));
+        }
+        assert_eq!(requests.get(), 5);
+    }
+
+    #[test]
+    fn bound_click_rechecks_control_after_hover_and_fails_closed() {
+        let st = Arc::new(Mutex::new(SimState { foreground: 1001, ..Default::default() }));
+        let mut sink = SimulatedInput::new(st.clone());
+        let lease = Lease::default();
+        let gen = AtomicU64::new(1);
+        let control = sink.inspect_point(1001, 4242, 750, 160).unwrap();
+        let binding = |expiry| Some(ClickBinding { pid: 4242, expires_at_ms: expiry, control: Some(control.clone()) });
+        let result = execute_click(&mut sink, &lease, &gen, 1, 750, 160, Button::Left, true, 0, 99, binding(u64::MAX));
+        assert_eq!(result, Err("foreground_window_changed"));
+        assert_eq!(execute_move(&mut sink, &lease, &gen, 1, 750, 160, false, 0, Some((99, 4242))),
+            Err("foreground_window_changed"));
+        assert_eq!(execute_scroll_steps(&mut sink, &lease, &gen, 1, 750, 160, -120, 1, 0, Some((99, 4242))),
+            Err(("foreground_window_changed", 0)));
+        assert!(st.lock().unwrap().moves.is_empty());
+        for (x, expiry, reason) in [
+            (550, u64::MAX, "unsafe_click_target"),
+            (820, u64::MAX, "unsafe_click_target"),
+            (900, u64::MAX, "target_changed"),
+            (750, 1, "request_expired"),
+        ] {
+            let result = execute_click(&mut sink, &lease, &gen, 1, x, 160, Button::Left, true, 0, 1001, binding(expiry));
+            assert_eq!(result, Err(reason));
+            assert_eq!(lease.home(), None);
+            assert!(st.lock().unwrap().clicks.is_empty());
+        }
     }
 
     #[test]
@@ -780,7 +984,7 @@ mod tests {
         let mut sink = SimulatedInput::new(st.clone());
         let lease = Lease::default();
         let gen = AtomicU64::new(1);
-        let result = execute_click(&mut sink, &lease, &gen, 1, 300, 100, Button::Left, true, 0, 41);
+        let result = execute_click(&mut sink, &lease, &gen, 1, 300, 100, Button::Left, true, 0, 41, None);
         assert_eq!(result, Err("foreground_window_changed"));
         assert!(st.lock().unwrap().clicks.is_empty());
         assert_eq!(lease.home(), None);

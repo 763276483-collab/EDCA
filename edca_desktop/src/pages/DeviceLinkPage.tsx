@@ -25,7 +25,7 @@ import { DeviceLinkClientKitResult, DeviceLinkStatus, edcaApi } from "../api/edc
 const POLL_INTERVAL_MS = 3000;
 
 interface DeviceLinkPageProps {
-  onRoleChanged?: () => void;
+  onRoleChanged?: (phase: "start" | "ready" | "sync") => void;
   onOpenConnections?: () => void;
 }
 
@@ -213,6 +213,16 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
     }
   }, []);
 
+  const saveRole = useCallback(async (patch: Parameters<typeof edcaApi.deviceLinkSetRole>[0]) => {
+    // Old requests or search terms must never follow the user to another library.
+    onRoleChanged?.("start");
+    try {
+      return await edcaApi.deviceLinkSetRole(patch);
+    } finally {
+      onRoleChanged?.("ready");
+    }
+  }, [onRoleChanged]);
+
   const handleSetRoleConfig = useCallback(
     async (
       patch: {
@@ -232,7 +242,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
       setErrorMsg(null);
       setNoticeMsg(null);
       try {
-        let next = await edcaApi.deviceLinkSetRole(patch);
+        let next = await saveRole(patch);
         if (!mountedRef.current) return;
         if (alsoProbe && next.role === "client") {
           next = await edcaApi.deviceLinkProbeHost();
@@ -242,9 +252,6 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
         syncInputsFromStatus(next, true);
         setBackendOutdated(false);
         if (successMsg) setNoticeMsg(successMsg);
-        if (patch.role !== undefined && onRoleChanged) {
-          onRoleChanged();
-        }
       } catch (err) {
         if (!mountedRef.current) return;
         if (isBackendOutdatedError(err)) {
@@ -257,7 +264,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
         if (mountedRef.current) setBusyAction(null);
       }
     },
-    [onRoleChanged, syncInputsFromStatus]
+    [saveRole, syncInputsFromStatus]
   );
 
   const handleProbeHost = useCallback(async () => {
@@ -271,12 +278,13 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
       // Save unsaved target inputs first if edited
       if (dirtyTarget) {
         const parsedPort = parseInt(targetPortInput, 10) || 47841;
-        await edcaApi.deviceLinkSetRole({
+        await saveRole({
           target_host: targetHostInput.trim(),
           target_port: parsedPort,
         });
       }
       const next = await edcaApi.deviceLinkProbeHost();
+      onRoleChanged?.("sync");
       if (!mountedRef.current) return;
       setStatus(next);
       syncInputsFromStatus(next, true);
@@ -287,7 +295,6 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
             (p.allowed_spaces || []).join("、") || "personal"
           }`
         );
-        if (onRoleChanged) onRoleChanged();
       } else if (p?.connected_needs_mcp || p?.status_code === 403) {
         setNoticeMsg(
           "已向主电脑发出探测请求！请回到主电脑 EDCA「设备互联」页，找到标有「最近 20 秒有请求」的本机，勾选「允许远程电脑 AI 接入（MCP 读写记忆库）」，再回来点一次测试。"
@@ -302,7 +309,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
       acting.current = false;
       if (mountedRef.current) setBusyAction(null);
     }
-  }, [dirtyTarget, onRoleChanged, syncInputsFromStatus, targetHostInput, targetPortInput]);
+  }, [dirtyTarget, onRoleChanged, saveRole, syncInputsFromStatus, targetHostInput, targetPortInput]);
 
   const handleSyncNow = useCallback(async () => {
     if (acting.current) return;
@@ -313,6 +320,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
     setNoticeMsg(null);
     try {
       const next = await edcaApi.deviceLinkSyncNow();
+      onRoleChanged?.("sync");
       if (!mountedRef.current) return;
       setStatus(next);
       const sr = next.sync_result || {};
@@ -320,10 +328,10 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
         setNoticeMsg(
           `记忆库镜像同步完成：拉取 ${sr.pulled ?? 0} 条、回传 ${sr.pushed ?? 0} 条，本机共保存 ${
             next.mirror_sync?.local_count ?? next.mirror_sync?.synced_count ?? 0
-          } 条热备记忆。`
+          } 条可用记忆。`
         );
       } else if (sr.failover_active) {
-        setNoticeMsg("主电脑暂不在线，本机已保持热备顶替状态，使用本地镜像记忆库提供服务。");
+        setNoticeMsg("主电脑暂时离线，已在本机使用通过核对的记忆副本。");
       } else {
         setErrorMsg(sr.error || next.mirror_sync?.last_error || "同步失败，请确认主电脑已勾选本机的「允许访问记忆库」权限。");
       }
@@ -334,7 +342,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
       acting.current = false;
       if (mountedRef.current) setBusyAction(null);
     }
-  }, []);
+  }, [onRoleChanged]);
 
   const handleSetGrant = useCallback(async (peerId: string, scopes: string[]) => {
     if (!peerId || acting.current) return;
@@ -528,7 +536,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                 if (role !== "client") {
                   void handleSetRoleConfig(
                     { role: "client" },
-                    "已切换为「副电脑模式」：请选择目标主电脑并完成授权，本机所有已接入的 AI 将自动读写主电脑记忆库。"
+                    "已切换为副电脑，请确认目标主电脑、授权和首次同步状态。"
                   );
                 }
               }}
@@ -547,12 +555,21 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                 )}
               </div>
               <span className="dl-text">
-                自动定时镜像保存主电脑记忆库；主电脑离线时本机自动顶替充当主设备，且支持手机直连在本机创建群聊并调度本机 Agent。
+                保留主电脑已授权的记忆副本。核对通过后可在离线时继续使用。手机可直连本机发起群聊。
               </span>
             </button>
           </div>
         </section>
 
+        {(mirrorSync?.quarantine_count ?? 0) > 0 && (
+          <div className="card dl-card dl-card-warn" role="status">
+            <AlertTriangle size={18} color="var(--status-warn)" className="dl-icon" />
+            <div className="dl-text">
+              <strong>暂时隔离了 {mirrorSync?.quarantine_count} 条记忆。</strong>
+              这些内容无法确认归属或授权，已从检索和融合中隐藏，原件仍保留在本机。请连接原主电脑后重新同步。
+            </div>
+          </div>
+        )}
         {/* ================= CLIENT (SECONDARY PC) VIEW ================= */}
         {role === "client" ? (
           <>
@@ -807,7 +824,7 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
               <div className="dl-steps">
                 <div
                   className={`dl-step ${
-                    mirrorSync?.failover_active
+                    mirrorSync?.failover_active || mirrorSync?.failover_blocked
                       ? "warn"
                       : mirrorSync?.host_online === true
                       ? "ok"
@@ -816,15 +833,17 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
                 >
                   <span className="dl-step-label">当前运行状态</span>
                   <strong className="dl-step-value">
-                    {mirrorSync?.failover_active
-                      ? "主电脑离线 · 本机已自动顶替"
+                    {mirrorSync?.failover_blocked
+                      ? "待核对 · 离线记忆已暂停"
+                      : mirrorSync?.failover_active
+                      ? "主电脑离线 · 使用本机副本"
                       : mirrorSync?.host_online === true
                       ? "主电脑在线 · 自动双向热备"
                       : "待同步主电脑记忆库"}
                   </strong>
                 </div>
-                <div className="dl-step ok">
-                  <span className="dl-step-label">本机热备记忆</span>
+                <div className={`dl-step ${mirrorSync?.failover_blocked ? "neutral" : "ok"}`}>
+                  <span className="dl-step-label">本机保存记录</span>
                   <strong className="mono dl-step-value">
                     {mirrorSync?.local_count ?? mirrorSync?.synced_count ?? 0} 条
                   </strong>
@@ -838,8 +857,10 @@ export const DeviceLinkPage: React.FC<DeviceLinkPageProps> = ({ onRoleChanged, o
               </div>
               <div className="dl-text">
                 {mirrorSync?.last_sync_at ? `最近同步：${mirrorSync.last_sync_at}。` : "尚未完成首次镜像同步。"}
-                主电脑不在线时，本机 AI 工具与手机端会自动无缝切换读写本机镜像库；主电脑恢复上线后离线新增与修改将自动回传合并。
-                {mirrorSync?.last_error ? `（提示：${mirrorSync.last_error}）` : ""}
+                {mirrorSync?.failover_blocked
+                  ? "请检查所选主电脑和记忆库授权，再点「立即同步记忆库」。通过核对前暂停使用离线副本。"
+                  : "主电脑短暂离线时可使用已核对的本机副本。恢复连接后会核对来源和权限，再回传离线更改。"}
+                {mirrorSync?.last_error ? <div role="status">{mirrorSync.last_error}</div> : null}
               </div>
             </section>
 

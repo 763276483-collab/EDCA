@@ -11,11 +11,14 @@
 #![allow(dead_code)]
 mod chord;
 mod displays;
+mod dock_style;
 mod floating_dock;
 mod input;
 mod input_hook;
 mod keys;
 mod overlay_ui;
+mod paper_capture;
+mod paper_ocr;
 mod phrases;
 mod pipe_ipc;
 mod pointer_lease;
@@ -23,7 +26,7 @@ mod protocol;
 mod uia_observe;
 
 use crate::displays::{enable_per_monitor_dpi, list as list_displays};
-use crate::floating_dock::{DockCardSpec, FloatingDockController, InputBarSpec};
+use crate::floating_dock::{DockCardSpec, FloatingDockController, InputBarSpec, MicMode};
 use crate::input::{
     execute_click, execute_move, execute_scroll_steps, execute_shortcut, execute_type_unicode,
     focus_window_verified, real_foreground, Button, InputSink, RealInput, SimState, SimulatedInput,
@@ -34,7 +37,7 @@ use crate::overlay_ui::{copy_to_clipboard, BallState, OverlayController, ReplyCa
 use crate::pipe_ipc::UserScopedPipe;
 use crate::pointer_lease::Lease;
 use crate::protocol::{
-    now_unix_ms, AnnotationSpec, Command, EnvelopeGuard, HostEvent, RequestEnvelope,
+    now_unix_ms, AnnotationSpec, AppActivation, Command, EnvelopeGuard, HostEvent, RequestEnvelope,
     ResponseEnvelope,
 };
 use crate::uia_observe::{
@@ -64,6 +67,10 @@ struct ExecutorEngine {
     stop_hotkey: String,
     allowed_hwnds: Vec<u64>,
     allowed_apps: Vec<String>,
+    screen_on_request: bool,
+    foreground_control: bool,
+    // A completed foreground identity check or screen read can only grant passive overlays.
+    last_screen: Option<(u64, u32, u64)>,
     continuous_watch: bool,
     hook: Option<HookGuard>,
     event_sink: Arc<dyn Fn(HostEvent) + Send + Sync>,
@@ -80,7 +87,7 @@ impl ExecutorEngine {
         let lease = Arc::new(Lease::default());
         let zones = HitZones::default();
         let own_windows = OwnWindows::default();
-        let overlay = OverlayController::start(sim_mode, zones.clone());
+        let overlay = OverlayController::start(sim_mode, zones.clone(), event_sink.clone());
         let dock = FloatingDockController::start(sim_mode, own_windows.clone(), event_sink.clone());
         let (sink, sim_state): (Box<dyn InputSink>, Option<Arc<Mutex<SimState>>>) = if sim_mode {
             let st = Arc::new(Mutex::new(SimState {
@@ -109,6 +116,9 @@ impl ExecutorEngine {
             stop_hotkey: "Ctrl+Alt+Esc".into(),
             allowed_hwnds: Vec::new(),
             allowed_apps: Vec::new(),
+            screen_on_request: false,
+            foreground_control: false,
+            last_screen: None,
             continuous_watch: false,
             hook: None,
             event_sink,
@@ -168,8 +178,9 @@ impl ExecutorEngine {
                             ts_ms,
                             stop_gen: stop_gen.load(Ordering::SeqCst),
                         }),
-                        HitAction::ToggleMic => sink(HostEvent::BallAction {
-                            action: "toggle_mic".into(),
+                        HitAction::Inactive | HitAction::BallGrip => {}
+                        HitAction::ContinuousOff => sink(HostEvent::BallAction {
+                            action: "continuous_off".into(),
                             ts_ms,
                         }),
                         HitAction::OpenInputBar => sink(HostEvent::BallAction {
@@ -223,10 +234,12 @@ impl ExecutorEngine {
     }
 
     fn stop_everything(&mut self, reason: &str) -> u64 {
+        self.last_screen = None;
         let g = self.stop_gen.fetch_add(1, Ordering::SeqCst) + 1;
         self.lease.revoke();
         self.sink.release_all();
         self.dock.clear(true);
+        self.dock.update_mic(self.dock.mic_mode().after_stop());
         self.overlay.update(|m| {
             m.annotations.clear();
             if m.reply_card.as_ref().is_some_and(|c| !c.pinned || c.confirm_action_id.is_some() || c.action_btn_id.is_some()) {
@@ -239,7 +252,7 @@ impl ExecutorEngine {
             m.ball.action_label = if reason.starts_with("user_takeover_") {
                 "已交还控制，等待下一条指令".into()
             } else {
-                "已停止，等待下一条指令".into()
+                "本次操作已停止".into()
             };
         });
         g
@@ -253,9 +266,76 @@ impl ExecutorEngine {
         }
     }
 
-    fn verify_target(&self, req: &RequestEnvelope, gen: u64) -> Result<(), &'static str> {
+    fn activate_app(&self, target: &AppActivation, gen: u64, expiry: u64) -> Result<Value, &'static str> {
+        if !self.foreground_control || !target.is_known_app() {
+            return Err("activation_not_authorized");
+        }
+        if self.continuous_watch { return Err("continuous_watch_only_allows_point_and_move"); }
+        if !self.sim_mode && self.hook.is_none() { return Err("input_guard_unavailable"); }
+        let verify = || {
+            if let Some(sim) = &self.sim_state {
+                if target.hwnd != 1001 || target.expected_pid != 4242 || target.app_name != "notepad.exe" {
+                    return Err("target_window_changed");
+                }
+                if sim.lock().unwrap().elevated { return Err("elevated_window_forbidden"); }
+            } else {
+                paper_capture::activation_window(target)?;
+            }
+            if now_unix_ms() > expiry { return Err("request_expired"); }
+            if self.stop_gen.load(Ordering::SeqCst) != gen { return Err("stale_stop_generation"); }
+            Ok(())
+        };
+        if let Some(sim) = &self.sim_state {
+            verify()?;
+            sim.lock().unwrap().foreground = target.hwnd;
+            verify()?;
+        } else {
+            input::activate_window_verified(target, verify)?;
+        }
+        if self.current_fg() != target.hwnd { return Err("focus_restore_failed"); }
+        Ok(json!({"focused":true, "hwnd":target.hwnd, "pid":target.expected_pid,
+            "app_name":target.app_name, "stop_gen":gen}))
+    }
+
+    fn verify_target(&self, req: &RequestEnvelope, gen: u64) -> Result<Option<uia_observe::ObservedControl>, &'static str> {
+        if matches!(req.command, Command::OverlayStyle(_)) && req.expected_stop_gen.is_some_and(|g| g != gen) {
+            return Err("stale_stop_generation");
+        }
+        if matches!(req.command, Command::ActivateApp(_)) {
+            // This command never adds the target to either authorization list.
+            if req.expected_stop_gen != Some(gen) { return Err("stale_stop_generation"); }
+            return Ok(None);
+        }
+        let mut screen_only = false;
+        let point = match req.command {
+            Command::PointControl { x, y, expected_pid }
+            | Command::MoveCursor { x, y, expected_pid: Some(expected_pid), .. }
+            | Command::ClickAt { x, y, expected_pid: Some(expected_pid), .. }
+            | Command::ScrollSteps { x, y, expected_pid: Some(expected_pid), .. } => Some((x, y, expected_pid)),
+            _ => None,
+        };
         let (hwnd, needs_hook) = match &req.command {
+            Command::CaptureRegion { preview_only: true, whole_screen: false, .. } =>
+                return Err("capture_not_authorized"),
+            Command::CaptureRegion { hwnd, authorized, reading_pid, whole_screen: true, .. } => {
+                if !self.screen_on_request || !authorized || !reading_pid.is_some_and(|pid| pid > 0) {
+                    return Err("capture_not_authorized");
+                }
+                if *hwnd == 0 || *hwnd != req.window_hwnd || *hwnd != self.current_fg() {
+                    return Err("foreground_window_changed");
+                }
+                if self.sim_state.as_ref().is_some_and(|s| s.lock().unwrap().elevated) {
+                    return Err("elevated_window_forbidden");
+                }
+                screen_only = true;
+                (*hwnd, false)
+            }
+            Command::OverlayAnnotate { .. } | Command::OverlayReplyCard { .. }
+                if req.window_hwnd != 0 => (req.window_hwnd, false),
+            Command::CaptureRegion { hwnd, reading_pid: Some(_), .. } if *hwnd != req.window_hwnd =>
+                return Err("foreground_window_changed"),
             Command::FocusWindow { hwnd } => (*hwnd, true),
+            Command::PointControl { .. } => (req.window_hwnd, false),
             Command::MoveCursor { .. } | Command::ClickAt { .. } | Command::ScrollSteps { .. } => (req.window_hwnd, true),
             Command::TypeUnicode { expect_hwnd, .. }
             | Command::ReplaceLastUtterance { expect_hwnd, .. }
@@ -266,8 +346,9 @@ impl ExecutorEngine {
                 (*expect_hwnd, true)
             }
             Command::ReadFocusText { hwnd, .. } | Command::CaptureRegion { hwnd, authorized: true, .. } => (*hwnd, false),
-            _ => return Ok(()),
+            _ => return Ok(None),
         };
+        if point.is_some() && req.expected_stop_gen.is_none() { return Err("missing_stop_generation"); }
         if req.expected_stop_gen.is_some_and(|expected| expected != gen) {
             return Err("stale_stop_generation");
         }
@@ -277,21 +358,40 @@ impl ExecutorEngine {
         if hwnd == 0 {
             return Err("invalid_target_hwnd");
         }
-        if !self.allowed_hwnds.contains(&hwnd) {
-            let app = if self.sim_mode {
-                String::from("notepad.exe")
+        if screen_only || !self.allowed_hwnds.contains(&hwnd) {
+            let (pid, app) = if self.sim_mode {
+                (4242, String::from("notepad.exe"))
             } else {
                 let h = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
-                crate::uia_observe::window_process_info(h).1
+                crate::uia_observe::window_process_info(h)
             };
-            if app.is_empty() || !self.allowed_apps.contains(&app) {
+            if let Command::CaptureRegion { reading_pid: Some(expected), .. } = &req.command {
+                if *expected != pid || pid == 0 { return Err("foreground_window_changed"); }
+            }
+            let passive_overlay = self.screen_on_request
+                && self.last_screen == Some((hwnd, pid, gen)) && self.current_fg() == hwnd
+                && matches!(&req.command, Command::OverlayAnnotate { .. } | Command::OverlayReplyCard {
+                    confirm_action_id: None, action_btn_id: None, ..
+                });
+            let pointer_only = self.foreground_control && point.is_some();
+            if app.is_empty() || !(screen_only || passive_overlay || pointer_only || self.allowed_apps.contains(&app)) {
                 return Err("app_not_in_session_whitelist");
             }
         }
+        let control = if let Some((x, y, pid)) = point {
+            if pid == 0 || hwnd != self.current_fg() { return Err("foreground_window_changed"); }
+            let ctrl = self.sink.inspect_point(hwnd, pid, x, y)?;
+            if matches!(req.command, Command::ClickAt { .. }) && ctrl.risk_level != "safe" {
+                return Err("unsafe_click_target");
+            }
+            if now_unix_ms() > req.expires_at_ms { return Err("request_expired"); }
+            if self.current_fg() != hwnd { return Err("foreground_window_changed"); }
+            Some(ctrl)
+        } else { None };
         if self.stop_gen.load(Ordering::SeqCst) != gen {
             return Err("stale_stop_generation");
         }
-        Ok(())
+        Ok(control)
     }
 
     fn handle_request(&mut self, req: RequestEnvelope) -> (ResponseEnvelope, bool) {
@@ -300,9 +400,10 @@ impl ExecutorEngine {
         let now = now_unix_ms();
         let fg = self.current_fg();
 
-        if let Err(code) = self.guard.validate(&req, now, fg, !self.sim_mode)
+        let verified = match self.guard.validate(&req, now, fg, !self.sim_mode)
             .and_then(|_| self.verify_target(&req, gen)) {
-            return (
+            Ok(verified) => verified,
+            Err(code) => return (
                 ResponseEnvelope {
                     ok: false,
                     action_id: req.action_id,
@@ -313,8 +414,8 @@ impl ExecutorEngine {
                     data: None,
                 },
                 false,
-            );
-        }
+            ),
+        };
 
         let action_id = req.action_id.clone();
         let session_id = req.session_id.clone();
@@ -332,6 +433,8 @@ impl ExecutorEngine {
             Command::SessionBind {
                 allowed_hwnds,
                 allowed_apps,
+                screen_on_request,
+                foreground_control,
                 ptt_hotkey,
                 stop_hotkey,
                 continuous_watch,
@@ -341,6 +444,9 @@ impl ExecutorEngine {
                 self.guard.bind_session(&req.session_id);
                 self.allowed_hwnds = allowed_hwnds;
                 self.allowed_apps = allowed_apps.into_iter().map(|s| s.to_lowercase()).collect();
+                self.screen_on_request = screen_on_request;
+                self.foreground_control = foreground_control;
+                self.last_screen = None;
                 self.ptt_hotkey = ptt_hotkey;
                 self.stop_hotkey = stop_hotkey;
                 self.continuous_watch = continuous_watch;
@@ -355,13 +461,18 @@ impl ExecutorEngine {
                     "hotkey_conflict": hotkey_conflict,
                     "displays": list_displays(),
                     "continuous_watch": self.continuous_watch,
+                    "foreground_control": self.foreground_control,
                 }))
             }
             Command::SessionReset => {
                 self.stop_everything("session_reset");
+                self.dock.update_mic(MicMode::Unavailable);
                 self.guard.bind_session("");
                 self.allowed_hwnds.clear();
                 self.allowed_apps.clear();
+                self.screen_on_request = false;
+                self.foreground_control = false;
+                self.last_screen = None;
                 self.hook = None;
                 self.overlay.update(|m| {
                     m.ball.visible = false;
@@ -375,7 +486,16 @@ impl ExecutorEngine {
                 self.dock.clear(false);
                 Ok(json!({ "reset": true }))
             }
-            Command::ObserveUia { hwnd, max_controls } => {
+            Command::PointControl { expected_pid, .. } => {
+                if let Some(ctrl) = verified {
+                    let mut control = json!(ctrl);
+                    control["control_type"] = json!(ctrl.role);
+                    Ok(json!({"hwnd":req.window_hwnd, "pid":expected_pid, "stop_gen":gen, "control":control}))
+                } else {
+                    Err("point_control_unavailable".into())
+                }
+            }
+            Command::ObserveUia { hwnd, max_controls, reading } => {
                 self.frame_counter += 1;
                 if self.sim_mode {
                     let displays = list_displays();
@@ -426,9 +546,34 @@ impl ExecutorEngine {
                         ]
                     }))
                 } else {
-                    let snap = observe_window(hwnd, max_controls, self.frame_counter);
+                    let snap = if reading {
+                        uia_observe::observe_reading_window(hwnd, max_controls, self.frame_counter)
+                    } else {
+                        observe_window(hwnd, max_controls, self.frame_counter)
+                    };
                     serde_json::to_value(snap).map_err(|_| "serialize_failed".into())
                 }.map(|mut data| {
+                    if self.sim_mode {
+                        if let Some(controls) = data["controls"].as_array_mut() {
+                            controls.truncate(max_controls);
+                        }
+                        data["monitor_work_rect"] = json!({"left":0,"top":0,"right":1920,"bottom":1040});
+                        data["monitor_rect"] = json!({"left":0,"top":0,"right":1920,"bottom":1080});
+                    } else if let Ok(r) = serde_json::from_value(data["window_rect"].clone()) {
+                        if let Some(display) = paper_capture::monitor_for(r, &list_displays()) {
+                            data["monitor_work_rect"] = json!(display.work);
+                            data["monitor_rect"] = json!(display.bounds());
+                        }
+                    }
+                    if max_controls == 0 {
+                        let pid = data["pid"].as_u64().unwrap_or_default() as u32;
+                        if self.screen_on_request && fg != 0 && data["hwnd"] == fg
+                            && self.current_fg() == fg && pid != 0 && data["blocked_reason"].is_null()
+                            && !paper_capture::forbidden_app(data["app_name"].as_str().unwrap_or_default())
+                        {
+                            self.last_screen = Some((fg, pid, gen));
+                        }
+                    }
                     data["stop_gen"] = json!(gen);
                     data
                 })
@@ -438,36 +583,96 @@ impl ExecutorEngine {
                 rect,
                 authorized,
                 max_dim,
+                reading_pid,
+                whole_screen,
+                preview_only,
             } => {
+                self.last_screen = None;
                 if !authorized {
                     Err("capture_not_authorized".into())
                 } else {
                     self.frame_counter += 1;
-                    if self.sim_mode {
+                    if self.sim_mode && whole_screen && rect != (displays::RectPx {
+                        left: 100, top: 100, right: 1300, bottom: 850,
+                    }) {
+                        Err("foreground_window_changed".into())
+                    } else if self.sim_mode && preview_only {
+                        let rect = displays::RectPx { left: 0, top: 0, right: 1920, bottom: 1080 };
+                        Ok(paper_capture::preview(hwnd, rect, false, 192, 108, &vec![0; 192 * 108 * 4]))
+                    } else if self.sim_mode {
+                        let rect = if whole_screen {
+                            displays::RectPx { left: 0, top: 0, right: 1920, bottom: 1080 }
+                        } else { rect };
                         Ok(json!({
                             "hwnd": hwnd,
                             "frame_id": self.frame_counter,
                             "rect": rect,
+                            "reading_ocr_unavailable": whole_screen,
+                            "reading_window_only": false,
                             "width": rect.width().max(1),
                             "height": rect.height().max(1),
                             "dpi": 96,
                             "image_bmp_base64": ""
                         }))
                     } else {
-                        capture_authorized_region(rect, authorized, max_dim)
-                            .map(|(w, h, dpi, b64)| {
-                                json!({
+                        let capture = if whole_screen {
+                            paper_capture::capture_screen(hwnd, reading_pid.unwrap_or(0), rect, max_dim,
+                                self.stop_gen.clone(), gen, preview_only)
+                        } else if let Some(pid) = reading_pid {
+                            paper_capture::capture(hwnd, pid, rect, max_dim, &self.stop_gen, gen)
+                                .map(|(r, data)| (r, data, false))
+                        } else {
+                            capture_authorized_region(rect, authorized, max_dim)
+                                .map(|data| (rect, data, false))
+                        };
+                        capture
+                            .and_then(|(rect, (w, h, dpi, b64), window_only)| {
+                                if preview_only {
+                                    return paper_capture::preview_bitmap(hwnd, rect, window_only, w, h, &b64);
+                                }
+                                let mut lines = Vec::new();
+                                let mut ocr_unavailable = false;
+                                if reading_pid.is_some() {
+                                    // Keep WinRT isolated from the input/overlay apartment. A slow
+                                    // local recognizer must never hold the executor indefinitely.
+                                    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                                    let pixels = b64.clone();
+                                    let _ = std::thread::Builder::new().name("paper-ocr".into()).spawn(move || {
+                                        let _ = tx.send(paper_ocr::read_lines_checked(&pixels, rect));
+                                    });
+                                    let budget_ms = if whole_screen { 1950 } else { 620 };
+                                    match rx.recv_timeout(std::time::Duration::from_millis(budget_ms)) {
+                                        Ok(Some(results)) => lines = results,
+                                        _ => ocr_unavailable = true,
+                                    }
+                                }
+                                if whole_screen && lines.iter().any(|l| l["blocked"] == true) {
+                                    return Err("sensitive_control_forbidden");
+                                }
+                                Ok(json!({
                                     "hwnd": hwnd,
+                                    "reading_lines": lines,
+                                    "reading_window_only": window_only,
+                                    "reading_ocr_unavailable": ocr_unavailable,
                                     "frame_id": self.frame_counter,
                                     "rect": rect,
                                     "width": w,
                                     "height": h,
                                     "dpi": dpi,
                                     "image_bmp_base64": b64,
-                                })
+                                }))
                             })
-                            .map_err(|e| e.into())
+                            .map_err(String::from)
                     }
+                    .and_then(|data| {
+                        if let Some(pid) = reading_pid.filter(|_| whole_screen) {
+                            if self.current_fg() != hwnd || self.stop_gen.load(Ordering::SeqCst) != gen {
+                                return Err("foreground_window_changed".into());
+                            }
+                            self.last_screen = Some((hwnd, pid, gen));
+                        }
+                        Ok(data)
+                    })
                 }
             }
             Command::ReadFocusText { hwnd, control_hwnd } => {
@@ -489,10 +694,14 @@ impl ExecutorEngine {
                 show_stop,
                 continuous_mic,
                 display_index,
+                position,
                 compact_idle,
                 action_btn_id,
                 action_btn_label,
             } => {
+                self.dock.update_mic(MicMode::from_ball(
+                    !self.ptt_hotkey.is_empty(), continuous_mic, &state,
+                ));
                 let layout = self.overlay.update(|m| {
                     m.ball = BallState {
                         visible,
@@ -502,6 +711,7 @@ impl ExecutorEngine {
                         show_stop,
                         continuous_mic,
                         display_index,
+                        position,
                         compact_idle,
                         action_btn_id,
                         action_btn_label,
@@ -511,6 +721,8 @@ impl ExecutorEngine {
                     "visible": visible,
                     "has_stop_zone": layout.as_ref().and_then(|l| l.stop_rect).is_some(),
                     "compact": layout.as_ref().is_some_and(|l| l.ball_compact),
+                    "orb_rect": layout.as_ref().and_then(|l| l.orb_rect),
+                    "ball_rect": layout.as_ref().and_then(|l| l.ball_rect),
                 }))
             }
             Command::OverlayInputBar {
@@ -553,6 +765,17 @@ impl ExecutorEngine {
                     "bar_rect": bar_rect,
                 }))
             }
+            Command::OverlayStyle(request) => self.dock.apply_style(request).map_err(String::from),
+            Command::OverlayMoveCard { card_id, direction, pixels } => {
+                self.dock.move_reply_card(&card_id, &direction, pixels.clamp(0, 2000))
+                    .map(|rect| json!({"card_rect": rect}))
+                    .ok_or_else(|| "no_movable_card".into())
+            }
+            Command::OverlayResetPositions => {
+                self.dock.reset_card_position();
+                self.overlay.update(|m| { m.ball.position = None; });
+                Ok(json!({ "reset": true }))
+            }
             Command::OverlayAnnotate { annotations } => {
                 let count = annotations.len();
                 self.overlay.update(|m| {
@@ -562,6 +785,7 @@ impl ExecutorEngine {
             }
             Command::OverlayReplyCard {
                 card_id,
+                position,
                 anchor_rect,
                 title,
                 body,
@@ -578,6 +802,7 @@ impl ExecutorEngine {
             } => {
                 let dock_spec = DockCardSpec {
                     card_id: card_id.clone(),
+                    position,
                     anchor_rect,
                     title: title.clone(),
                     body: body.clone(),
@@ -594,10 +819,11 @@ impl ExecutorEngine {
                 };
                 // In real mode, interactive selectable/scrollable Reply Card lives in FloatingDockController
                 // (never duplicated onto the click-through D2D overlay); in sim_mode keep D2D layout parity.
-                let card_rect = if self.sim_mode {
-                    let layout = self.overlay.update(|m| {
+                if self.sim_mode {
+                    self.overlay.update(|m| {
                         m.reply_card = Some(ReplyCardState {
                             card_id: card_id.clone(),
+                            position,
                             anchor_rect,
                             title,
                             body,
@@ -613,14 +839,13 @@ impl ExecutorEngine {
                             action_btn_label,
                         });
                     });
-                    self.dock.set_reply_card(Some(dock_spec));
-                    layout.as_ref().and_then(|l| l.card_rect)
                 } else {
                     self.overlay.update(|m| {
                         m.reply_card = None;
                     });
-                    self.dock.set_reply_card(Some(dock_spec))
-                };
+                }
+                // The same calculation accounts for the input bar in both modes.
+                let card_rect = self.dock.set_reply_card(Some(dock_spec));
                 Ok(json!({
                     "card_id": card_id,
                     "card_rect": card_rect,
@@ -629,12 +854,15 @@ impl ExecutorEngine {
             Command::OverlayClear { keep_pinned } => {
                 self.overlay.update(|m| {
                     m.annotations.clear();
-                    if !keep_pinned || m.reply_card.as_ref().is_none_or(|c| !c.pinned) {
+                    if !keep_pinned || m.reply_card.as_ref().is_none_or(|c| !c.pinned || c.confirm_action_id.is_some() || c.action_btn_id.is_some()) {
                         m.reply_card = None;
                     }
                 });
                 self.dock.clear(keep_pinned);
                 Ok(json!({ "cleared": true }))
+            }
+            Command::ActivateApp(target) => {
+                self.activate_app(&target, gen, req.expires_at_ms).map_err(String::from)
             }
             Command::FocusWindow { hwnd } => {
                 if self.sim_mode {
@@ -643,7 +871,7 @@ impl ExecutorEngine {
                     }
                     Ok(json!({ "focused": true, "hwnd": hwnd }))
                 } else {
-                    focus_window_verified(hwnd)
+                    focus_window_verified(hwnd, || Ok(()))
                         .map(|h| json!({ "focused": true, "hwnd": h }))
                         .map_err(|e| e.into())
                 }
@@ -673,6 +901,7 @@ impl ExecutorEngine {
             Command::MoveCursor {
                 x,
                 y,
+                expected_pid,
                 smooth,
                 keep_position,
             } => {
@@ -687,6 +916,7 @@ impl ExecutorEngine {
                     y,
                     smooth,
                     step_ms,
+                    expected_pid.map(|pid| (req.window_hwnd, pid)),
                 ) {
                     Ok(trail) => {
                         self.overlay.update(|m| {
@@ -709,6 +939,7 @@ impl ExecutorEngine {
             Command::ClickAt {
                 x,
                 y,
+                expected_pid,
                 button,
                 return_pointer,
             } => {
@@ -729,6 +960,9 @@ impl ExecutorEngine {
                         return_pointer,
                         hold_ms,
                         req.window_hwnd,
+                        expected_pid.map(|pid| input::ClickBinding {
+                            pid, expires_at_ms: req.expires_at_ms, control: verified,
+                        }),
                     )
                     .map(|_| {
                         json!({
@@ -831,6 +1065,7 @@ impl ExecutorEngine {
             Command::ScrollSteps {
                 x,
                 y,
+                expected_pid,
                 delta_per_step,
                 steps,
                 interval_ms,
@@ -849,6 +1084,7 @@ impl ExecutorEngine {
                         delta_per_step,
                         steps,
                         interval_ms,
+                        expected_pid.map(|pid| (req.window_hwnd, pid)),
                     ) {
                         Ok(done) => Ok(json!({ "steps_done": done, "stopped": false })),
                         Err((e, done)) => Ok(json!({
@@ -1025,6 +1261,447 @@ mod tests {
     use super::*;
 
     #[test]
+    fn style_in_place_survives_streaming_without_touching_the_mic_or_reopening_closed_windows() {
+        let mut engine = ExecutorEngine::new(true, Arc::new(|_| {}));
+        let mut seq = 0;
+        let mut send = |e: &mut ExecutorEngine, command: Value| {
+            seq += 1;
+            e.handle_request(serde_json::from_value(json!({
+                "session_id":"style", "action_id":format!("style{seq}"),
+                "expires_at_ms":now_unix_ms()+10000, "expected_stop_gen":1, "command":command,
+            })).unwrap()).0
+        };
+        let query = json!({"type":"overlay_style"});
+        assert_eq!(send(&mut engine, query.clone()).error_code.as_deref(), Some("session_mismatch"));
+        assert!(send(&mut engine, json!({"type":"session_bind"})).ok);
+        assert!(send(&mut engine, json!({"type":"overlay_ball","visible":true,
+            "continuous_mic":true,"state":"continuous"})).ok);
+        let mode = engine.dock.mic_mode();
+        let patch = json!({"type":"overlay_style","font_size":24,"bold":true,"text_color":"#000000"});
+        let initial = send(&mut engine, patch).data.unwrap();
+        assert!(initial["card_rect"].is_null() && initial["bar_rect"].is_null());
+        assert_eq!(initial["card_style"]["font_size"], 24);
+        assert_eq!(initial["card_style"]["text_color"], "#000000");
+        assert_eq!(initial["card_style"]["bold"], true);
+        assert_eq!(initial["bar_style"]["font_size"], 18);
+        assert_ne!(initial["card_style"]["background_color"], "#101621");
+        let mut card = json!({"type":"overlay_reply_card","card_id":"a","title":"回答",
+            "anchor_rect":{"left":65,"right":125,"top":80,"bottom":120},
+            "body":"# 说明\n- 这是正文", "streaming":true,"pinned":true,"copyable":true});
+        assert!(send(&mut engine, card.clone()).ok);
+        let bar = send(&mut engine, json!({"type":"overlay_input_bar","visible":true})).data.unwrap();
+        let move_and_resize = json!({"type":"overlay_style","card_id":"a","font_size":20,
+            "direction":"top_left","text_color":"#ABCDEF"});
+        let adjusted = send(&mut engine, move_and_resize).data.unwrap();
+        assert_eq!(adjusted["card_style"]["bold"], true);
+        assert_eq!(adjusted["card_style"]["font_size"], 20);
+        assert_eq!(adjusted["card_style"]["text_color"], "#ABCDEF");
+        assert_eq!(engine.dock.card_body("a").as_deref(), Some("# 说明\n- 这是正文"));
+        let updated = "# 说明\n- 这是正文\n接下来的内容".repeat(128);
+        card["body"] = json!(updated);
+        card["streaming"] = json!(false);
+        let more = send(&mut engine, card.clone()).data.unwrap();
+        assert_eq!(more["card_rect"]["left"], adjusted["card_rect"]["left"]);
+        assert_eq!(more["card_rect"]["top"], adjusted["card_rect"]["top"]);
+        assert_eq!(engine.dock.card_body("a"), Some(updated.clone()));
+        let bar_update = send(&mut engine, json!({"type":"overlay_style","target":"input_bar",
+            "font_size":36, "direction":"top_right", "bold":true})).data.unwrap();
+        assert_eq!(bar_update["card_style"], adjusted["card_style"]);
+        assert_eq!(bar_update["bar_style"]["font_size"], 36);
+        assert_ne!(bar_update["bar_rect"], bar["bar_rect"]);
+        for (bad, reason) in [
+            (json!({"font_size":37}), "invalid_font_size"),
+            (json!({"font_size":11}), "invalid_font_size"),
+            (json!({"text_color":"#ZZ1122"}), "invalid_text_color"),
+            (json!({"card_id":"closed", "font_size":13}), "no_movable_card"),
+            (json!({"target":"both","direction":"center"}), "invalid_overlay_position"),
+            (json!({"direction":"somewhere"}), "invalid_overlay_position"),
+        ] {
+            let mut request = bad;
+            request["type"] = json!("overlay_style");
+            assert_eq!(send(&mut engine, request).error_code.as_deref(), Some(reason));
+        }
+        let unchanged = send(&mut engine, query.clone()).data.unwrap();
+        assert_eq!(unchanged["card_style"], adjusted["card_style"]);
+        assert_eq!(unchanged["bar_style"], bar_update["bar_style"]);
+        assert_eq!(engine.dock.mic_mode(), mode);
+        assert!(send(&mut engine, json!({"type":"overlay_clear","keep_pinned":true})).ok);
+        assert_eq!(engine.dock.card_body("a"), Some(updated));
+        assert!(send(&mut engine, json!({"type":"overlay_clear"})).ok);
+        let reset = send(&mut engine, json!({"type":"overlay_style","target":"both","reset":true})).data.unwrap();
+        assert!(reset["card_rect"].is_null());
+        assert_eq!(reset["card_style"]["font_size"], 16);
+        assert_eq!(reset["bar_style"]["font_size"], 18);
+        assert_eq!(engine.dock.mic_mode(), mode);
+        assert!(engine.dock.card_body("a").is_none());
+        assert_eq!(send(&mut engine,json!({"type":"overlay_style","direction":"left"})).error_code.as_deref(),
+            Some("no_movable_card"));
+    }
+
+    #[test]
+    fn named_activation_only_restores_a_verified_running_window_with_no_other_grants() {
+        let mut engine = ExecutorEngine::new(true, Arc::new(|_| {}));
+        let state = engine.sim_state.clone().unwrap();
+        state.lock().unwrap().foreground = 1002;
+        let mut seq = 0;
+        let mut req = |cmd: Value| -> RequestEnvelope {
+            seq += 1;
+            serde_json::from_value(json!({
+                "session_id":"activation", "action_id":format!("app{seq}"), "window_hwnd":1001,
+                "frame_id":0, "expires_at_ms":now_unix_ms()+10000,
+                "expected_stop_gen":1, "command":cmd
+            })).unwrap()
+        };
+        let deny = |e: &mut ExecutorEngine, r: RequestEnvelope, reason: &str| {
+            let result = e.handle_request(r).0;
+            assert_eq!(result.error_code.as_deref(), Some(reason));
+            assert!(!result.ok && result.data.is_none());
+        };
+        let bind = json!({"type":"session_bind","foreground_control":true});
+        let activate = json!({"type":"activate_app","hwnd":1001,"expected_pid":4242,"app_name":"notepad.exe"});
+        deny(&mut engine, req(activate.clone()), "session_mismatch");
+        assert!(engine.handle_request(req(json!({"type":"session_bind","allowed_apps":["notepad.exe"]}))).0.ok);
+        deny(&mut engine, req(activate.clone()), "activation_not_authorized");
+        assert!(engine.handle_request(req(json!({"type":"session_bind","foreground_control":true,
+            "continuous_watch":true}))).0.ok);
+        deny(&mut engine, req(activate.clone()), "continuous_watch_only_allows_point_and_move");
+        assert!(engine.handle_request(req(bind)).0.ok);
+        let mut missing = req(activate.clone());
+        missing.expected_stop_gen = None;
+        deny(&mut engine, missing, "missing_stop_generation");
+        let mut stale = req(activate.clone());
+        stale.expected_stop_gen = Some(0);
+        deny(&mut engine, stale, "stale_stop_generation");
+        let mut mismatch = req(activate.clone());
+        mismatch.window_hwnd = 1002;
+        deny(&mut engine, mismatch, "target_window_changed");
+        for (ttl, reason) in [(0, "missing_ttl"), (1, "request_expired")] {
+            let mut expired = req(activate.clone());
+            expired.expires_at_ms = ttl;
+            deny(&mut engine, expired, reason);
+        }
+        for (key, value, reason) in [
+            ("expected_pid", json!(0), "target_window_changed"),
+            ("expected_pid", json!(123), "target_window_changed"),
+            ("hwnd", json!(0), "target_window_changed"),
+            ("app_name", json!("gemini.exe"), "target_window_changed"),
+            ("app_name", json!("cmd.exe"), "activation_not_authorized"),
+            ("app_name", json!("other.exe"), "activation_not_authorized"),
+            ("app_name", json!("dir/notepad.exe"), "activation_not_authorized"),
+            ("app_name", json!("notepad.exe test"), "activation_not_authorized"),
+        ] {
+            let mut bad = activate.clone();
+            bad[key] = value;
+            deny(&mut engine, req(bad), reason);
+        }
+        for key in ["args", "path", "command"] {
+            let mut extra = activate.clone();
+            extra[key] = json!("unrecognized");
+            assert!(serde_json::from_value::<Command>(extra).is_err());
+        }
+        state.lock().unwrap().elevated = true;
+        deny(&mut engine, req(activate.clone()), "elevated_window_forbidden");
+        state.lock().unwrap().elevated = false;
+        assert_eq!(engine.current_fg(), 1002);
+        // Real-mode envelope validation must permit the one *background* request.
+        let mut guard = EnvelopeGuard::default();
+        guard.bind_session("activation");
+        assert!(guard.validate(&req(activate.clone()), now_unix_ms(), 1002, true).is_ok());
+        let action = req(activate.clone());
+        let reply = engine.handle_request(action.clone()).0;
+        assert_eq!(reply.data.unwrap(), json!({"focused":true,"hwnd":1001,"pid":4242,
+            "app_name":"notepad.exe","stop_gen":1}));
+        assert_eq!(engine.current_fg(), 1001);
+        deny(&mut engine, action, "replayed_action_id");
+        for cmd in [
+            json!({"type":"focus_window","hwnd":1001}),
+            json!({"type":"click_at","x":750,"y":160}),
+            json!({"type":"type_unicode","expect_hwnd":1001,"text":"abc"}),
+        ] {
+            deny(&mut engine, req(cmd), "app_not_in_session_whitelist");
+        }
+        engine.stop_everything("test");
+        state.lock().unwrap().foreground = 1002;
+        deny(&mut engine, req(activate), "stale_stop_generation");
+        let s = state.lock().unwrap();
+        assert_eq!(s.foreground, 1002);
+        assert!(s.moves.is_empty() && s.clicks.is_empty() && s.keys_sent.is_empty() && s.typed_text.is_empty());
+    }
+
+    #[test]
+    fn foreground_control_is_opt_in_and_limited_to_bound_pointer_actions() {
+        let mut engine = ExecutorEngine::new(true, Arc::new(|_| {}));
+        let state = engine.sim_state.clone().unwrap();
+        let mut seq = 0;
+        let mut req = |cmd: Value| -> RequestEnvelope {
+            seq += 1;
+            serde_json::from_value(json!({
+                "session_id":"fg", "action_id":format!("fg{seq}"), "window_hwnd":1001,
+                "frame_id":0, "expires_at_ms":now_unix_ms()+10000,
+                "expected_stop_gen":1, "command":cmd
+            })).unwrap()
+        };
+        let deny = |eng: &mut ExecutorEngine, req: RequestEnvelope, reason: &str| {
+            let r = eng.handle_request(req).0;
+            assert_eq!(r.error_code.as_deref(), Some(reason));
+            assert!(!r.ok && r.data.is_none());
+        };
+        let point = json!({"type":"point_control","x":750,"y":160,"expected_pid":4242});
+        let click = json!({"type":"click_at","x":750,"y":160,"expected_pid":4242,"return_pointer":true});
+        let movement = json!({"type":"move_cursor","x":900,"y":160,"expected_pid":4242,"smooth":false});
+        let scroll = json!({"type":"scroll_steps","x":900,"y":160,"expected_pid":4242,
+            "steps":1,"interval_ms":0,"delta_per_step":-120});
+        let legacy = json!({"type":"click_at","x":750,"y":160});
+        deny(&mut engine, req(point.clone()), "session_mismatch");
+        assert!(engine.handle_request(req(json!({"type":"session_bind"}))).0.ok);
+        deny(&mut engine, req(point.clone()), "app_not_in_session_whitelist");
+        deny(&mut engine, req(click.clone()), "app_not_in_session_whitelist");
+        assert!(engine.handle_request(req(json!({"type":"session_bind","foreground_control":true}))).0.ok);
+        let obs = engine.handle_request(req(json!({"type":"observe_uia","max_controls":64}))).0.data.unwrap();
+        assert_eq!(obs["monitor_rect"]["right"], 1920);
+        assert_eq!(obs["monitor_work_rect"]["bottom"], 1040);
+        let info = engine.handle_request(req(point.clone())).0.data.unwrap();
+        assert_eq!(info["hwnd"], 1001);
+        assert_eq!(info["pid"], 4242);
+        assert_eq!(info["stop_gen"], 1);
+        assert_eq!(info["control"]["name"], "同步按钮");
+        assert_eq!(info["control"]["control_type"], "button");
+        assert_eq!(info["control"]["risk_level"], "safe");
+        let window = json!({"left":100,"top":100,"right":1300,"bottom":850});
+        for cmd in [
+            legacy.clone(),
+            json!({"type":"move_cursor","x":900,"y":160}),
+            json!({"type":"scroll_steps","x":900,"y":160,"delta_per_step":-120,"steps":1}),
+            json!({"type":"type_unicode","text":"abc","expect_hwnd":1001}),
+            json!({"type":"press_shortcut","keys":"Ctrl+A","expect_hwnd":1001}),
+            json!({"type":"replace_last_utterance","old_text":"x","new_text":"y","expect_hwnd":1001}),
+            json!({"type":"read_focus_text","hwnd":1001}),
+            json!({"type":"focus_window","hwnd":1001}),
+            json!({"type":"capture_region","hwnd":1001,"authorized":true,"rect":window}),
+        ] {
+            deny(&mut engine, req(cmd), "app_not_in_session_whitelist");
+        }
+        deny(&mut engine, req(json!({"type":"capture_region","hwnd":1001,"authorized":true,
+            "rect":window,"whole_screen":true,"reading_pid":4242})), "capture_not_authorized");
+        for cmd in [&point, &click, &movement, &scroll] {
+            let mut missing = req(cmd.clone());
+            missing.expected_stop_gen = None;
+            deny(&mut engine, missing, "missing_stop_generation");
+            let mut stale = req(cmd.clone());
+            stale.expected_stop_gen = Some(0);
+            deny(&mut engine, stale, "stale_stop_generation");
+            let mut expired = req(cmd.clone());
+            expired.expires_at_ms = 0;
+            deny(&mut engine, expired, "missing_ttl");
+            let mut switched = req(cmd.clone());
+            switched.window_hwnd = 1002;
+            deny(&mut engine, switched, "foreground_window_changed");
+            for (field, value) in [("expected_pid", 0), ("expected_pid", 4567), ("x", 1300), ("y", 850)] {
+                let mut changed = cmd.clone();
+                changed[field] = json!(value);
+                deny(&mut engine, req(changed), "foreground_window_changed");
+            }
+            state.lock().unwrap().elevated = true;
+            deny(&mut engine, req(cmd.clone()), "elevated_window_forbidden");
+            state.lock().unwrap().elevated = false;
+        }
+        for (x, risk) in [(550, "confirm_required"), (820, "unknown")] {
+            let mut probe = point.clone();
+            probe["x"] = json!(x);
+            assert_eq!(engine.handle_request(req(probe)).0.data.unwrap()["control"]["risk_level"], risk);
+            let mut unsafe_click = click.clone();
+            unsafe_click["x"] = json!(x);
+            deny(&mut engine, req(unsafe_click), "unsafe_click_target");
+        }
+        {
+            let s = state.lock().unwrap();
+            assert!(s.moves.is_empty() && s.clicks.is_empty() && s.scrolls.is_empty());
+            assert!(s.typed_text.is_empty() && s.keys_sent.is_empty());
+        }
+        assert!(engine.handle_request(req(click.clone())).0.ok);
+        assert!(engine.handle_request(req(movement.clone())).0.ok);
+        assert_eq!(engine.handle_request(req(scroll.clone())).0.data.unwrap()["steps_done"], 1);
+        assert_eq!(state.lock().unwrap().clicks, vec![(750,160,Button::Left)]);
+        assert_eq!(state.lock().unwrap().scrolls, vec![-120]);
+        assert!(engine.handle_request(req(json!({"type":"session_bind","foreground_control":true,
+            "continuous_watch":true}))).0.ok);
+        deny(&mut engine, req(click.clone()), "continuous_watch_only_allows_point_and_move");
+        deny(&mut engine, req(scroll), "continuous_watch_only_allows_point_and_move");
+        assert!(engine.handle_request(req(movement)).0.ok);
+        assert!(engine.handle_request(req(json!({"type":"session_bind","allowed_apps":["notepad.exe"]}))).0.ok);
+        assert!(!engine.foreground_control);
+        // A PID still opts into strict checks even on an explicitly authorized app.
+        let mut guarded = click;
+        guarded["x"] = json!(550);
+        deny(&mut engine, req(guarded), "unsafe_click_target");
+        assert!(engine.handle_request(req(legacy)).0.ok);
+    }
+
+    #[test]
+    fn single_screen_read_requires_an_explicit_authorized_foreground_and_no_input_authority() {
+        let mut engine = ExecutorEngine::new(true, Arc::new(|_| {}));
+        let mut seq = 0;
+        let mut request = |hwnd: u64, cmd: Value| -> RequestEnvelope {
+            seq += 1;
+            serde_json::from_value(json!({
+                "session_id":"screen", "action_id":format!("req{seq}"), "window_hwnd":hwnd,
+                "frame_id":0, "expires_at_ms":now_unix_ms()+10000,
+                "expected_stop_gen":1, "command":cmd
+            })).unwrap()
+        };
+        let window = json!({"left":100,"top":100,"right":1300,"bottom":850});
+        let read = json!({"type":"capture_region","hwnd":1001,"reading_pid":4242,
+            "whole_screen":true,"authorized":true,"rect":window});
+        let bind = json!({"type":"session_bind","screen_on_request":true});
+        let deny = |eng: &mut ExecutorEngine, req: RequestEnvelope, reason: &str| {
+            let result = eng.handle_request(req).0;
+            assert_eq!(result.error_code.as_deref(), Some(reason));
+            assert!(!result.ok && result.data.is_none());
+        };
+        deny(&mut engine, request(1001, read.clone()), "session_mismatch");
+        assert!(engine.handle_request(request(0, json!({"type":"session_bind"}))).0.ok);
+        deny(&mut engine, request(1001, read.clone()), "capture_not_authorized");
+        assert!(engine.handle_request(request(0, bind)).0.ok);
+        let obs = engine.handle_request(request(0, json!({"type":"observe_uia","max_controls":0}))).0.data.unwrap();
+        assert_eq!(obs["controls"], json!([]));
+        assert_eq!(obs["monitor_work_rect"]["bottom"], 1040);
+        let card = json!({"type":"overlay_reply_card","card_id":"label","title":"Reading","body":"Test","anchor_rect":window});
+        assert!(engine.handle_request(request(1001, card.clone())).0.ok);
+        let mut active = card;
+        active["confirm_action_id"] = json!("x");
+        deny(&mut engine, request(1001, active), "app_not_in_session_whitelist");
+        let mut no_ttl = request(1001, read.clone());
+        no_ttl.expires_at_ms = 0;
+        deny(&mut engine, no_ttl, "missing_ttl");
+        let mut stale = request(1001, read.clone());
+        stale.expected_stop_gen = Some(0);
+        deny(&mut engine, stale, "stale_stop_generation");
+        for (field, value, error) in [
+            ("reading_pid", Value::Null, "capture_not_authorized"),
+            ("reading_pid", json!(0), "capture_not_authorized"),
+            ("authorized", json!(false), "capture_not_authorized"),
+            ("reading_pid", json!(1001), "foreground_window_changed"),
+            ("hwnd", json!(1002), "foreground_window_changed"),
+            ("rect", json!({"left":0,"top":0,"right":1920,"bottom":1080}), "foreground_window_changed"),
+            ("whole_screen", json!(false), "app_not_in_session_whitelist"),
+        ] {
+            let mut cmd = read.clone();
+            cmd[field] = value;
+            deny(&mut engine, request(1001, cmd), error);
+        }
+        let state = engine.sim_state.clone().unwrap();
+        state.lock().unwrap().foreground = 1002;
+        deny(&mut engine, request(1001, read.clone()), "foreground_window_changed");
+        state.lock().unwrap().foreground = 1001;
+        state.lock().unwrap().elevated = true;
+        deny(&mut engine, request(1001, read.clone()), "elevated_window_forbidden");
+        state.lock().unwrap().elevated = false;
+        let answer = engine.handle_request(request(1001, read.clone())).0.data.unwrap();
+        assert_eq!(answer["rect"], json!({"left":0,"top":0,"right":1920,"bottom":1080}));
+        assert_eq!(answer["reading_ocr_unavailable"], true);
+        assert_eq!(answer["reading_window_only"], false);
+        let mut preview = read.clone();
+        preview["preview_only"] = json!(true);
+        let thumb = engine.handle_request(request(1001, preview.clone())).0.data.unwrap();
+        assert_eq!(thumb.as_object().unwrap().len(), 5);
+        assert!(thumb.get("reading_lines").is_none() && thumb.get("image_bmp_base64").is_none());
+        assert_eq!(thumb["tile_hashes"].as_array().unwrap().len(), 96);
+        assert_eq!(thumb["fingerprint"].as_str().unwrap().len(), 16);
+        preview["whole_screen"] = json!(false);
+        deny(&mut engine, request(1001, preview), "capture_not_authorized");
+        assert!(engine.handle_request(request(1001, json!({"type":"overlay_annotate","annotations":[]}))).0.ok);
+        for cmd in [
+            json!({"type":"capture_region","hwnd":1001,"authorized":true,"rect":window}),
+            json!({"type":"read_focus_text","hwnd":1001}),
+            json!({"type":"focus_window","hwnd":1001}),
+            json!({"type":"move_cursor","x":20,"y":20}),
+            json!({"type":"click_at","x":20,"y":20}),
+            json!({"type":"press_shortcut","keys":"Ctrl+V","expect_hwnd":1001}),
+            json!({"type":"type_unicode","text":"test","expect_hwnd":1001}),
+            json!({"type":"replace_last_utterance","old_text":"a","new_text":"b","expect_hwnd":1001}),
+            json!({"type":"scroll_steps","x":20,"y":30,"steps":1,"delta_per_step":120}),
+        ] {
+            deny(&mut engine, request(1001, cmd), "app_not_in_session_whitelist");
+        }
+        assert!(engine.allowed_apps.is_empty() && engine.allowed_hwnds.is_empty());
+        assert!(engine.handle_request(request(0, json!({"type":"session_bind"}))).0.ok);
+        deny(&mut engine, request(1001, read), "capture_not_authorized");
+        let st = state.lock().unwrap();
+        assert!(st.moves.is_empty() && st.clicks.is_empty() && st.keys_sent.is_empty()
+            && st.scrolls.is_empty() && st.typed_text.is_empty() && st.shortcuts.is_empty());
+    }
+
+    #[test]
+    fn paper_overlay_is_visual_only_and_clears_ink_independently_of_a_pinned_reply() {
+        let mut eng = ExecutorEngine::new(true, Arc::new(|_| {}));
+        eng.guard.bind_session("paper");
+        eng.allowed_hwnds = vec![1001];
+        let req = |id: &str, command: Value| -> RequestEnvelope {
+            serde_json::from_value(json!({
+                "session_id": "paper", "action_id": id, "expires_at_ms": now_unix_ms() + 5000,
+                "window_hwnd": 1001, "frame_id": 0, "expected_stop_gen": 1, "command": command,
+            })).unwrap()
+        };
+        let rect = json!({"left": 140, "top": 155, "right": 386, "bottom": 180});
+        let ink = json!({"type": "overlay_annotate", "annotations": [
+            {"kind": "ellipse", "id": "ink", "rect": rect, "color": "#ff403a"},
+            {"kind": "virtual_cursor", "id": "tip", "x": 401, "y": 192}
+        ]});
+        let mut invalid = ink.clone();
+        invalid["annotations"][0]["rect"]["right"] = json!(140);
+        assert!(serde_json::from_value::<Command>(invalid).is_err());
+        let answer = eng.handle_request(req("draw", ink.clone())).0;
+        assert_eq!(answer.data.unwrap()["annotations_count"], 2);
+        assert!(eng.zones.at(141, 155).is_none());
+        let card = json!({"type": "overlay_reply_card", "card_id": "ref",
+            "title": "阅读", "body": "Sample", "anchor_rect": rect, "pinned": true});
+        assert!(eng.handle_request(req("reply", card)).0.ok);
+        let clear = json!({"type": "overlay_clear", "keep_pinned": true});
+        assert!(eng.handle_request(req("clear", clear)).0.ok);
+        eng.overlay.update(|model| assert!(model.annotations.is_empty()));
+        assert_eq!(eng.dock.card_body("ref").as_deref(), Some("Sample"));
+        assert!(eng.handle_request(req("again", ink)).0.ok);
+        let reset = json!({"type": "overlay_clear", "keep_pinned": false});
+        assert!(eng.handle_request(req("reset", reset)).0.ok);
+        assert!(eng.overlay.update(|_| {}).is_none());
+        assert!(eng.dock.card_body("ref").is_none());
+        let s = eng.sim_state.as_ref().unwrap().lock().unwrap();
+        assert_eq!((s.cursor, s.foreground), ((200, 200), 1001));
+        assert!(s.moves.is_empty() && s.clicks.is_empty() && s.scrolls.is_empty()
+            && s.typed_text.is_empty() && s.keys_sent.is_empty() && s.shortcuts.is_empty());
+    }
+
+    #[test]
+    fn followup_protocol_syncs_dock_and_orb_without_starting_real_input() {
+        let mut eng = ExecutorEngine::new(true, Arc::new(|_| {}));
+        eng.guard.bind_session("sim");
+        let ball = |state: &str, continuous: bool| -> RequestEnvelope {
+            serde_json::from_value(json!({
+                "session_id": "sim", "action_id": state, "expires_at_ms": now_unix_ms() + 5000,
+                "window_hwnd": 0, "frame_id": 0,
+                "command": {
+                    "type": "overlay_ball", "state": state, "visible": true,
+                    "action_label": "可接着说 · 还可 3 轮", "continuous_mic": continuous,
+                    "compact_idle": true
+                }
+            })).unwrap()
+        };
+        let first = eng.handle_request(ball("followup", true)).0;
+        assert!(first.ok);
+        let data = first.data.unwrap();
+        assert_eq!(data["has_stop_zone"], true);
+        assert_eq!(data["compact"], false);
+        assert_eq!(eng.dock.mic_mode(), MicMode::On);
+        eng.stop_everything("emergency_hotkey");
+        assert_eq!(eng.dock.mic_mode(), MicMode::On);
+        assert!(eng.handle_request(ball("processing", false)).0.ok);
+        assert_eq!(eng.dock.mic_mode(), MicMode::Busy);
+        eng.stop_everything("emergency_hotkey");
+        assert_eq!(eng.dock.mic_mode(), MicMode::Off);
+        assert!(eng.sim_state.as_ref().unwrap().lock().unwrap().clicks.is_empty());
+    }
+
+    #[test]
     fn stopped_or_unauthorized_turn_never_restarts_input() {
         let mut eng = ExecutorEngine::new(true, Arc::new(|_| {}));
         eng.guard.bind_session("test");
@@ -1038,9 +1715,9 @@ mod tests {
             command,
         };
         let click = || Command::ClickAt {
-            x: 908, y: 162, button: "left".into(), return_pointer: false
+            x: 908, y: 162, button: "left".into(), return_pointer: false, expected_pid: None,
         };
-        let observe = || Command::ObserveUia { hwnd: 1001, max_controls: 2 };
+        let observe = || Command::ObserveUia { hwnd: 1001, max_controls: 2, reading: false };
         let denied = eng.handle_request(request("denied", click(), None)).0;
         assert_eq!(denied.error_code.as_deref(), Some("app_not_in_session_whitelist"));
         eng.allowed_apps.push("notepad.exe".into());
@@ -1098,6 +1775,8 @@ mod tests {
             command: Command::SessionBind {
                 allowed_hwnds: vec![1001],
                 allowed_apps: vec!["notepad.exe".into()],
+                screen_on_request: false,
+                foreground_control: false,
                 ptt_hotkey: "F8".into(),
                 stop_hotkey: "Ctrl+Alt+Esc".into(),
                 continuous_watch: false,
@@ -1116,6 +1795,7 @@ mod tests {
             command: Command::MoveCursor {
                 x: 900,
                 y: 160,
+                expected_pid: None,
                 smooth: true,
                 keep_position: true,
             },

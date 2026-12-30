@@ -13,6 +13,7 @@ export const keys = Object.keys(kinds) as Kind[];
 
 export function getClusterKey(m: MemoryItem): Kind {
   if (m.is_fused || m.kind === "fused" || m.fusion?.source_ids?.length) return "fused";
+  if (m.modality === "planned") return "plan";
   if (m.kind === "preference" || m.category === "长期偏好") return "preference";
   if (m.kind === "experience" || ["重要经历", "项目经验"].includes(m.category || "")) return "experience";
   if (m.kind === "plan" || m.kind === "goal" || m.category === "学习目标") return "plan";
@@ -21,6 +22,10 @@ export function getClusterKey(m: MemoryItem): Kind {
 
 export function getKindLabel(item: MemoryItem): string {
   if (getClusterKey(item) === "fused") return "融合记忆";
+  if (item.has_unresolved_conflict) return "冲突待核对";
+  if (item.status === "pending_confirm") return item.modality === "planned" ? "计划 · 待确认" : "待确认";
+  if (item.modality === "planned") return "计划";
+  if (item.modality === "speculated") return "推测";
   const map: Record<string, string> = {
     decision: "项目决策", fact: "事实知识", experience: "重要经历",
     preference: "长期偏好", plan: "项目约定", goal: "学习目标", hypothesis: "待验证",

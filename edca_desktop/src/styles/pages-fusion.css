@@ -1,215 +1,209 @@
-/* ============================================================================
- * 记忆融合工坊页 — 建立在 tokens.css 设计系统之上
- * ========================================================================== */
-.fus-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
-}
-
-.fus-title {
-  margin: 0;
-  font-size: 20px;
-}
-
-.fus-sub {
-  margin: 4px 0 0;
+/* Keep the controls fixed while browsing a large graph. */
+.fus-page {
+  --fus-width: 1152px;
+  --fus-pad: clamp(16px, 3vw, 32px);
+  min-height: 0;
+  color: var(--ink-primary);
   font-size: 13px;
-  line-height: 1.6;
-  color: var(--ink-secondary);
-  max-width: 72ch;
+  overflow-wrap: anywhere;
 }
-
-.fus-scroll {
-  max-width: 1120px;
+.fus-page svg { flex: none; }
+.fus-page :is(h3, p) { margin: 0; }
+.fus-top { border-bottom: 1px solid var(--border-hairline); }
+.fus-top-inner, .fus-overview, .fus-page .fus-scroll {
   width: 100%;
-  margin: 0 auto;
-  padding: 20px 24px 48px;
-  box-sizing: border-box;
+  max-width: var(--fus-width);
+  margin-inline: auto;
+  padding-inline: var(--fus-pad);
 }
-
-.fus-list {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.fus-lineage {
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-lg);
-  background: var(--bg-panel);
-  box-shadow: var(--rim), var(--shadow-sm);
-  padding: 20px;
-  display: grid;
-  grid-template-columns: minmax(0, 1.15fr) 36px minmax(0, 1fr);
-  gap: 16px;
-  align-items: center;
-}
-
-.fus-sources {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.fus-source-text {
-  font-size: 13px;
-  color: var(--ink-primary);
-  line-height: 1.55;
-}
-
-.fus-converge {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  color: var(--accent);
-  gap: 6px;
-}
-
-.fus-result {
-  padding: 16px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-accent);
-  background: var(--accent-soft);
-  box-shadow: var(--rim);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.fus-result-topic {
-  color: var(--accent);
-}
-
-.fus-result-summary {
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 1.6;
-  color: var(--ink-primary);
-}
-
-.fus-result-foot {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-  margin-top: 4px;
-}
-
-.fus-suggestion {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.fus-suggestion-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.fus-suggestion-title {
+.fus-top-inner, .fus-tabs, .fus-tabs button, .fus-controls, .fus-actions, .fus-guide,
+.fus-pager, .fus-pager button, .fus-card-head, .fus-card-head > span,
+.fus-card-foot, .fus-pick-head, .fus-search {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-
-.fus-suggestion-title strong {
-  font-size: 15.5px;
+.fus-top-inner, .fus-controls, .fus-guide, .fus-card-head, .fus-card-foot, .fus-pick-head {
+  justify-content: space-between;
 }
-
-.fus-suggestion-reason {
-  font-size: 13px;
+.fus-top-inner, .fus-controls, .fus-guide, .fus-actions, .fus-card-foot { flex-wrap: wrap; }
+.fus-top-inner { min-height: 62px; gap: 0 14px; }
+.fus-top-inner .space-select { width: 160px; height: 34px; }
+.fus-tabs { gap: 24px; }
+.fus-tabs button {
+  position: relative;
+  padding: 0 2px;
+  min-height: 62px;
+  background: transparent;
   color: var(--ink-secondary);
-  margin-top: 4px;
-  line-height: 1.6;
+  border: 0;
+  font-weight: 500;
+  font-size: 14px;
+  white-space: nowrap;
 }
-
-.fus-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 10px;
+.fus-tabs button[aria-pressed="true"] { color: var(--accent); }
+.fus-tabs button[aria-pressed="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 2px;
+  background: currentColor;
+  border-radius: 4px;
 }
-
-.fus-quote-text {
-  font-size: 13px;
-  line-height: 1.6;
+.fus-tabs button svg { width: 16px; height: 16px; }
+.fus-tabs button:hover { color: var(--ink-primary); }
+.fus-tabs button span {
+  padding: 2px 6px;
+  background: var(--bg-subtle);
+  border-radius: 6px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
-
-.fus-toolbar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-
-.fus-toolbar .search-input {
-  max-width: 380px;
-}
-
-.fus-toolbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.fus-pick-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
-  gap: 10px;
-}
-
-.fus-pick {
-  text-align: left;
-  padding: 14px 16px;
+.fus-tabs button[aria-pressed="true"] span { background: var(--accent-soft); }
+.fus-controls { padding-top: 16px; gap: 12px; }
+.fus-search {
+  flex: 1 1 242px;
+  max-width: 460px;
+  min-width: 0;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
+  padding-inline: 12px;
+  color: var(--ink-secondary);
+}
+.fus-search:focus-within { border-color: var(--accent); }
+.fus-search input {
+  min-width: 0;
+  width: 100%;
+  height: 36px;
+  color: var(--ink-primary);
+  background: none;
+  border: none;
+  outline: none;
+  box-shadow: none;
+  padding: 0;
+}
+.fus-search input::placeholder { color: var(--ink-secondary); }
+.fus-actions { gap: 4px; }
+.fus-actions [aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+.fus-overview { flex: none; }
+.fus-guide { padding: 14px 0; font-size: 12.5px; color: var(--ink-secondary); line-height: 1.6; }
+.fus-pager { font-variant-numeric: tabular-nums; gap: 4px; }
+.fus-pager > span { margin-right: 6px; }
+.fus-pager button {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  justify-content: center;
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-xs);
+}
+.fus-pager button:disabled { opacity: 0.4; }
+.fus-page .fus-scroll { padding-block: 2px 36px; }
+.fus-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  min-height: min(320px, 46vh);
+  color: var(--ink-secondary);
+}
+.fus-empty > svg { color: var(--accent); }
+.fus-empty strong { color: var(--ink-primary); font-size: 16px; }
+.fus-grid, .fus-pick-grid { display: grid; gap: 16px; }
+.fus-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+.fus-pick-grid { grid-template-columns: repeat(auto-fill, minmax(min(295px, 100%), 1fr)); gap: 12px; }
+.fus-card, .fus-pick {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 20px;
+  border-radius: var(--radius-lg);
   border: 1px solid var(--border-hairline);
   background: var(--bg-panel);
   color: var(--ink-primary);
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  box-shadow: var(--rim);
-  transition: border-color 150ms var(--ease), background 150ms var(--ease), transform 150ms var(--ease), box-shadow 150ms var(--ease);
+  box-shadow: var(--rim), var(--shadow-sm);
 }
-
-.fus-pick:hover {
-  border-color: var(--border-accent);
-  transform: translateY(-1px);
-}
-
-.fus-pick.chosen {
-  border-color: var(--border-accent);
-  background: var(--bg-selected);
-  box-shadow: 0 0 0 1px var(--border-accent) inset, 0 0 16px rgba(94, 234, 212, 0.1);
-}
-
-.fus-pick-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-}
-
-.fus-pick-summary {
-  font-size: 13.5px;
-  font-weight: 600;
+.fus-card { gap: 10px; }
+.fus-card-head, .fus-card-foot, .fus-pick-head, .fus-pick-foot {
+  color: var(--ink-secondary);
+  font-size: 12px;
   line-height: 1.5;
 }
-
+.fus-card-head > span { min-width: 0; gap: 5px; }
+.fus-card-head .fus-state {
+  flex: none;
+  padding: 3px 9px;
+  border-radius: var(--radius-xs);
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+.fus-card-head .fus-state[data-review="true"] { color: var(--status-warn); background: var(--status-warn-bg); }
+.fus-card h3 { font-size: 17px; font-weight: 600; line-height: 1.5; }
+.fus-card .fus-reason { margin-top: -6px; color: var(--ink-secondary); font-size: 13px; line-height: 1.6; }
+.fus-examples {
+  padding: 0 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+.fus-examples > div { padding-block: 11px; }
+.fus-examples > div + div { border-top: 1px solid var(--border-hairline); }
+.fus-examples span { color: var(--ink-secondary); font-size: 11.5px; line-height: 1.4; }
+.fus-examples p, .fus-pick-body {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  line-height: 1.65;
+  font-size: 13.5px;
+}
+.fus-examples p { margin-top: 4px; }
+.fus-proposals { align-items: stretch; }
+.fus-grid > :only-child { grid-column: 1 / -1; }
+.fus-card-foot { margin-top: auto; padding-top: 4px; }
+.fus-card .fus-saved { font-size: 14px; line-height: 1.75; white-space: pre-wrap; user-select: text; }
+.fus-pick {
+  gap: 9px;
+  padding: 16px;
+  border-radius: var(--radius-md);
+  text-align: left;
+  transition: background var(--dur), border-color var(--dur);
+}
+.fus-pick > span { width: 100%; }
+.fus-pick:disabled { opacity: 0.5; cursor: not-allowed; }
+.fus-pick:hover:enabled { border-color: var(--border-accent); }
+.fus-pick[aria-pressed="true"] { border-color: var(--accent); background: var(--bg-selected); }
+.fus-check {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+}
+.fus-pick[aria-pressed="true"] .fus-check { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
+.fus-pick-body { -webkit-line-clamp: 3; }
+.fus-pick-foot { margin-top: auto; }
 @media (max-width: 860px) {
-  .fus-lineage {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .fus-converge {
-    flex-direction: row;
-    justify-content: center;
-  }
+  .fus-grid { grid-template-columns: minmax(0, 1fr); }
+  .fus-card { padding: 16px; }
+  .fus-tabs { gap: 16px; }
+  .fus-tabs button { font-size: 13px; }
+}
+@media (max-width: 610px) {
+  .fus-page { --fus-pad: 10px; }
+  .fus-top-inner { padding-bottom: 8px; }
+  .fus-top-inner .space-select { margin-top: 10px; }
+  .fus-tabs { width: 100%; justify-content: space-between; gap: 6px; }
+  .fus-tabs button { min-height: 44px; gap: 4px; }
+  .fus-tabs button svg { display: none; }
+  .fus-controls { gap: 8px; }
+  .fus-actions .btn { padding-inline: 8px; font-size: 12px; }
+  .fus-actions .btn-ghost svg { display: none; }
+  .fus-guide { padding: 9px 0; }
 }

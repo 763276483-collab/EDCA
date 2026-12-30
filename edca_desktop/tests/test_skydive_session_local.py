@@ -84,6 +84,38 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.s.get_status()["recent_traces"], [])
         self.model.complete_prompt.assert_not_called()
 
+    def test_explicit_mic_events_and_preview(self):
+        self.voice.set_continuous.return_value = {"ok": True}
+        self.s.start_session(start_mic=True)
+        self.event("ball_action", action="continuous_on")
+        self.assertTrue(self.s.get_status()["continuous_voice"])
+        self.s.execute_voice_command("龙龙一加一等于几")
+        self.assertEqual(self.s.get_status()["followup_remaining"], 4)
+        self.event("ball_action", action="continuous_off")
+        self.event("ball_action", action="continuous_off")
+        self.assertFalse(self.s.get_status()["continuous_voice"])
+        self.assertEqual(self.s.get_status()["followup_remaining"], 0)
+        self.exe.events.clear()
+        self.s._on_voice_partial("龙龙点搜索框")
+        self.assertEqual(self.exe.events, [])
+        self.assertTrue(self.s.preview_screen_typing()["ok"])
+        self.assertNotIn("overlay_ball", self.exe.actions)
+
+    def test_interrupted_scroll_and_failed_preview_do_not_report_success(self):
+        original = self.exe.send_command
+        def blocked(sid, cmd, **kw):
+            if cmd["type"] == "overlay_reply_card":
+                return {"ok": False, "error_code": "overlay_failed"}
+            if cmd["type"] == "scroll_steps":
+                return {"ok": True, "data": {"stopped": True, "stop_reason": "foreground_window_changed"}}
+            return original(sid, cmd, **kw)
+        self.exe.send_command = blocked
+        self.assertFalse(self.s.preview_screen_typing()["ok"])
+        self.assertFalse(self.s.get_status()["active_card"])
+        result = self.s.execute_voice_command("向下滚一页")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "foreground_window_changed")
+
     def test_no_ptt_when_mic_disabled_or_model_absent_across_rebinds(self):
         for start_mic, available in ((False, True), (True, False)):
             self.voice.status.return_value = {"asr": {"available": available}}
