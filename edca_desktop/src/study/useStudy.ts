@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { edcaApi } from "../api/edcaClient";
+import { fetchSummary } from "./summaryTurn";
 import {
   Thread,
   Book,
@@ -9,7 +10,7 @@ import {
   fresh,
   save,
   archive,
-  prompt,
+  studyRequest,
   uid,
 } from "./data";
 
@@ -20,6 +21,7 @@ export function useStudy() {
     current: "",
   });
   const live = useRef(true);
+  const imageWrites = useRef(new Map<string, Promise<void>>());
   const [visible, show] = useState(store.current),
     [error, fail] = useState(""),
     [ready, setReady] = useState(false);
@@ -55,6 +57,18 @@ export function useStudy() {
         if (store.current === s) {
           store.current = before;
           show(before);
+        } else if (book && change.images) {
+          // A concurrent answer may already have replaced the outer state.
+          // Roll back only this book, leaving that answer and selection intact.
+          const old = before.books.find((b) => b.id === book.id);
+          if (old) {
+            store.current = {
+              ...store.current,
+              books: store.current.books.map((b) =>
+                b.id === book.id && b.marks === book.marks ? old : b),
+            };
+            show(store.current);
+          }
         }
         fail("本机保存失败，请勿关闭窗口。" + String(e));
         throw e;
@@ -67,9 +81,31 @@ export function useStudy() {
     const t = find(id);
     if (t) return commit({ thread: { ...t, ...delta } });
   }
-  function updateBook(id: string, delta: Partial<Book>) {
+  function updateBook(
+    id: string,
+    delta: Partial<Book>,
+    images?: Change["images"],
+  ): Promise<void> | undefined {
+    // Do not let a concurrent scroll persist an image ID before the Blob commits.
+    const writing = imageWrites.current.get(id);
+    if (writing) {
+      const resume = () => updateBook(id, delta, images);
+      return writing.then(resume, delta.marks ? undefined : resume);
+    }
     const b = store.current.books.find((x) => x.id === id);
-    if (b) return commit({ book: { ...b, ...delta } });
+    if (!b) return;
+    const request = commit({ book: { ...b, ...delta }, images });
+    if (images) {
+      imageWrites.current.set(id, request);
+      const done = () => imageWrites.current.delete(id);
+      request.then(done, done);
+    }
+    return request;
+  }
+  function changeReferences(id: string, refs: NonNullable<Change["refs"]>) {
+    const t = find(id);
+    if (!t) throw Error("当前对话已删除");
+    return commit({ thread: { ...t, libraries: refs.libraries }, refs });
   }
   function updateNote(id: string, key: string, delta: Partial<Note>) {
     const t = find(id);
@@ -86,6 +122,18 @@ export function useStudy() {
     } catch (e) {
       fail("写入个人记忆失败：" + e);
     }
+  }
+  async function summarize(tid: string, n: Note, start: boolean) {
+    const key = n.summaryTurn;
+    if (!key || !n.agent) return;
+    const agent = n.agent, model = n.model || "";
+    const active = () => live.current && !!find(tid)?.notes.some(
+      row => row.id === n.id && row.summaryTurn === key);
+    if (!active()) return;
+    const summary = await fetchSummary(n, start, prompt =>
+      edcaApi.studyTurn(key, prompt ? "POST" : "GET",
+        prompt ? { agent, model, prompt } : undefined), active);
+    if (active()) await updateNote(tid, n.id, { summary, summaryTurn: undefined });
   }
   async function watch(
     tid: string,
@@ -113,8 +161,11 @@ export function useStudy() {
         turn: undefined,
         a: result.text,
         error: result.error || undefined,
+        summaryTurn: n.anchor?.text && result.state === "complete" && result.text?.trim()
+          && !result.error && localStorage.studySummaries !== "off" ? uid() : undefined,
       };
       await updateNote(tid, n.id, done);
+      if (done.summaryTurn) void summarize(tid, done, true).catch(warn);
       if (done.a && done.autoSave) await remember(t, undefined, done);
     } catch (e) {
       if (live.current && find(tid)?.notes.some((x) => x.turn === key))
@@ -135,7 +186,10 @@ export function useStudy() {
         show({ ...store.current });
         setReady(true);
         for (const t of threads)
-          for (const n of t.notes) if (n.turn) void watch(t.id, n);
+          for (const n of t.notes) {
+            if (n.turn) void watch(t.id, n);
+            else if (n.summaryTurn) void summarize(t.id, n, false).catch(warn);
+          }
       })
       .catch(warn);
     return () => {
@@ -147,7 +201,7 @@ export function useStudy() {
     const t = fresh();
     const active = find(store.current.current);
     const empty =
-      active && !active.title && !active.books.length && !active.notes.length;
+      active && !active.title && !active.books.length && !active.notes.length && !active.libraries?.length;
     return commit({ thread: t, drop: empty ? active.id : undefined }, t.id);
   }
   function select(t: Thread) {
@@ -187,7 +241,8 @@ export function useStudy() {
   ) {
     const t = find(tid);
     if (!t || t.notes.some((n) => n.turn)) return;
-    const n = { ...question, started: Date.now(), turn: uid(), agent, model };
+    const { prompt, contextFiles } = studyRequest(t, question);
+    const n = { ...question, contextFiles, started: Date.now(), turn: uid(), agent, model };
     const thread = {
       ...t,
       agent,
@@ -197,7 +252,7 @@ export function useStudy() {
       notes: [...t.notes, n],
     };
     await commit({ thread });
-    await watch(t.id, n, { agent, model, prompt: prompt(t, n) });
+    await watch(t.id, n, { agent, model, prompt });
   }
   const s = visible;
   return {
@@ -212,6 +267,7 @@ export function useStudy() {
     select,
     drop,
     changeThread,
+    changeReferences,
     updateBook,
     remember,
     attach,

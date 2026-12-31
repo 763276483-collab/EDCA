@@ -1,0 +1,114 @@
+
+.ref-controls, .ref-dialog :is(.ref-new,.ref-head,.ref-paging,.ref-title,.ref-file,.ref-foot,.ref-warning,.ref-library),
+.ref-dialog button, .ref-open {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+}
+.ref-controls { flex: none; flex-wrap: wrap; gap: 5px 12px; }
+.study .ref-controls button.ref-open, .phoneStudy button.ref-open {
+  flex: none; color: var(--accent); background: var(--bg-selected);
+  font-weight: 600; border: 1px solid var(--border-accent); white-space: nowrap;
+}
+.ref-open span { font-size: 11px; font-variant-numeric: tabular-nums; }
+.ref-dialog, .ref-dialog * { box-sizing: border-box; }
+dialog.ref-dialog {
+  width: min(750px, 96vw); max-width: calc(100vw - 20px);
+  max-height: min(86dvh, calc(var(--visible-height,100dvh) - 30px));
+  color: var(--ink-primary); background: var(--bg-panel);
+  border: 1px solid var(--border-hairline); border-radius: 18px;
+  padding: 0; outline: none; margin: auto; overflow: auto; overscroll-behavior: contain;
+  font: 14px/1.55 var(--font-sans, sans-serif); box-shadow: var(--shadow-lg);
+}
+.ref-dialog::backdrop { background: var(--modal-scrim,#06162780); backdrop-filter: blur(5px); }
+.ref-dialog :is(button,.ref-name) {
+  font: inherit; font-size: 13px; border-radius: 9px; min-height: 36px;
+  margin: 0; padding: 6px 9px; color: inherit;
+  border: 1px solid var(--border-hairline); background: var(--bg-paper);
+}
+.ref-dialog svg { flex: none; }
+.ref-dialog button { cursor: pointer; justify-content: center; white-space: nowrap; flex: none; }
+.ref-dialog button:disabled { cursor: default; opacity: .5; }
+.ref-dialog button:not(:disabled):hover { background-color: var(--bg-selected); color: var(--accent); }
+.ref-dialog :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ref-dialog :is(.ref-head,.ref-paging,.ref-foot) { padding: 14px 20px; }
+.ref-dialog .ref-head { font-size: 17px; position: sticky; top: 0; z-index: 1; background: var(--bg-panel); }
+.ref-dialog .ref-head > svg { color: var(--accent); }
+.ref-dialog strong { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ref-dialog .ref-notice { padding: 0 20px; color: var(--ink-secondary); font-size: 13px; }
+.ref-dialog .ref-new { padding: 16px 20px; margin: 0; }
+.ref-dialog .ref-name { flex: 1; min-width: 0; padding-inline: 12px; }
+.ref-dialog button.ref-primary:not(:hover), .ref-dialog button.ref-primary:hover {
+  background: var(--accent); color: var(--accent-ink); border: 0; font-weight: 600; padding-inline: 14px;
+}
+.ref-dialog button.ref-primary:hover { filter: brightness(1.06); }
+.ref-dialog .ref-empty, .ref-dialog .ref-layout {
+  border-block: 1px solid var(--border-hairline); min-height: 222px;
+}
+.ref-dialog .ref-empty {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 24px; text-align: center; gap: 8px; background-color: var(--bg-app); color:var(--ink-secondary);
+}
+.ref-dialog .ref-empty svg { color:var(--accent); }
+.ref-dialog .ref-empty strong { flex: none; color:var(--ink-primary); }
+.ref-dialog .ref-layout { display: grid; grid-template-columns: minmax(160px,31%) minmax(0,1fr); }
+.ref-dialog .ref-list {
+  padding: 10px; background: var(--bg-app); border-right: 1px solid var(--border-hairline);
+  overflow: auto; max-height: 42dvh;
+}
+.ref-dialog .ref-library { padding: 4px 7px; border-radius: 10px; gap: 0; }
+.ref-dialog .ref-library[data-selected=true] { background: var(--bg-selected); color: var(--accent); }
+.ref-dialog .ref-toggle { appearance: auto; accent-color: var(--accent); flex: none; width: 17px; height: 17px; cursor: pointer; margin:0 4px; }
+.ref-dialog .ref-select, .ref-dialog .ref-file button:first-child { flex: 1; justify-content: flex-start; }
+.ref-dialog :is(.ref-select,.ref-file button,.ref-head button,.ref-title button) {
+  padding-inline: 7px; border: 0; background: none;
+}
+.ref-dialog :is(.ref-select,.ref-file button,.ref-foot) > span {
+  flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left;
+}
+.ref-dialog small { font-size: 12px; color: var(--ink-secondary); }
+.ref-dialog .ref-content { padding: 12px 18px; min-width: 0; }
+.ref-dialog .ref-title { gap: 4px; }
+.ref-dialog button.ref-upload {
+  margin: 8px 0 5px; width: 100%; color: var(--accent); border: 1px dashed var(--border-accent);
+  background: var(--bg-selected); min-height: 44px;
+}
+.ref-dialog .ref-content > small { display: block; }
+.ref-dialog .ref-files { margin-top: 10px; max-height: 28dvh; overflow: auto; }
+.ref-dialog .ref-file { padding: 3px 0; border-top: 1px solid var(--border-hairline); }
+.ref-dialog .ref-file svg { color: var(--ink-secondary); }
+.ref-dialog .ref-foot, .ref-dialog .ref-paging { justify-content: space-between; font-size: 13px; color: var(--ink-secondary); }
+.ref-dialog .ref-foot { background: var(--bg-panel); position: sticky; bottom: 0; }
+.ref-dialog .ref-warning, .ref-dialog [role=alert] {
+  padding: 10px 20px; color: var(--status-err); overflow-wrap: anywhere; font-size: 13px;
+  flex-wrap: wrap; white-space: pre-wrap;
+}
+.ref-dialog .ref-warning span { flex: 1 0 50%; }
+.ref-dialog .ref-text {
+  user-select: text; -webkit-user-select: text; font: inherit; line-height: 1.9;
+  white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-app);
+  padding: 20px; overflow: auto; max-height: 56dvh; overscroll-behavior: contain;
+}
+.ref-text mark { background: #ffe19e; color: #243651; }
+.ref-sources { font-size: 13px; color: var(--ink-secondary); margin: 9px 0; overflow-wrap: anywhere; }
+.ref-sources summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.ref-sources > div { margin-top: 7px; background: var(--bg-selected); border-radius: 10px; padding: 10px; }
+.ref-sources strong { display: block; color: var(--ink-primary); }
+.ref-sources blockquote { margin: 7px 0; white-space: pre-wrap; max-height: 15em; overflow: auto; }
+.ref-none { margin-block: 6px; }
+@media (max-width:580px) {
+  .ref-dialog .ref-layout { display: block; }
+  .ref-dialog .ref-list { display: flex; padding: 6px; gap: 4px; border: 0; }
+  .ref-dialog .ref-library { flex: none; width: max-content; max-width: 78%; padding: 2px 4px; }
+  .ref-dialog .ref-library .ref-select { flex: 0 1 auto; }
+  .ref-dialog .ref-content, .ref-dialog :is(.ref-head,.ref-foot,.ref-new,.ref-notice,.ref-paging) { padding-inline: 12px; }
+  .ref-dialog :is(.ref-head,.ref-foot,.ref-new) { padding-block: 10px; }
+  .ref-dialog .ref-new { gap: 4px; }
+  .ref-dialog .ref-new button.ref-create { padding-inline: 9px; gap: 3px; }
+  .ref-dialog .ref-toggle { height: 20px; width: 20px; }
+  .ref-dialog .ref-files { max-height: 24dvh; }
+  .ref-dialog .ref-name { font-size: 14px; }
+}
+@media (pointer:coarse) { .ref-dialog button { min-height: 40px; } }
+@media (max-height:470px) {
+  .ref-dialog .ref-head, .ref-dialog .ref-foot { position: static; }
+  .ref-dialog .ref-list { max-height: none; }
+}

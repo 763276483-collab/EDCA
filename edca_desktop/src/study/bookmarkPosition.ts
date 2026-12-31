@@ -1,96 +1,137 @@
-// Positions are local to one question and answer. A text offset survives
-// reflow when the screen rotates or the reader pane changes width.
+// Old question bookmarks remain in storage. Their offsets do not refer to a document.
 export type StudyBookmark = {
-  id: string;
-  turn: string;
-  label: string;
-  offset?: number;
-  excerpt?: string;
+  id: string; turn: string; label: string; offset?: number; excerpt?: string;
 };
 
-function rangeAt(node: Text, start: number, length: number) {
-  const r = document.createRange();
-  r.setStart(node, start);
-  r.setEnd(node, Math.min(node.length, start + length));
-  return r;
+export type ReaderBookmark = {
+  id: string;
+  label: string;
+  page: number;
+  // Page-relative coordinates also work for scans without a text layer.
+  y: number;
+  x: number;
+  offset?: number;
+  excerpt?: string;
+  inset?: number;
+};
+
+export type Passage = { page: number; start: number; text: string };
+
+function textRange(node: Text, start: number, end: number) {
+  const range = document.createRange();
+  range.setStart(node, start);
+  range.setEnd(node, Math.min(end, node.length));
+  return range;
 }
 
-function firstLine(body: HTMLElement, y: number) {
-  const nodes = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-  let offset = 0;
-  for (let n = nodes.nextNode() as Text | null; n; n = nodes.nextNode() as Text | null) {
-    const line = rangeAt(n, 0, n.length);
-    if (n.data.trim() && line.getBoundingClientRect().bottom > y) {
-      // A mobile answer may be a single text node spanning many screens.
-      let lo = 0, hi = n.length - 1;
-      while (lo < hi) {
-        const mid = (lo + hi) >>> 1;
-        if (rangeAt(n, 0, mid + 1).getBoundingClientRect().bottom > y) hi = mid;
-        else lo = mid + 1;
-      }
-      return offset + lo;
-    }
-    offset += n.length;
-  }
-}
-
-export function readingPosition(list: HTMLElement) {
-  const bounds = list.getBoundingClientRect();
-  const top = bounds.top + Math.min(16, bounds.height / 5);
+function selected(root: HTMLElement, box: DOMRect) {
   const selection = window.getSelection();
-  const range = selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : null;
-  const rows = Array.from(list.querySelectorAll<HTMLElement>("[data-study-turn]"));
-  const selectedRow = range && range.getBoundingClientRect().bottom >= bounds.top &&
-    range.getBoundingClientRect().top <= bounds.bottom &&
-    rows.find(el => el.contains(range.startContainer));
-  const row = selectedRow || rows.find(el => el.getBoundingClientRect().bottom > top);
-  if (!row) return;
-  const turn = row.dataset.studyTurn!;
-  const answer = row.querySelector<HTMLElement>("[data-study-answer]");
-  if (!answer) return { turn };
-  let offset: number | undefined;
-  if (selectedRow && range && answer.contains(range.startContainer)) {
-    const before = document.createRange();
-    before.selectNodeContents(answer);
-    before.setEnd(range.startContainer, range.startOffset);
-    offset = before.toString().length;
-  } else if (answer.getBoundingClientRect().top < top) {
-    offset = firstLine(answer, Math.min(top, answer.getBoundingClientRect().bottom - 2));
-  }
-  if (offset == null) return { turn };
-  const text = answer.textContent || "";
-  const excerpt = text.slice(offset, offset + 48);
-  return excerpt.trim() ? { turn, offset, excerpt } : { turn };
+  if (!selection?.rangeCount || selection.isCollapsed) return;
+  const range = selection.getRangeAt(0);
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return;
+  const bounds = range.getBoundingClientRect();
+  if (bounds.bottom <= box.top || bounds.top >= box.bottom) return;
+  const raw = range.toString();
+  if (!raw.trim()) return;
+  const prefix = document.createRange();
+  prefix.selectNodeContents(root);
+  prefix.setEnd(range.startContainer, range.startOffset);
+  return { start: prefix.toString().length + raw.length - raw.trimStart().length, text: raw.trim() };
 }
 
-function locateText(row: HTMLElement, mark: StudyBookmark) {
-  if (mark.offset == null || !mark.excerpt) return;
-  const body = row.querySelector<HTMLElement>("[data-study-answer]");
-  if (!body) return;
-  const text = body.textContent || "";
-  let offset = text.startsWith(mark.excerpt, mark.offset) ? mark.offset : text.indexOf(mark.excerpt);
-  if (offset < 0) return;
-  const nodes = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-  for (let n = nodes.nextNode() as Text | null; n; n = nodes.nextNode() as Text | null) {
-    if (offset < n.length) return rangeAt(n, offset, mark.excerpt.length);
-    offset -= n.length;
+// Find the first readable line, even for a whole TXT file in one text node.
+function visibleText(root: HTMLElement, box: DOMRect) {
+  const nodes = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let offset = 0;
+  const y = box.top + Math.min(14, box.height / 5);
+  while (nodes.nextNode()) {
+    const node = nodes.currentNode as Text;
+    const base = offset;
+    offset += node.length;
+    if (!node.data.trim()) continue;
+    const rect = textRange(node, 0, node.length).getBoundingClientRect();
+    if (rect.bottom <= y || rect.top >= box.bottom || rect.right <= box.left || rect.left >= box.right) continue;
+    let lo = 0, hi = node.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (textRange(node, 0, mid + 1).getBoundingClientRect().bottom > y) hi = mid;
+      else lo = mid + 1;
+    }
+    const text = node.data.slice(lo).trimStart();
+    if (!text) continue;
+    const start = node.length - text.length;
+    const line = textRange(node, start, start + 1).getBoundingClientRect();
+    if (!line.height || line.top >= box.bottom) continue;
+    return { start: base + start, inset: line.top - box.top };
   }
 }
 
-export function jumpToBookmark(list: HTMLElement, mark: StudyBookmark) {
-  const row = Array.from(list.querySelectorAll<HTMLElement>("[data-study-turn]"))
-    .find(el => el.dataset.studyTurn === mark.turn);
-  if (!row) return;
-  const range = locateText(row, mark);
-  const target = range?.getClientRects()[0] || row.getBoundingClientRect();
-  // Scroll only the conversation, never the adjacent document or phone shell.
-  list.scrollTop += target.top - list.getBoundingClientRect().top - (range ? 20 : 4);
-  row.classList.add("bm-arrived");
+function locate(root: HTMLElement, start: number, excerpt: string) {
+  const raw = root.textContent || "";
+  if (!raw.startsWith(excerpt, start)) {
+    start = raw.indexOf(excerpt);
+    if (start < 0 || start !== raw.lastIndexOf(excerpt)) return;
+  }
+  const nodes = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const end = start + excerpt.length;
+  let base = 0, range: Range | undefined;
+  while (nodes.nextNode()) {
+    const node = nodes.currentNode as Text;
+    if (!range && base + node.length > start) {
+      range = document.createRange();
+      range.setStart(node, start - base);
+    }
+    if (range && base + node.length >= end) {
+      range.setEnd(node, end - base);
+      return range;
+    }
+    base += node.length;
+  }
+}
+
+export function readingPosition(el: HTMLElement, page: number, passage?: Passage) {
+  const box = el.getBoundingClientRect();
+  const root = el.querySelector<HTMLElement>("article,.studyText");
+  const position: Omit<ReaderBookmark, "id" | "label"> = {
+    page, y: el.scrollTop / Math.max(1, el.scrollHeight), x: el.scrollLeft / Math.max(1, el.scrollWidth),
+  };
+  if (!root) return position;
+  const pick = passage || selected(root, box);
+  const line = pick ? undefined : visibleText(root, box);
+  const start = pick?.start ?? line?.start;
+  if (start === undefined) return position;
+  const excerpt = (pick?.text || (root.textContent || "").slice(start)).slice(0, 72).trimEnd();
+  if (!excerpt) return position;
+  const range = locate(root, start, excerpt);
+  const rect = range?.getClientRects()[0];
+  if (!rect) return position;
+  if (pick) {
+    position.y = (rect.top - box.top + el.scrollTop) / Math.max(1, el.scrollHeight);
+    position.x = (rect.left - box.left + el.scrollLeft) / Math.max(1, el.scrollWidth);
+  }
+  return { ...position, offset: start, excerpt, inset: line?.inset };
+}
+
+export function jumpToBookmark(el: HTMLElement, mark: ReaderBookmark) {
+  const root = el.querySelector<HTMLElement>("article,.studyText");
+  const range = root && mark.offset != null && mark.excerpt ? locate(root, mark.offset, mark.excerpt) : undefined;
+  const rect = range?.getClientRects()[0];
+  const box = el.getBoundingClientRect();
+  // Reflowable text follows its character offset. A zoomed PDF retains its exact viewport.
+  if (rect && (mark.inset == null || root?.matches("article"))) {
+    const inset = Math.min(mark.inset ?? 32, box.height / 3);
+    el.scrollTop += rect.top - box.top - inset;
+    if (el.scrollWidth > el.clientWidth) el.scrollLeft += rect.left - box.left - 18;
+  } else {
+    el.scrollTop = mark.y * el.scrollHeight;
+    el.scrollLeft = mark.x * el.scrollWidth;
+  }
   if (range && typeof Highlight !== "undefined" && CSS.highlights) {
     CSS.highlights.set("study-bookmark", new Highlight(range));
   }
+  el.classList.add("bm-arrived");
   return () => {
-    row.classList.remove("bm-arrived");
+    el.classList.remove("bm-arrived");
     CSS.highlights?.delete("study-bookmark");
   };
 }

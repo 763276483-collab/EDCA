@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, RefObject } from "react";
 import { createPortal } from "react-dom";
 import {
+  ArrowUpRight,
+  BookmarkPlus,
   Highlighter,
   MessageSquarePlus,
   PenLine,
@@ -8,8 +10,10 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { Book, Mark, uid } from "./data";
+import { Book, Mark, uid, type MarkImageChange } from "./data";
 import "./marks.css";
+import { MarkImages } from "./MarkImages";
+import { summaryPreview } from "./answerSummary";
 
 type Box = { left: number; top: number; width: number; height: number };
 type Spot = { mark: Mark; boxes: Box[] };
@@ -17,9 +21,11 @@ type Popup = { kind: "list" } | { kind: "pick" | "edit"; mark: Mark; box: Box };
 type Props = {
   book: Book;
   quote: (mark: Mark) => void;
-  answers: { id: string; q: string; a: string; anchor?: Mark }[];
+  bookmark: (mark: Mark) => void;
+  answers: { id: string; q: string; a: string; anchor?: Mark; summary?: string; summaryTurn?: string }[];
+  onAnswer: (id: string, automatic: boolean) => void;
   reader: RefObject<HTMLDivElement>;
-  persist: (marks: Mark[]) => Promise<void> | undefined;
+  persist: (marks: Mark[], images?: MarkImageChange) => Promise<void> | undefined;
   jump: (page: number) => void;
 };
 const colors = ["gold", "mint", "pink"] as const;
@@ -103,15 +109,15 @@ function locate(el: HTMLElement, root: HTMLElement, marks: Mark[]): Spot[] {
     return { mark, boxes };
   });
 }
-export function Marks({ book, reader, persist, jump, quote, answers }: Props) {
+export function Marks({ book, reader, persist, jump, quote, answers, bookmark, onAnswer }: Props) {
   const marks = [...(book.marks || [])];
   const same = (a: Mark, b: Mark) =>
     a.page === b.page && a.start === b.start && a.text === b.text;
   const replies = (m: Mark) =>
-    answers.filter((n) => n.a && n.anchor && same(n.anchor, m));
+    answers.filter((n) => n.a && n.anchor && same(n.anchor, m)).reverse();
   for (const n of answers)
     if (n.a && n.anchor && !marks.some((m) => same(m, n.anchor!)))
-      marks.push({ ...n.anchor, color: "mint", body: "", label: undefined });
+      marks.push({ ...n.anchor, color: "mint", body: "", label: undefined, imageIds: undefined });
   const [filter, filterBy] = useState("");
   const [pageName, namePage] = useState("");
   const stored = book.marks || [];
@@ -324,7 +330,7 @@ export function Marks({ book, reader, persist, jump, quote, answers }: Props) {
       el.removeEventListener("mousemove", move);
     };
   }, [spots, book.page, book.marks]);
-  function save(m: Mark, remove = false) {
+  function save(m: Mark, remove = false, images?: MarkImageChange) {
     const list = remove
       ? stored.filter((v) => v.id !== m.id)
       : stored.some((v) => v.id === m.id)
@@ -332,18 +338,23 @@ export function Marks({ book, reader, persist, jump, quote, answers }: Props) {
         : [...stored, m];
     const seq = ++revision.current;
     status("保存中…");
-    persist(list)
+    persist(list, remove && m.imageIds?.length ? { remove: m.imageIds } : images)
       ?.then(() => {
         if (seq === revision.current) status("已保存到本机");
       })
       .catch(() => {
+        if (images) {
+          const previous = stored.find(v => v.id === m.id)?.imageIds;
+          set(current => current?.kind === "edit" && current.mark.id === m.id
+            ? { ...current, mark: { ...current.mark, imageIds: previous } } : current);
+        }
         if (seq === revision.current) status("保存失败");
       });
   }
-  function edit(m: Mark) {
+  function edit(m: Mark, images?: MarkImageChange) {
     if (!popup || popup.kind === "list") return;
     set({ ...popup, kind: "edit", mark: m });
-    save(m);
+    save(m, false, images);
   }
   function markPicked(write: boolean) {
     if (popup?.kind !== "pick") return;
@@ -372,26 +383,38 @@ export function Marks({ book, reader, persist, jump, quote, answers }: Props) {
         top = base.top + box.top - el!.scrollTop;
       const right = left + box.width,
         below = top + box.height;
+      const viewport = window.visualViewport;
+      const offset = viewport?.offsetTop || 0;
+      const bottom = offset + (viewport?.height || window.innerHeight);
+      const edge = popup!.kind === "edit" && base.right >= w + 16
+        ? Math.min(base.right, window.innerWidth) : window.innerWidth;
+      let room = bottom - offset;
       let x = left,
         y = below + 9;
       if (popup!.kind === "list") {
         x = base.right - w - 12;
         y = base.bottom - h - 8;
-      } else if (popup!.kind === "edit" && right + w + 18 < window.innerWidth) {
+      } else if (popup!.kind === "edit" && right + w + 20 <= edge) {
         x = right + 12;
         y = top - 16;
       } else if (popup!.kind === "edit" && left - w > 14) {
         x = left - w - 12;
         y = top - 16;
-      } else if (y + h > window.innerHeight - 10) y = top - h - 9;
-      card!.style.left = clamp(x, 8, window.innerWidth - w - 8) + "px";
-      const viewport = window.visualViewport;
-      const offset = viewport?.offsetTop || 0;
+      } else if (popup!.kind === "edit") {
+        // With a wide selection there may be no room beside the passage.
+        // Fit above or below the line instead of covering it or the chat.
+        const upper = top - offset - 18, lower = bottom - y - 9;
+        const above = lower < card!.scrollHeight && upper > lower;
+        room = Math.max(260, above ? upper : lower);
+        if (above) y = top - Math.min(h, room) - 9;
+      } else if (y + h > bottom - 10) y = top - h - 9;
+      card!.style.setProperty("--mark-room", room + "px");
+      card!.style.left = clamp(x, 8, edge - w - 8) + "px";
       card!.style.top =
         clamp(
           y,
           offset + 8,
-          offset + (viewport?.height || window.innerHeight) - h - 8,
+          bottom - h - 8,
         ) + "px";
     }
     function dismiss(e: PointerEvent) {
@@ -399,6 +422,7 @@ export function Marks({ book, reader, persist, jump, quote, answers }: Props) {
       if (!card!.contains(node) && !trigger.current?.contains(node)) show(null);
     }
     function key(e: KeyboardEvent) {
+      if (card!.querySelector("dialog[open]")) return;
       if (e.key === "Escape" && !e.isComposing) {
         window.getSelection()?.removeAllRanges();
         show(null);
@@ -410,6 +434,7 @@ export function Marks({ book, reader, persist, jump, quote, answers }: Props) {
     place();
     const size = new ResizeObserver(place);
     size.observe(card);
+    size.observe(el);
     document.addEventListener("pointerdown", dismiss, true);
     document.addEventListener("keydown", key);
     window.visualViewport?.addEventListener("resize", place);
@@ -428,6 +453,12 @@ export function Marks({ book, reader, persist, jump, quote, answers }: Props) {
   }, [popup]);
   const el = reader.current;
   const active = popup?.kind === "edit" ? popup.mark : null;
+  const linked = active ? replies(active) : [];
+  // Reposition once when opening a passage. Typing and late summaries must not
+  // take the reader away from an older reply they have selected.
+  useEffect(() => {
+    if (linked.length) onAnswer(linked[0].id, true);
+  }, [active?.id]);
   return (
     <>
       <button
@@ -453,7 +484,7 @@ export function Marks({ book, reader, persist, jump, quote, answers }: Props) {
                     "ink " +
                     s.mark.color +
                     (replies(s.mark).length ? " hasAnswer" : "") +
-                    (marks.find((m) => m.id === s.mark.id)?.body
+                    (marks.some((m) => m.id === s.mark.id && (m.body || m.imageIds?.length))
                       ? " written"
                       : "")
                   }
@@ -488,6 +519,12 @@ export function Marks({ book, reader, persist, jump, quote, answers }: Props) {
                   <PenLine size={15} />
                   写批注
                 </button>
+                <button onClick={() => {
+                  show(null);
+                  bookmark(popup.mark);
+                }}>
+                  <BookmarkPlus size={15} />书签
+                </button>
                 <button onClick={() => ask(popup.mark)}>
                   <MessageSquarePlus size={15} />问 AI
                 </button>
@@ -512,13 +549,19 @@ export function Marks({ book, reader, persist, jump, quote, answers }: Props) {
                   </button>
                 </div>
                 <blockquote className={active.color}>{active.text}</blockquote>
-                {replies(active).length > 0 && (
-                  <div className="markAnswers">
-                    {replies(active).map((n) => (
-                      <div key={n.id}>
-                        <b>{n.q}</b>
-                        <p>{n.a}</p>
-                      </div>
+                {linked.length > 0 && (
+                  <div className="markAnswers" key={active.id}>
+                    {linked.map((n) => (
+                      <section key={n.id}>
+                        <b>{summaryPreview(n.q)}</b>
+                        <p>{summaryPreview(n.a, n.summary)}</p>
+                        <footer>
+                          <span>{n.summaryTurn ? "正在精简…" : n.summary ? "AI 摘要" : "回答摘录"}</span>
+                          <button onClick={() => { show(null); onAnswer(n.id, false); }}>
+                            查看原回答 <ArrowUpRight size={14}/>
+                          </button>
+                        </footer>
+                      </section>
                     ))}
                   </div>
                 )}
@@ -532,12 +575,20 @@ export function Marks({ book, reader, persist, jump, quote, answers }: Props) {
                 />
                 <textarea
                   key={active.id}
-                  autoFocus={!active.body && !replies(active).length}
+                  autoFocus={!active.body && !active.imageIds?.length && !linked.length}
                   aria-label="批注内容"
-                  placeholder="写下你的理解、疑问或提醒…"
+                  placeholder="写下想法，或粘贴图片…"
                   value={active.body}
                   onChange={(e) => edit({ ...active, body: e.target.value })}
                 />
+                <MarkImages book={book.id} key={"images-" + active.id} ids={active.imageIds || []}
+                  change={images => {
+                    const imageIds = [
+                      ...(active.imageIds || []).filter(id => !images.remove?.includes(id)),
+                      ...(images.add || []).map(row => row.id),
+                    ];
+                    edit({ ...active, imageIds }, images);
+                  }}/>
                 <div className="markHead">
                   {confirm ? (
                     <>
@@ -662,11 +713,12 @@ export function Marks({ book, reader, persist, jump, quote, answers }: Props) {
                       </small>
                       {m.label && <b>{m.label} · </b>}
                       {m.body.slice(0, 88) ||
-                        (!m.text ? "整页" : replies(m).length ? "" : "仅标注")}
+                        (!m.text ? "整页" : replies(m).length || m.imageIds?.length ? "" : "仅标注")}
+                      {!!m.imageIds?.length && <span> {m.imageIds.length} 张图片</span>}
                       {replies(m).length > 0 && (
                         <span>
                           {" "}
-                          AI · {replies(m)[0].q.slice(0, 55)} (
+                          AI · {summaryPreview(replies(m)[0].q).slice(0, 55)} (
                           {replies(m).length})
                         </span>
                       )}

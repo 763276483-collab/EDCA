@@ -2,31 +2,23 @@ import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, us
 import type { RefObject } from "react";
 import { Bookmark, BookmarkPlus, Check, List, PencilLine, Trash2, X } from "lucide-react";
 import { uid } from "./data";
-import { jumpToBookmark, readingPosition, type StudyBookmark } from "./bookmarkPosition";
+import { jumpToBookmark, readingPosition, type ReaderBookmark, type Passage } from "./bookmarkPosition";
 import "./bookmarks.css";
 
-export type BookmarkHandle = { mark: (turn: string) => void };
+export type BookmarkHandle = { ready: () => void; markSelection: (passage: Passage) => void };
 type Props = {
-  history: RefObject<HTMLDivElement>;
-  turns: { id: string; q: string }[];
-  bookmarks?: StudyBookmark[];
-  save: (marks: StudyBookmark[]) => Promise<void> | undefined;
+  reader: RefObject<HTMLDivElement>;
+  page: number;
+  marks?: ReaderBookmark[];
+  onPage: (page: number) => void;
+  onJump?: () => void;
+  save: (marks: ReaderBookmark[]) => Promise<void> | undefined;
 };
 
-export function TurnBookmark({ bar, id, saved }: {
-  bar: RefObject<BookmarkHandle>; id: string; saved: boolean;
-}) {
-  const label = saved ? "编辑这条问答的书签" : "为这条问答添加书签";
-  return <button type="button" className="bm-turn" title={label} aria-label={label}
-    aria-pressed={saved} onClick={() => bar.current?.mark(id)}>
-    <Bookmark size={17} fill={saved ? "currentColor" : "none"} />
-  </button>;
-}
-
 export const BookmarkBar = forwardRef<BookmarkHandle, Props>(function BookmarkBar(
-  { history, turns, bookmarks = [], save }, ref,
+  { reader, page, marks: stored = [], onPage, onJump, save }, ref,
 ) {
-  const [draft, edit] = useState<StudyBookmark>();
+  const [draft, edit] = useState<ReaderBookmark>();
   const [confirm, setConfirm] = useState(false);
   const [active, setActive] = useState("");
   const [busy, setBusy] = useState(false);
@@ -36,12 +28,19 @@ export const BookmarkBar = forwardRef<BookmarkHandle, Props>(function BookmarkBa
   const strip = useRef<HTMLDivElement>(null);
   const pressed = useRef<ReturnType<typeof readingPosition>>();
   const cleanup = useRef<() => void>();
-  const order = new Map(turns.map((n, i) => [n.id, i]));
-  const marks = bookmarks.filter(m => order.has(m.turn)).sort((a, b) =>
-    order.get(a.turn)! - order.get(b.turn)! || (a.offset ?? -1) - (b.offset ?? -1));
+  const pending = useRef<ReaderBookmark>();
+  const [readyPage, setReadyPage] = useState<number>();
+  const marks = [...stored].sort((a, b) => a.page - b.page || a.y - b.y || (a.offset ?? 0) - (b.offset ?? 0));
   const existing = draft && marks.some(m => m.id === draft.id);
 
-  useEffect(() => () => cleanup.current?.(), []);
+  useLayoutEffect(() => {
+    setReadyPage(undefined);
+    if (pending.current?.page !== page) pending.current = undefined;
+    return () => cleanup.current?.();
+  }, [page]);
+  useEffect(() => {
+    if (active && !marks.some(m => m.id === active && m.page === page)) setActive("");
+  }, [active, stored, page]);
   useLayoutEffect(() => {
     if (draft) input.current?.select();
   }, [draft?.id]);
@@ -52,38 +51,54 @@ export const BookmarkBar = forwardRef<BookmarkHandle, Props>(function BookmarkBa
     const viewport = box.getBoundingClientRect(), item = chip.getBoundingClientRect();
     if (item.right > viewport.right) box.scrollLeft += item.right - viewport.right;
     else if (item.left < viewport.left) box.scrollLeft -= viewport.left - item.left;
-  }, [active, bookmarks]);
+  }, [active, stored]);
 
-  function open(item?: StudyBookmark) {
+  function open(item?: ReaderBookmark) {
     edit(item);
     setConfirm(false);
     fail("");
+    window.getSelection()?.removeAllRanges();
     if (!dialog.current?.open) dialog.current?.showModal();
   }
-  function mark(turn?: string, captured?: ReturnType<typeof readingPosition>) {
-    const pos = turn ? { turn, offset: undefined, excerpt: undefined }
-      : captured || (history.current && readingPosition(history.current));
-    if (!pos) return;
-    const same = marks.find(m => m.turn === pos.turn && m.offset === pos.offset);
-    const source = pos.excerpt || turns.find(t => t.id === pos.turn)?.q || "学习书签";
-    const label = Array.from(source.trim().replace(/\s+/g, " ")).slice(0, 18).join("");
+  function add(pos?: ReturnType<typeof readingPosition>) {
+    if (!pos || pos.page !== page) return;
+    const same = marks.find(m => m.page === page && (pos.offset == null
+      ? m.offset == null && Math.abs(m.y - pos.y) < .001 && Math.abs(m.x - pos.x) < .001
+      : m.offset === pos.offset && (m.inset == null || pos.inset == null || Math.abs(m.y - pos.y) < .001)));
+    const label = Array.from(pos.excerpt?.trim().replace(/\s+/g, " ") || "第 " + page + " 页").slice(0, 18).join("");
     open(same || { ...pos, id: uid(), label });
   }
-  useImperativeHandle(ref, () => ({ mark }));
-
-  function jump(m: StudyBookmark) {
-    dialog.current?.close();
-    if (!history.current) return;
+  function reveal(m: ReaderBookmark) {
+    if (!reader.current) return;
+    pending.current = undefined;
     cleanup.current?.();
-    const reset = jumpToBookmark(history.current, m);
-    if (!reset) return;
+    const reset = jumpToBookmark(reader.current, m);
     setActive(m.id);
     const timer = window.setTimeout(reset, 1800);
     cleanup.current = () => { window.clearTimeout(timer); reset(); };
   }
+  function jump(m: ReaderBookmark) {
+    dialog.current?.close();
+    onJump?.();
+    if (m.page === page && readyPage === page) reveal(m);
+    else {
+      // A PDF needs its canvas and text layer before we can restore a location.
+      pending.current = m;
+      if (m.page !== page) onPage(m.page);
+    }
+  }
+  useImperativeHandle(ref, () => ({
+    ready() {
+      setReadyPage(page);
+      if (pending.current?.page === page) reveal(pending.current);
+    },
+    markSelection(selection) {
+      if (reader.current && selection.page === page) add(readingPosition(reader.current, page, selection));
+    },
+  }));
   async function commit(remove = false) {
     if (!draft || busy || (!remove && !draft.label.trim())) return;
-    const next = bookmarks.filter(m => m.id !== draft.id);
+    const next = stored.filter(m => m.id !== draft.id);
     if (!remove) next.push({ ...draft, label: draft.label.trim() });
     setBusy(true);
     fail("");
@@ -97,8 +112,7 @@ export const BookmarkBar = forwardRef<BookmarkHandle, Props>(function BookmarkBa
       setBusy(false);
     }
   }
-  if (!turns.length) return null;
-  return <div className="bm-bar" role="group" aria-label="本对话书签">
+  return <div className="bm-bar" role="group" aria-label="当前资料书签">
     {!!marks.length && <button type="button" className="bm-library" title="管理书签"
       aria-label={"管理书签，共 " + marks.length + " 个"} onClick={() => open()}>
       <List size={16} />{marks.length}
@@ -106,38 +120,38 @@ export const BookmarkBar = forwardRef<BookmarkHandle, Props>(function BookmarkBa
     <div className="bm-strip" ref={strip} onWheel={e => {
       if (e.deltaY && !e.deltaX && !e.ctrlKey) e.currentTarget.scrollLeft += e.deltaY;
     }}>
-      {!marks.length && <span>标记问答或读到的位置</span>}
+      {!marks.length && <span>在原文中标记读到的位置</span>}
       {marks.map((m, i) => <button type="button" className="bm-chip" key={m.id}
         aria-current={active === m.id ? "location" : undefined} onClick={() => jump(m)}
-        title={m.label} aria-label={"跳到书签 " + (i + 1) + " · " + m.label}>
+        title={"第 " + m.page + " 页 · " + m.label} aria-label={"跳到书签 " + (i + 1) + " · " + m.label}>
         <Bookmark size={13} fill="currentColor" /><span>{m.label}</span>
       </button>)}
     </div>
-    <button type="button" className="bm-add" aria-label="在当前位置添加书签"
-      title="在当前位置添加书签，也可先选中回答文字"
+    <button type="button" className="bm-add" aria-label="在当前资料中添加书签"
+      disabled={readyPage !== page} title="标记当前阅读位置，也可以先选中原文"
       onPointerDown={() => {
-        // Touch browsers can clear a text selection before dispatching click.
-        pressed.current = history.current ? readingPosition(history.current) : undefined;
+        // Touch browsers can clear the selection before dispatching click.
+        pressed.current = reader.current ? readingPosition(reader.current, page) : undefined;
       }}
       onPointerCancel={() => { pressed.current = undefined; }}
       onMouseDown={e => e.preventDefault()}
       onClick={e => {
-        mark(undefined, e.detail ? pressed.current : undefined);
+        if (reader.current) add((e.detail && pressed.current) || readingPosition(reader.current, page));
         pressed.current = undefined;
       }}>
-      <BookmarkPlus size={17} />{marks.length ? <span>标记</span> : "加书签"}
+      <BookmarkPlus size={16} />{marks.length ? <span>加书签</span> : "加书签"}
     </button>
     <dialog ref={dialog} className="bm-dialog" aria-label={draft ? "编辑学习书签" : "管理书签"}
       onCancel={e => { if (busy) e.preventDefault(); }}
       onClose={() => { edit(undefined); setConfirm(false); fail(""); }}>
       <div className="bm-head">
-        <Bookmark size={18} /><strong>{draft ? existing ? "编辑书签" : "添加书签" : "本对话书签"}</strong>
+        <Bookmark size={18} /><strong>{draft ? existing ? "编辑书签" : "添加书签" : "本资料书签"}</strong>
         <button type="button" disabled={busy} onClick={() => dialog.current?.close()} aria-label="关闭书签窗口"><X size={18} /></button>
       </div>
       {draft ? <form onSubmit={e => { e.preventDefault(); void commit(); }}>
         <label>书签名称<input ref={input} aria-label="书签名称" value={draft.label} maxLength={48}
           onChange={e => { edit({ ...draft, label: e.target.value }); setConfirm(false); }} /></label>
-        <p>{draft.excerpt || turns.find(n => n.id === draft.turn)?.q}</p>
+        <p>{"第 " + draft.page + " 页" + (draft.excerpt ? " · " + draft.excerpt : " · 当前阅读位置")}</p>
         {error && <span role="alert">{error}</span>}
         <div className="bm-actions">
           {existing && <button type="button" className="bm-remove" disabled={busy}
@@ -149,9 +163,9 @@ export const BookmarkBar = forwardRef<BookmarkHandle, Props>(function BookmarkBa
           </button>
         </div>
       </form> : <div className="bm-entries">
-        {marks.map((m, i) => <div key={m.id}>
+        {marks.map(m => <div key={m.id}>
           <button type="button" onClick={() => jump(m)}>
-            <span>{i + 1}</span><span>{m.label}</span>
+            <span>第 {m.page} 页</span><span>{m.label}</span>
           </button>
           <button type="button" aria-label={"编辑书签 · " + m.label} onClick={() => open(m)}>
             <PencilLine size={16} />

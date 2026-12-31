@@ -1,0 +1,144 @@
+.studyMark.edit {
+  width: min(350px, calc(100vw - 18px));
+  max-height: min(var(--mark-room, 86dvh), 86dvh, calc(var(--visible-height,100dvh) - 18px));
+  box-sizing: border-box;
+  overscroll-behavior: contain;
+}
+.studyMark.edit textarea {
+  display: block;
+  box-sizing: border-box;
+  min-height: 80px;
+  margin-bottom: 0;
+}
+.studyMark .mark-images {
+  margin: 0 0 6px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.studyMark .mark-images input[hidden] { display: none; }
+.studyMark .mark-thumbs {
+  display: grid;
+  grid-template-columns: repeat(2,minmax(0,1fr));
+  gap: 8px;
+  padding-top: 8px;
+  max-height: 26dvh;
+  overflow-y: auto;
+}
+.studyMark .mark-thumbs > div { position: relative; }
+.studyMark .mark-thumbs > div:only-child { grid-column: 1/-1; }
+.studyMark button.mark-thumb {
+  padding: 0;
+  overflow: hidden;
+  width: 100%;
+  height: clamp(72px, 12dvh, 112px);
+  border: 1px solid var(--border-hairline);
+  justify-content: center;
+  background: var(--bg-app);
+  cursor: zoom-in;
+}
+.studyMark .mark-thumb:hover { border-color: var(--accent); }
+.studyMark .mark-thumb img { width: 100%; height: 100%; object-fit: contain; }
+.studyMark button.mark-image-remove {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  padding: 5px;
+  min-height: 0;
+  border-radius: 50%;
+  background: #172c43c9;
+  color: white;
+}
+.studyMark .mark-image-remove:hover { background: #b33343; }
+.studyMark .mark-image-tools {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  justify-content: space-between;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  padding-block: 3px;
+}
+.studyMark .mark-image-tools button:not(.remove) { color: var(--accent); }
+.studyMark .mark-image-tools span { padding-inline: 5px; }
+.studyMark .mark-images .mark-viewer {
+  box-sizing: border-box;
+  margin: auto;
+  padding: 0;
+  width: min(94vw,1160px);
+  max-width: 96vw;
+  max-height: 94dvh;
+  color: var(--ink-primary);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  border-radius: 16px;
+  overflow: hidden;
+}
+.studyMark .mark-viewer::backdrop { background: #07192dc7; }
+.studyMark .mark-viewer header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px 6px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.studyMark .mark-viewer header span { flex: 1; font-size: 13px; }
+.studyMark .mark-viewer header button { padding: 8px; }
+.mark-view-body {
+  display: flex;
+  overflow: auto;
+  overscroll-behavior: contain;
+  max-height: calc(92dvh - 56px);
+  cursor: zoom-in;
+  background: var(--bg-app);
+}
+.mark-view-body img {
+  display: block;
+  width: 100%;
+  max-height: calc(92dvh - 56px);
+  object-fit: contain;
+  margin: auto;
+}
+.mark-view-body.large { cursor: zoom-out; }
+.mark-view-body.large img { width: auto; min-width: 135%; max-width: none; max-height: none; }
+.studyMark.edit .markAnswers {
+  display: grid;
+  gap: 7px;
+  max-height: min(30dvh, 250px);
+  margin-bottom: 6px;
+}
+.studyMark .markAnswers section {
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-elevated));
+  border-radius: 10px;
+  padding: 10px 11px 5px;
+  min-width: 0;
+  font-size: 13px;
+}
+.studyMark .markAnswers b {
+  font-weight: 600;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.studyMark .markAnswers section p { margin: 5px 0 2px; line-height: 1.62; }
+.studyMark .markAnswers footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+.studyMark .markAnswers button {
+  padding: 4px;
+  font-size: 12px;
+  color: var(--accent);
+}
+@media (pointer: coarse) {
+  .studyMark button.mark-image-remove { padding: 8px; }
+}
+@media (max-width: 360px) {
+  .studyMark.edit { padding: 9px; }
+  .studyMark.edit .markHead { gap: 2px; }
+  .studyMark.edit .markHead button { padding-inline: 5px; }
+  .studyMark .mark-viewer header { gap: 1px; padding-inline: 7px; }
+}

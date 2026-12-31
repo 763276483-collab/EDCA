@@ -19,7 +19,10 @@ When you switch daily between **Antigravity, Codex, Claude Code, Gemini CLI, Dee
 ## On the main branch
 
 - **Workflows (工作流)**. Drag steps on the canvas, connect one output to several steps, or reorder steps in the list. Connections determine which steps run next. Choose an AI to draft a workflow from your description, then review and edit it before running. An AI step sends its input to the selected service.
-- **Study bookmarks (工具库 → 学习工作台)**. Bookmark a question, mark your reading position, or select a passage in an answer. Click a bookmark above the conversation to return to it. The list button opens all bookmarks for renaming or deletion. Bookmarks stay with the conversation on this device.
+- **Study bookmarks (工具库 → 学习工作台)**. Mark a reading position or select a passage in an uploaded document. Bookmarks above the reader return to the original page or passage. Select text in an AI answer to ask a follow-up about that passage.
+- **Reference libraries**. Each conversation has its own local libraries. Import papers or data, choose the libraries to search and inspect retrieved passages alongside the answer. Relevant excerpts are included in requests to the selected AI.
+- **Linked annotations**. Click a highlighted passage to jump to its latest answer or choose an earlier reply in the annotation. Paste an image with Ctrl+V or use **添加图片**. Personal notes and attached images stay on this device.
+- **Answer summaries**. After a question about selected text, EDCA sends the question and answer text to the same model once more for a short annotation. Turn this off in **学习设置** to use local excerpts. The annotation omits diagram code, and the conversation retains the full answer.
 - **Light theme**. The memory map, workflow editor, study window and other panels use a coordinated light palette.
 
 ## Quick Start

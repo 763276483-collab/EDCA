@@ -1,0 +1,42 @@
+
+[data-answer-id], [data-answer-id] :where(p,span,strong,em,li,h1,h2,h3,h4,code,pre,td) {
+  user-select: text; -webkit-user-select: text;
+}
+button.answer-follow {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  position: fixed; z-index: 1080; min-height: 38px; max-width: 124px; padding: 8px 12px;
+  border: 1px solid var(--border-accent); border-radius: 11px;
+  background: var(--accent); color: var(--accent-ink);
+  font: 600 13px/1.35 var(--font-sans,sans-serif);
+  cursor: pointer; box-shadow: 0 5px 18px #03162b33;
+  touch-action: manipulation; user-select: none; -webkit-user-select: none;
+}
+button.answer-follow:hover { filter: brightness(1.08); }
+.answer-quote {
+  display: flex; flex: none; align-items: flex-start; gap: 4px; box-sizing: border-box;
+  min-width: 0; max-width: 100%; width: 100%; padding: 3px 5px 3px 10px;
+  border-radius: 8px; background: var(--bg-selected); border-inline-start: 3px solid var(--accent);
+  font-size: 13px; color: var(--ink-primary);
+}
+.answer-quote details { min-width: 0; flex: 1; margin: 0; }
+.answer-quote details summary {
+  display: flex; gap: 6px; align-items: center; min-height: 32px; cursor: pointer;
+  color: var(--ink-primary); list-style: none; white-space: nowrap;
+}
+.answer-quote summary::-webkit-details-marker { display: none; }
+.answer-quote summary :is(svg,b) { color: var(--accent); flex: none; font-size: 12px; }
+.answer-quote summary span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.answer-quote details[open] summary span { visibility: hidden; }
+.answer-quote details > div {
+  max-height: min(140px,22dvh); overflow: auto; padding-bottom: 5px;
+  user-select: text; -webkit-user-select: text; white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.answer-quote details small { display: block; color: var(--ink-secondary); margin-bottom: 5px; }
+.answer-quote button[aria-label] {
+  min-height: 32px; min-width: 32px; flex: none; padding: 4px; color: var(--accent);
+  border: none; background: transparent;
+}
+@media (pointer: coarse) {
+  button.answer-follow, .answer-quote button[aria-label] { min-height: 41px; }
+  .answer-quote summary { min-height: 39px; }
+}

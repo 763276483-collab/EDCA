@@ -1,6 +1,6 @@
 import { useColumns, Waiting } from "../study/Layout";
 import type { Mark } from "../study/data";
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useLayoutEffect, useState, useRef } from "react";
 import {
   ArrowLeft,
   ArrowUp,
@@ -19,12 +19,16 @@ import {
   X,
 } from "lucide-react";
 import { edcaApi, GroupModelOption } from "../api/edcaClient";
-import { Book, Note, Tool, uid } from "../study/data";
+import { Book, Note, Tool, uid, readReference } from "../study/data";
+import { ReferenceShelf, ReferenceSources } from "../study/ReferenceShelf";
+import { searchReferences, type ReferenceHit } from "../study/references";
 import { Answer, engine, Paper, Wave } from "../study/Media";
 import { excerpts } from "../study/excerpts";
 import { Marks } from "../study/Marks";
+import { revealAnswer } from "../study/summaryTurn";
 import { useStudy } from "../study/useStudy";
-import { BookmarkBar, TurnBookmark, type BookmarkHandle } from "../study/BookmarkBar";
+import { BookmarkBar, type BookmarkHandle } from "../study/BookmarkBar";
+import { AnswerSelection, AnswerQuote, type AnswerExcerpt } from "../study/AnswerSelection";
 import "../study/style.css";
 const actions: Tool[] = [
   { name: "解释", prompt: "用具体例子解释这段内容。" },
@@ -53,6 +57,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
     select,
     drop,
     changeThread,
+    changeReferences,
     updateBook,
     remember,
     attach,
@@ -63,6 +68,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
     JSON.parse(localStorage.studyTools || "[]"),
   );
   const [sync, Y] = useState(localStorage.studySync === "yes");
+  const [summaries, setSummaries] = useState(localStorage.studySummaries !== "off");
   const [query, L] = useState(""),
     [q, Q] = useState(""),
     [quote, S] = useState(""),
@@ -76,7 +82,9 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
   const [lookup, setLookup] = useState(false),
     [searching, setSearching] = useState(false);
   const search = useRef<AbortController | null>(null);
+  const hasReferences = t?.libraries?.some(l => l.enabled && l.files.length);
   const [naming, rename] = useState("");
+  const [answerExcerpt, citeAnswer] = useState<AnswerExcerpt>();
   const paste = useRef<HTMLDialogElement>(null),
     studySettings = useRef<HTMLDialogElement>(null);
   const reader = useRef<HTMLDivElement>(null),
@@ -88,6 +96,10 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
   const b = books.find((x) => x.id === t?.active);
   const bookmarkBar = useRef<BookmarkHandle>(null);
   const columns = useColumns(!!b);
+  const [answerTarget, jumpToAnswer] = useState<{ id: string }>();
+  useLayoutEffect(() => {
+    if (answerTarget) revealAnswer(chat.current, answerTarget.id);
+  }, [answerTarget]);
   const anchor = useRef<Mark | undefined>(undefined);
   const prev = t?.notes.find((n) => n.id === parent);
   const agent =
@@ -122,6 +134,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
     };
   }, [agent]);
   function clear() {
+    citeAnswer(undefined);
     S("");
     P("");
     Q("");
@@ -133,6 +146,8 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
     input.current?.focus();
     return () => search.current?.abort();
   }, [t?.id]);
+  useEffect(() => () => search.current?.abort(),
+    [t?.id, t?.libraries, b?.id, b?.page, quote, answerExcerpt, agent, model]);
   useEffect(() => {
     if (chat.current) chat.current.scrollTop = chat.current.scrollHeight;
   }, [t?.id, t?.notes.length]);
@@ -141,6 +156,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
     if (reader.current && b) {
       reader.current.scrollTop = b.top;
       loaded.current = true;
+      bookmarkBar.current?.ready();
     }
   }
   useEffect(() => {
@@ -151,6 +167,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
   }, [b?.id, b?.page]);
   function open(x: Book, page = x.page, top = x.top) {
     if (!t) return;
+    citeAnswer(undefined);
     if (x.id !== b?.id || page !== b.page) {
       loaded.current = false;
       pageText.current = "";
@@ -229,20 +246,28 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
       fail("资料尚未加载完成");
       return;
     }
-    const cited = prev && !quote ? prev : undefined;
-    const multi = cited ? !!cited.excerpts : !!b && lookup && !quote;
-    let excerpt = cited
+    const cited = prev && !quote && !answerExcerpt ? prev : undefined;
+    const multi = cited ? !!cited.excerpts : !!b && lookup && !quote && !answerExcerpt;
+    let excerpt = answerExcerpt ? "" : cited
       ? cited.quote
       : quote || pageText.current.slice(0, 4000);
-    if (multi && !cited) {
+    let references: ReferenceHit[] | undefined;
+    if ((multi && !cited) || hasReferences) {
       const controller = new AbortController();
       search.current = controller;
       setSearching(true);
       try {
-        excerpt = await excerpts(docs, q, controller.signal);
+        if (multi && !cited) excerpt = await excerpts(docs, q, controller.signal);
+        if (hasReferences && !controller.signal.aborted) {
+          const current = answerExcerpt?.text || quote || pageText.current.slice(0, 4000);
+          if (multi && current && !cited)
+            excerpt = ("当前资料《" + b!.name.slice(0, 90) + "》\n" + current.slice(0, 1800) + "\n\n" + excerpt).slice(0, 4000);
+          references = await searchReferences(t.libraries!, q, cited?.quote || current,
+            id => readReference(t.id, id), controller.signal);
+        }
         if (controller.signal.aborted) return;
       } catch (e) {
-        warn(e);
+        if (!controller.signal.aborted) warn(e);
         return;
       } finally {
         setSearching(false);
@@ -251,9 +276,11 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
     }
     const n: Note = {
       id: uid(),
-      source: multi ? undefined : cited ? cited.source : b?.id,
+      references,
+      answerExcerpt,
+      source: multi || answerExcerpt ? undefined : cited ? cited.source : b?.id,
       excerpts: multi,
-      title: multi ? "对话资料摘录" : cited ? cited.title : b?.name,
+      title: answerExcerpt ? "回答选段" : multi ? "对话资料摘录" : cited ? cited.title : b?.name,
       page: cited?.page || b?.page || 1,
       top: cited?.top ?? reader.current?.scrollTop ?? 0,
       quote: excerpt,
@@ -341,7 +368,12 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
   }
   const compose = (
     <div className="compose">
-      {(quote || prev) && (
+      <AnswerQuote item={answerExcerpt} onClear={() => {
+        citeAnswer(undefined);
+        P("");
+        input.current?.focus({ preventScroll: true });
+      }}/>
+      {!answerExcerpt && (quote || prev) && (
         <button
           className="chosen citation"
           onClick={() => {
@@ -371,6 +403,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
           }
         }}
         placeholder={
+          answerExcerpt ? "针对这段回答继续提问…" :
           b ? "询问当前资料，或选中一段原文…" : "输入学习问题，或添加资料…"
         }
         rows={3}
@@ -386,6 +419,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
         </button>
         <select
           aria-label="Agent"
+          disabled={searching}
           value={agent}
           onChange={(e) => {
             localStorage.studyAgent = e.target.value;
@@ -405,6 +439,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
         </select>
         <select
           aria-label="模型"
+          disabled={searching}
           value={model}
           onChange={(e) =>
             void changeThread(t.id, { model: e.target.value, agent })
@@ -634,6 +669,15 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                 <X size={14} />
               </button>
             </div>
+            <BookmarkBar
+              key={b.id}
+              ref={bookmarkBar}
+              reader={reader}
+              page={b.page}
+              marks={b.readerBookmarks}
+              onPage={(page) => open(b, page, 0)}
+              save={(readerBookmarks) => updateBook(b.id, { readerBookmarks })}
+            />
             <div
               className="stRead"
               ref={reader}
@@ -682,11 +726,17 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                 key={b.id}
                 book={b}
                 reader={reader}
-                persist={(marks) => updateBook(b.id, { marks })}
+                bookmark={(mark) => bookmarkBar.current?.markSelection(mark)}
+                persist={(marks, images) => updateBook(b.id, { marks }, images)}
                 jump={(page) => open(b, page, 0)}
                 answers={t.notes.filter((n) => n.source === b.id)}
+                onAnswer={(id) => {
+                  columns.openChat();
+                  jumpToAnswer({ id });
+                }}
                 quote={(mark) => {
                   columns.openChat();
+                  citeAnswer(undefined);
                   anchor.current = mark;
                   S(mark.text.slice(0, 4000));
                   P("");
@@ -705,8 +755,6 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
           </section>
         )}
         <section className={"threadChat" + (empty ? " firstChat" : "")}>
-          <BookmarkBar key={t.id} ref={bookmarkBar} history={chat} turns={t.notes}
-            bookmarks={t.bookmarks} save={bookmarks => changeThread(t.id, { bookmarks })} />
           {empty ? (
             <div className="welcome">
               <BookOpen size={32} />
@@ -724,7 +772,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
               {t.notes.map((n) => {
                 const doc = docs.find((d) => d.id === n.source);
                 return (
-                  <div key={n.id} className="stNote" data-study-turn={n.id}>
+                  <div key={n.id} data-note-id={n.id} className="stNote">
                     {n.excerpts && (
                       <details>
                         <summary>本次使用的资料摘录</summary>
@@ -742,7 +790,8 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                         {clip(n.quote, 50)} ↗
                       </button>
                     )}
-                    {n.parent && (
+                    <AnswerQuote item={n.answerExcerpt}/>
+                    {n.parent && !n.answerExcerpt && (
                       <small>
                         追问 ·{" "}
                         {clip(
@@ -751,15 +800,12 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                         )}
                       </small>
                     )}
-                    <div className="bm-question">
-                      <h4>{n.q}</h4>
-                      <TurnBookmark bar={bookmarkBar} id={n.id}
-                        saved={!!t.bookmarks?.some(m => m.turn === n.id && m.offset == null)} />
-                    </div>
+                    <h4>{n.q}</h4>
                     <small>
                       {labels[n.agent || ""] || "学习助手"} {n.model || ""}
                     </small>
-                    <div data-study-answer><Answer text={n.a} /></div>
+                    {!!n.a && <div data-answer-id={n.id}><Answer text={n.a} /></div>}
+                    <ReferenceSources hits={n.references} load={id => readReference(t.id, id)} />
                     {n.turn && <Waiting started={n.started} />}
                     {n.error && (
                       <p className="stErr">
@@ -771,7 +817,9 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                               open(doc, n.page, n.top);
                             }
                             setLookup(!!n.excerpts);
-                            P(n.id);
+                            S("");
+                            citeAnswer(n.answerExcerpt);
+                            P(n.answerExcerpt?.id || n.id);
                             input.current?.focus();
                           }}
                         >
@@ -790,6 +838,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                         </button>
                         <button
                           onClick={() => {
+                            citeAnswer(undefined);
                             P(n.id);
                             S("");
                             input.current?.focus();
@@ -813,6 +862,14 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
               })}
             </div>
           )}
+          {!searching && <AnswerSelection key={t.id} history={chat} onPick={(id, text) => {
+            const note = t.notes.find(row => row.id === id);
+            if (!note?.a) return;
+            S("");
+            P(id);
+            citeAnswer({ id, text, question: note.q.slice(0, 200) });
+            input.current?.focus({ preventScroll: true });
+          }}/>}
           {b && (
             <div className="stRow wrap">
               {actions.concat(tools).map((a, i) => (
@@ -828,6 +885,11 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
               ))}
             </div>
           )}
+          <div className="ref-controls">
+          <ReferenceShelf key={t.id} libraries={t.libraries}
+            save={refs => changeReferences(t.id, refs)}
+            load={id => readReference(t.id, id)}
+            disabled={!!busy || searching || importing} />
           {b && !quote && !prev && (
             <label className="studySearch">
               <input
@@ -836,9 +898,10 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                 disabled={searching}
                 onChange={(e) => setLookup(e.target.checked)}
               />{" "}
-              从本对话的资料中查找相关段落
+              检索本对话的阅读资料
             </label>
           )}
+          </div>
           {compose}
           <small>
             {!canSend && !scanning ? (
@@ -849,7 +912,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
             ) : (
               <>
                 发送给所选 Agent ·{" "}
-                {prev
+                {answerExcerpt ? "所选回答片段和来源问题" : prev
                   ? "引用原问答"
                   : b
                     ? quote
@@ -860,7 +923,8 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                           ? "资料摘录（最多 4000 字）"
                           : "当前页前 4000 字"
                     : "当前问题"}
-                及最近三轮对话
+                {hasReferences ? "、勾选库的相关摘录" : ""}及最近三轮对话
+                {summaries && (quote || (!answerExcerpt && prev?.anchor)) && " · 回答后再调用一次模型生成批注"}
               </>
             )}
           </small>
@@ -893,6 +957,14 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
       </dialog>
       <dialog ref={studySettings}>
         <h2>学习设置</h2>
+        <p>
+          <label>
+            <input type="checkbox" checked={summaries} onChange={e => {
+              setSummaries(e.target.checked);
+              localStorage.studySummaries = e.target.checked ? "on" : "off";
+            }} /> 选文提问后，用同一模型生成简短批注（额外调用一次）
+          </label>
+        </p>
         <label>
           <input
             type="checkbox"
