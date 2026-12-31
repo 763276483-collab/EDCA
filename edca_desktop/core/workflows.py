@@ -318,7 +318,8 @@ class WorkflowService:
         path = "/api/study/turns/" + str(uuid.uuid4())
         request = self.app.study_chat.handle
         self._check(worker)
-        code, reply = request("POST", path, dict(agent=step["agent"], model=step["model"], prompt=prompt), {})
+        code, reply = request("POST", path, dict(agent=step["agent"], model=step["model"],
+                                                 prompt=prompt, purpose="workflow"), {})
         try:
             while code == 200 and reply["state"] == "running":
                 worker["cancel"].wait(.35)

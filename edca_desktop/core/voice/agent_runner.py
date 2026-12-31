@@ -474,8 +474,8 @@ def kill_process_tree(pid: int) -> None:
         pass
 
 
-def _codex_turn(proc, payload, timeout):
-    """Resolve on a final answer plus turn.completed. Reap the CLI independently."""
+def _codex_turn(proc, payload, timeout, *, on_event=None):
+    """Resolve on final output. Interactive callers may pass None and cancel via the process."""
     import queue
     events = queue.Queue()
     errors = bytearray()
@@ -497,7 +497,11 @@ def _codex_turn(proc, payload, timeout):
     error_reader = threading.Thread(target=read_errors, daemon=True)
     error_reader.start()
     threading.Thread(target=read_events,daemon=True).start()
-    deadline = time.monotonic()+timeout
+    deadline = None if timeout is None else time.monotonic() + timeout
+
+    def remaining():
+        return None if deadline is None else max(0, deadline - time.monotonic())
+
     try:
         with proc.stdin:
             proc.stdin.write(payload)
@@ -507,13 +511,13 @@ def _codex_turn(proc, payload, timeout):
     final = False
     while True:
         try:
-            line = events.get(timeout=max(0,deadline-time.monotonic()))
+            line = events.get(timeout=remaining())
         except queue.Empty:
             raise subprocess.TimeoutExpired(proc.args,timeout)
         if line is None:
-            rc = proc.wait(timeout=max(0,deadline-time.monotonic()))
+            rc = proc.wait(timeout=remaining())
             # A startup failure can close stdout before the last stderr diagnostic arrives.
-            error_reader.join(timeout=min(0.5, max(0, deadline-time.monotonic())))
+            error_reader.join(timeout=0.5 if deadline is None else min(0.5, remaining()))
             return b"".join(lines),bytes(errors),rc
         lines.append(line)
         try:
@@ -522,9 +526,16 @@ def _codex_turn(proc, payload, timeout):
             continue
         if not isinstance(event,dict):
             continue
-        item = event.get("item") or {}
+        if on_event is not None:
+            on_event(event)
+        item = event.get("item") if isinstance(event.get("item"), dict) else {}
         if event.get("type") == "item.completed" and item.get("type") == "agent_message" and item.get("text"):
             final = True
+        # An empty completion/failure also ends an interactive wait, even if
+        # the CLI lingers during telemetry shutdown. The caller reaps it.
+        if deadline is None and event.get("type") in ("turn.completed", "turn.failed"):
+            ok = event["type"] == "turn.completed" and final and not event.get("error")
+            return b"".join(lines), bytes(errors), 0 if ok else 1
         if event.get("type") == "turn.completed" and final and not event.get("error"):
             threading.Thread(target=proc.wait,daemon=True).start()
             return b"".join(lines),b"",0

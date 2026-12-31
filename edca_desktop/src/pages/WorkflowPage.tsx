@@ -310,6 +310,7 @@ export default function WorkflowPage({ dirty, disabled, ...memory }: Props) {
       try {
         const available = agents.map((a) => a.agent_type);
         let turn = await edcaApi.studyTurn(key, "POST", {
+          purpose: "workflow",
           agent,
           model: plannerModel,
           prompt: agentPrompt(prompt, available),

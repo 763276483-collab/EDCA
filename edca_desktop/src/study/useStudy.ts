@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { edcaApi } from "../api/edcaClient";
+import { edcaApi, EdcaApiError, type StudyTurn } from "../api/edcaClient";
 import { fetchSummary } from "./summaryTurn";
 import {
   Thread,
@@ -14,6 +14,13 @@ import {
   uid,
 } from "./data";
 
+// Kept outside Note so drafts never enter local storage, summaries or memory.
+export type StudyStatus = { progress?: StudyTurn["progress"]; disconnected?: boolean; stopping?: boolean };
+
+// A pending stop survives leaving and reopening the study view. The first
+// DELETE starts immediately. After that, the regular poller owns all retries.
+const pendingStops = new Map<string, Promise<StudyTurn | undefined> | null>();
+
 export function useStudy() {
   const store = useRef({
     threads: [] as Thread[],
@@ -21,6 +28,7 @@ export function useStudy() {
     current: "",
   });
   const live = useRef(true);
+  const statuses = useRef(new Map<string, StudyStatus>()).current;
   const imageWrites = useRef(new Map<string, Promise<void>>());
   const [visible, show] = useState(store.current),
     [error, fail] = useState(""),
@@ -132,8 +140,18 @@ export function useStudy() {
     if (!active()) return;
     const summary = await fetchSummary(n, start, prompt =>
       edcaApi.studyTurn(key, prompt ? "POST" : "GET",
-        prompt ? { agent, model, prompt } : undefined), active);
+        prompt ? { agent, model, prompt, purpose: "summary" } : undefined), active);
     if (active()) await updateNote(tid, n.id, { summary, summaryTurn: undefined });
+  }
+  function stop(key: string) {
+    if (pendingStops.has(key)) return;
+    statuses.set(key, { ...statuses.get(key), stopping: true });
+    pendingStops.set(key, edcaApi.studyTurn(key, "DELETE", undefined, AbortSignal.timeout?.(15_000))
+      .catch(() => {
+        if (pendingStops.has(key))
+          statuses.set(key, { ...statuses.get(key), stopping: true, disconnected: true });
+        return undefined;
+      }));
   }
   async function watch(
     tid: string,
@@ -142,16 +160,37 @@ export function useStudy() {
   ) {
     const key = n.turn!;
     try {
-      let result = await edcaApi.studyTurn(key, body ? "POST" : "GET", body);
-      while (result.state === "running") {
-        await new Promise((r) => setTimeout(r, 1200));
-        if (!live.current) return;
-        try {
-          result = await edcaApi.studyTurn(key, "GET");
-        } catch {
-          await new Promise((r) => setTimeout(r, 1500));
-          result = await edcaApi.studyTurn(key, "GET");
+      let result: StudyTurn, failures = 0;
+      for (;;) {
+        // A lost POST response can still mean the task started. Only reconnect
+        // by ID, never resubmit the prompt. The per-fetch timeout is for HTTP.
+        const send = body;
+        body = undefined;
+        const stopping = pendingStops.has(key);
+        // The user can click Stop while the new note is being saved, before POST.
+        if (stopping && send) {
+          result = { state: "cancelled", text: "", error: "已停止回答" };
+          break;
         }
+        const firstStop = pendingStops.get(key);
+        if (stopping) pendingStops.set(key, null);
+        try {
+          const confirmed = firstStop && await firstStop;
+          result = confirmed ?? await edcaApi.studyTurn(key, stopping ? "DELETE" : send ? "POST" : "GET",
+            send && { ...send, purpose: "study" }, AbortSignal.timeout?.(15_000));
+          if (result.state !== "running") break;
+          if (!stopping && pendingStops.has(key)) continue;
+          statuses.set(key, { progress: result.progress, stopping });
+          failures = 0;
+        } catch (e) {
+          if (e instanceof EdcaApiError && e.status < 500 && e.status !== 408
+              && (send || e.status !== 429)) throw e;
+          if (!stopping && pendingStops.has(key)) continue;
+          statuses.set(key, { ...statuses.get(key), disconnected: true, stopping });
+          failures++;
+        }
+        await new Promise((r) => setTimeout(r, failures ? Math.min(6000, failures * 1500) : 1200));
+        if (!live.current || !find(tid)?.notes.some((x) => x.turn === key)) return;
       }
       if (!live.current) return;
       const t = find(tid);
@@ -161,7 +200,7 @@ export function useStudy() {
         turn: undefined,
         a: result.text,
         error: result.error || undefined,
-        summaryTurn: n.anchor?.text && result.state === "complete" && result.text?.trim()
+        summaryTurn: !pendingStops.has(key) && n.anchor?.text && result.state === "complete" && result.text?.trim()
           && !result.error && localStorage.studySummaries !== "off" ? uid() : undefined,
       };
       await updateNote(tid, n.id, done);
@@ -170,6 +209,9 @@ export function useStudy() {
     } catch (e) {
       if (live.current && find(tid)?.notes.some((x) => x.turn === key))
         await updateNote(tid, n.id, { turn: undefined, error: String(e) });
+    } finally {
+      if (live.current) pendingStops.delete(key);
+      statuses.delete(key);
     }
   }
   useEffect(() => {
@@ -257,6 +299,8 @@ export function useStudy() {
   const s = visible;
   return {
     ready,
+    statuses,
+    stop,
     error,
     fail,
     warn,

@@ -47,6 +47,8 @@ function clip(s: string, max: number) {
 export default function ToolsPage({ onBack }: { onBack: () => void }) {
   const {
     ready,
+    statuses,
+    stop,
     error,
     fail,
     warn,
@@ -110,6 +112,16 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
   const model = t?.model || "";
   const canSend = agents.some((x) => x.agent_type === agent);
   const busy = t?.notes.find((n) => n.turn);
+  const followLatest = useRef(true);
+  useLayoutEffect(() => {
+    const list = chat.current;
+    if (!busy?.turn || !list?.lastElementChild) return;
+    const resize = new ResizeObserver(() => {
+      if (followLatest.current) list.scrollTop = list.scrollHeight;
+    });
+    resize.observe(list.lastElementChild);
+    return () => resize.disconnect();
+  }, [busy?.turn]);
   function refresh() {
     scan(true);
     edcaApi
@@ -149,6 +161,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
   useEffect(() => () => search.current?.abort(),
     [t?.id, t?.libraries, b?.id, b?.page, quote, answerExcerpt, agent, model]);
   useEffect(() => {
+    followLatest.current = true;
     if (chat.current) chat.current.scrollTop = chat.current.scrollHeight;
   }, [t?.id, t?.notes.length]);
   function onReady(text: string) {
@@ -464,7 +477,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
         ) : busy ? (
           <button
             aria-label="停止回答"
-            onClick={() => edcaApi.studyTurn(busy.turn!, "DELETE").catch(warn)}
+            onClick={() => stop(busy.turn!)}
           >
             <Square size={15} />
           </button>
@@ -767,7 +780,9 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
               <small>PDF、DOCX、TXT、Markdown · 可一次导入多份</small>
             </div>
           ) : (
-            <div className="stList" ref={chat}>
+            <div className="stList" ref={chat} onScroll={({ currentTarget: list }) => {
+              followLatest.current = list.scrollHeight - list.scrollTop - list.clientHeight <= 24;
+            }}>
               {!t.notes.length && <p>选中原文提问，或直接询问当前页。</p>}
               {t.notes.map((n) => {
                 const doc = docs.find((d) => d.id === n.source);
@@ -806,7 +821,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                     </small>
                     {!!n.a && <div data-answer-id={n.id}><Answer text={n.a} /></div>}
                     <ReferenceSources hits={n.references} load={id => readReference(t.id, id)} />
-                    {n.turn && <Waiting started={n.started} />}
+                    {n.turn && <Waiting started={n.started} turn={n.turn} statuses={statuses} />}
                     {n.error && (
                       <p className="stErr">
                         {n.error}{" "}

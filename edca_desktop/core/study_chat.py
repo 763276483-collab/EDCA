@@ -1,14 +1,14 @@
 """Direct study turns. No group membership, group persistence or shared CLI sessions."""
 from __future__ import annotations
 
-import os
+import json
 import re
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .group_chat import (
@@ -19,6 +19,27 @@ from .group_chat import (
 from .privacy import redact_sensitive_text
 
 
+def _study_answer(raw):
+    """Only a public, completed message is a study answer, even after reconnection."""
+    answer = ""
+    for line in raw.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind in ("error", "turn.failed", "turn.started") or event.get("error"):
+            answer = ""
+        elif kind == "item.completed":
+            item = event.get("item")
+            if (isinstance(item, dict) and item.get("type") == "agent_message"
+                    and isinstance(item.get("text"), str)):
+                answer = item["text"].strip()
+    return answer
+
+
 @dataclass
 class Turn:
     state: str = "running"
@@ -26,6 +47,24 @@ class Turn:
     error: str = ""
     ended: float = 0
     proc: object = None
+    interactive: bool = True
+    started: float = field(default_factory=time.monotonic)
+    last_event: float = 0
+    phase: str = "starting"
+    preview: str = ""
+
+    def response(self):
+        result = {"state": self.state, "text": self.text, "error": self.error}
+        if self.interactive and self.state == "running":
+            now = time.monotonic()
+            result["progress"] = {
+                "phase": self.phase,
+                "elapsedSeconds": max(0, int(now - self.started)),
+                "idleSeconds": max(0, int(now - (self.last_event or self.started))),
+            }
+            if self.preview:
+                result["progress"]["preview"] = self.preview
+        return result
 
 
 def _cleanup(cwd, proc):
@@ -91,16 +130,20 @@ class StudyChat:
                     return 429, {"error": "已有四个学习请求正在运行，请稍后再试"}
                 if len(self.turns) >= 100:
                     del self.turns[next(k for k, x in self.turns.items() if x.ended)]
-                t = self.turns[key] = Turn()
+                # Older desktop tabs omit purpose. Mobile, workflows and automatic
+                # summaries have independent polling budgets and keep their limits.
+                interactive = peer is None and body.get("purpose", "study") == "study"
+                t = self.turns[key] = Turn(interactive=interactive)
                 threading.Thread(target=self._run, args=(t, agent, model, prompt),
                                  daemon=True, name="study-turn").start()
             if method == "DELETE":
                 self._cancel(t)
-            return 200, {"state": t.state, "text": t.text, "error": t.error}
+            return 200, t.response()
 
     def _cancel(self, t):
         if t.state == "running":
             t.state, t.error, t.ended = "cancelled", "已停止回答", time.monotonic()
+            t.preview = ""
             if t.proc is not None and t.proc.poll() is None:
                 kill_process_tree(t.proc.pid)
 
@@ -116,18 +159,45 @@ class StudyChat:
             cwd = tempfile.mkdtemp(prefix="edca-study-")
             text, error = self._invoke(t, agent, model, redact_sensitive_text(prompt)[0], cwd)
         except subprocess.TimeoutExpired:
-            error = "等待 Agent 超时，请缩短问题后重试"
+            error = "等待 Agent 超时，请稍后重试"
         except Exception as exc:
             error = f"调用失败（{type(exc).__name__}），请检查本机 Agent 登录状态"
         finally:
             with self.lock:
                 proc, t.proc = t.proc, None
+                t.preview = ""
                 if t.state == "running":
                     t.state = "failed" if error else "complete"
                     t.text, t.error, t.ended = text, error, time.monotonic()
 
             if cwd:
                 _cleanup(cwd, proc)
+
+    def _progress(self, t, event):
+        # Polls never advance this clock. Only display public answer text,
+        # never reasoning, command output, stderr or raw diagnostic messages.
+        kind = event.get("type")
+        item = event.get("item")
+        if not isinstance(item, dict):
+            item = {}
+        with self.lock:
+            if t.state != "running":
+                return
+            if kind == "error" and "reconnect" in str(event.get("message", "")).lower():
+                t.phase = "retrying"
+            elif kind in ("thread.started", "turn.started"):
+                t.phase = "waiting"
+            elif kind in ("item.started", "item.updated", "item.completed"):
+                if item.get("type") == "agent_message":
+                    t.phase = "finishing" if kind == "item.completed" else "responding"
+                    text = item.get("text")
+                    if isinstance(text, str) and text:
+                        t.preview = text if len(text) <= 4000 else "…" + text[-3999:]
+                else:
+                    t.phase = "waiting"
+            else:
+                return
+            t.last_event = time.monotonic()
 
     def _invoke(self, t, agent, model, prompt, cwd):
         info = self.agents._resolve_agent_info_fast(agent)
@@ -160,19 +230,29 @@ class StudyChat:
                 proc = t.proc = subprocess.Popen(
                     argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, env=env, **_hidden_win_kwargs())
+                t.phase, t.last_event = "waiting", time.monotonic()
             try:
                 if agent == "codex":
-                    out, diagnostic, rc = _codex_turn(proc, data or b"", 120)
+                    if t.interactive:
+                        out, diagnostic, rc = _codex_turn(
+                            proc, data or b"", None, on_event=lambda event: self._progress(t, event))
+                    else:
+                        out, diagnostic, rc = _codex_turn(proc, data or b"", 120)
                 else:
-                    out, _ = proc.communicate(input=data or b"", timeout=300)
+                    out, _ = proc.communicate(input=data or b"", timeout=None if t.interactive else 300)
                     rc = proc.returncode
             except Exception:
                 if proc.poll() is None:
                     kill_process_tree(proc.pid)
                 raise
             raw = out.decode("utf-8", errors="replace")
-            _, answer = extract_session_and_text_from_jsonl(agent, raw)
-            if rc or GroupChatService._extract_json_error(raw, answer) or not answer.strip():
+            if agent == "codex" and t.interactive:
+                answer = _study_answer(raw)
+                failed = not answer
+            else:
+                _, answer = extract_session_and_text_from_jsonl(agent, raw)
+                failed = GroupChatService._extract_json_error(raw, answer) or not answer.strip()
+            if rc or failed:
                 if agent == "codex":
                     cause = (raw + diagnostic.decode("utf-8", "replace")).lower()
                     if any(s in cause for s in ("401", "unauthorized", "login required")):

@@ -1,10 +1,15 @@
 """Study agent adapters must work without a group, member, session or database."""
+import io
+import json
+import subprocess
+import threading
 import time
 import unittest
 import uuid
 from unittest.mock import Mock, patch
 
-from core.study_chat import StudyChat
+from core.study_chat import StudyChat, Turn, _study_answer
+from core.voice.agent_runner import _codex_turn
 
 
 class StudyChatTests(unittest.TestCase):
@@ -46,6 +51,110 @@ class StudyChatTests(unittest.TestCase):
         self.assertNotIn("resume", argv)
         self.assertIn("read-only", argv)
         self.assertNotIn(b"sample-value", turn.call_args.args[1])
+        self.assertIsNone(turn.call_args.args[2])
+        self.assertTrue(callable(turn.call_args.kwargs["on_event"]))
+
+    def test_silence_is_not_a_deadline_and_polling_is_not_activity(self):
+        turn = Turn(started=10, last_event=11, phase="waiting")
+        self.service.turns[(None, self.path.split("/")[-1])] = turn
+        with patch("core.study_chat.time.monotonic", return_value=501):
+            for _ in range(2):
+                _, data = self.service.handle("GET", self.path, {}, {})
+                self.assertEqual(data["state"], "running")
+                self.assertEqual(data["progress"]["idleSeconds"], 490)
+            self.service._progress(turn, {"type":"item.completed","item":{"type":"reasoning","text":"private"}})
+            self.assertNotIn("private", str(turn.response()))
+            self.service._progress(turn, {"type":"error","message":"Reconnecting... details"})
+            self.assertEqual(turn.response()["progress"]["phase"], "retrying")
+            self.assertNotIn("details", str(turn.response()))
+            self.service._progress(turn, {"type":"item.updated","item":{"type":"agent_message","text":"a"*5000}})
+            progress = turn.response()["progress"]
+            self.assertEqual((progress["elapsedSeconds"], progress["idleSeconds"]), (491, 0))
+            self.assertEqual(len(progress["preview"]), 4000)
+            self.assertEqual(turn.text, "")
+
+    def test_recovered_codex_stream_uses_only_completed_answer(self):
+        messages = [
+            {"type":"turn.started"},
+            {"type":"error","message":"Reconnecting..."},
+            {"type":"item.completed","item":{"type":"reasoning","text":"hidden"}},
+            {"type":"item.updated","item":{"type":"agent_message","text":"draft"}},
+            {"type":"item.completed","item":{"type":"agent_message","text":"answer"}},
+            {"type":"turn.completed"},
+        ]
+        raw = "\n".join(map(json.dumps, messages)) + "\n"
+        proc = Mock(stdin=io.BytesIO(), stdout=io.BytesIO(raw.encode()), stderr=io.BytesIO())
+        events = []
+        out, _, rc = _codex_turn(proc, b"sample", None, on_event=events.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, messages)
+        self.assertEqual(_study_answer(out.decode()), "answer")
+        self.assertFalse(_study_answer("\n".join(map(json.dumps, messages[:4]))))
+        self.assertFalse(_study_answer(raw + '{"type":"turn.failed"}'))
+
+    @patch("core.study_chat.kill_process_tree")
+    @patch("core.study_chat.subprocess.Popen")
+    @patch("core.study_chat._codex_turn")
+    def test_stop_during_wait_cannot_publish_late_reply(self, run, popen, kill):
+        waiting, release, done = threading.Event(), threading.Event(), threading.Event()
+        def delayed(*args, **kwargs):
+            kwargs["on_event"]({"type":"item.updated","item":{"type":"agent_message","text":"partial"}})
+            waiting.set()
+            release.wait(3)
+            return b'{"type":"item.completed","item":{"type":"agent_message","text":"late"}}', b"", 0
+        run.side_effect = delayed
+        popen.return_value.poll.return_value = None
+        popen.return_value.wait.side_effect = lambda **kwargs: done.set()
+        self.service.handle("POST", self.path, dict(agent="codex",prompt="q",purpose="study"), {})
+        try:
+            self.assertTrue(waiting.wait(2))
+            _, res = self.service.handle("DELETE", self.path, {}, {})
+            self.assertEqual(res["state"], "cancelled")
+            self.assertNotIn("progress", res)
+            kill.assert_called_once_with(popen.return_value.pid)
+        finally:
+            release.set()
+        self.assertTrue(done.wait(2))
+        self.assertEqual(self.service.handle("GET", self.path, {}, {})[1], res)
+
+    @patch("core.study_chat.subprocess.Popen")
+    @patch("core.study_chat._codex_turn")
+    def test_automated_and_mobile_calls_keep_their_limits(self, run, popen):
+        run.return_value = b'{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}', b"", 0
+        for purpose, peer in [("summary",None), ("workflow",None), ("study","mobile")]:
+            path = "/api/study/turns/" + str(uuid.uuid4())
+            _, result = self.service.handle("POST", path, dict(agent="codex",prompt="q",purpose=purpose), {}, peer)
+            self.assertNotIn("progress", result)
+            for _ in range(100):
+                _, result = self.service.handle("GET", path, {}, {}, peer)
+                if result["state"] != "running":
+                    break
+                time.sleep(.01)
+            self.assertEqual(result["text"], "ok")
+            self.assertEqual(run.call_args.args[2], 120)
+
+    def test_finite_deadline_still_applies_to_other_codex_callers(self):
+        proc = Mock(stdin=io.BytesIO(), stderr=io.BytesIO())
+        release = threading.Event()
+        def blocked():
+            release.wait(2)
+            return iter(())
+        proc.stdout = Mock()
+        proc.stdout.__enter__ = Mock(side_effect=blocked)
+        proc.stdout.__exit__ = Mock(return_value=False)
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _codex_turn(proc, b"", .02)
+        finally:
+            release.set()
+
+    def test_terminal_event_without_answer_does_not_wait_for_process_exit(self):
+        for kind in ("turn.completed", "turn.failed"):
+            stream = io.BytesIO((json.dumps({"type": kind}) + "\n").encode())
+            proc = Mock(stdin=io.BytesIO(), stdout=stream, stderr=io.BytesIO())
+            _, _, rc = _codex_turn(proc, b"", None)
+            self.assertNotEqual(rc, 0)
+            proc.wait.assert_not_called()
 
     @patch("core.group_chat._resolve_agy_exe", return_value=__file__)
     @patch("core.study_chat.subprocess.Popen")
@@ -60,6 +169,7 @@ class StudyChatTests(unittest.TestCase):
         self.assertNotIn("--settings", argv)
         self.assertIn("test-model", argv)
         self.assertNotIn("sample-value", argv[-1])
+        self.assertIsNone(proc.communicate.call_args.kwargs["timeout"])
 
     @patch("core.study_chat._create_dsh_headless_patch", return_value=None)
     @patch("core.study_chat.subprocess.Popen")
@@ -72,6 +182,7 @@ class StudyChatTests(unittest.TestCase):
         self.assertNotIn("--session-id", argv)
         self.assertIn("headless", argv)
         self.assertNotIn(b"sample-value", proc.communicate.call_args.kwargs["input"])
+        self.assertIsNone(proc.communicate.call_args.kwargs["timeout"])
 
     def test_mobile_study_authorization_and_isolation(self):
         from core.link_gateway import Gateway
@@ -97,7 +208,6 @@ class StudyChatTests(unittest.TestCase):
                 self.assertEqual(self.service.handle(method,self.path,{}, {})[0],404)
 
     def test_reply_published_before_cleanup(self):
-        from core.study_chat import Turn
         turn = Turn()
         def check_cleanup(path, proc):
             import shutil

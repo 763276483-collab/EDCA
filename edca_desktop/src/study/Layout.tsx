@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from "react";
+import type { StudyStatus } from "./useStudy";
 const defaults = { left: 19, right: 32, hideLeft: false, hideRight: false };
 export function useColumns(reading: boolean) {
   const grid = useRef<HTMLDivElement>(null);
@@ -91,16 +92,40 @@ export function useColumns(reading: boolean) {
     ),
   };
 }
-export function Waiting({ started }: { started?: number }) {
-  const [now, update] = useState(Date.now);
+const phases = {
+  starting: "正在启动助手",
+  waiting: "等待回答",
+  responding: "正在生成回答",
+  retrying: "助手正在重试",
+  finishing: "正在整理回答",
+};
+export function Waiting({ started, turn, statuses }: {
+  started?: number;
+  turn: string;
+  statuses: ReadonlyMap<string, StudyStatus>;
+}) {
+  // Sample the current turn here, without re-rendering the PDF or past answers.
+  const snapshot = () => ({ now: Date.now(), status: statuses.get(turn) });
+  const [{ now, status }, update] = useState(snapshot);
   useEffect(() => {
-    const id = setInterval(() => update(Date.now()), 1000);
+    const id = setInterval(() => update(snapshot()), 1000);
     return () => clearInterval(id);
-  }, []);
-  const sec = Math.max(0, Math.floor((now - (started || now)) / 1000));
+  }, [turn, statuses]);
+  const progress = status?.progress;
+  const sec = Math.max(progress?.elapsedSeconds ?? 0, Math.floor((now - (started || now)) / 1000));
+  const quiet = !status?.stopping && !status?.disconnected && progress && progress.idleSeconds >= 120;
+  const label = status?.stopping
+    ? status.disconnected ? "尚未确认停止，正在重新连接并重试" : "正在停止回答"
+    : status?.disconnected ? "连接中断，正在重新连接"
+    : progress ? phases[progress.phase] : "等待回答";
   return (
-    <p>
-      等待回答 · {sec} 秒{sec >= 30 ? " · 可以继续阅读，或停止后重试" : ""}
-    </p>
+    <div className="studyWaiting">
+      {progress?.preview && <div className="studyPreview">{progress.preview}</div>}
+      <small>
+        <span role="status">{label}</span>
+        {" · "}{sec >= 60 && Math.floor(sec / 60) + " 分 "}{sec % 60} 秒
+      </small>
+      {quiet && <small role="status">已连续 {Math.floor(progress.idleSeconds / 60)} 分钟没有新进度，仍在等待。你可以随时停止回答。</small>}
+    </div>
   );
 }

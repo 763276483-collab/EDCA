@@ -398,6 +398,19 @@
 .study .stNote .stErr {
   color: var(--status-err);
 }
+.studyWaiting {
+  margin-top: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.studyWaiting span[role="status"] {
+  color: var(--accent);
+}
+.studyPreview {
+  white-space: pre-wrap;
+  font-size: 14px;
+  line-height: 1.85;
+  margin-bottom: 8px;
+}
 .study .citation {
   text-align: left;
   max-height: 76px;
