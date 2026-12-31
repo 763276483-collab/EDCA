@@ -1,4 +1,4 @@
-/* Read-only view inside the always-dark desktop star map. */
+/* Read-only view inside the desktop star map. */
 .sky-search button.mr-open {
   height: 28px; min-width: 27px; gap: 5px; flex-shrink: 0;
   margin-right: -6px; border-radius: 7px; padding: 0 7px;
@@ -140,4 +140,32 @@ dialog.memory-review::backdrop { background: #010716b8; backdrop-filter: blur(6p
   .mr-hint { padding-block: 7px; }
   .mr-list { min-height: 132px; }
   .mr-frame footer { min-height: 38px; padding-block: 5px; }
+}
+
+html[data-theme="light"] dialog.memory-review {
+  --hair: var(--border-hairline);
+  --foam: var(--accent);
+  --moondust: var(--ink-secondary);
+  color-scheme: light;
+  color: var(--ink-primary);
+  background: linear-gradient(125deg, #edf9fb, transparent 40%), #f8fafe;
+  border-color: var(--hair);
+  box-shadow: var(--shadow-lg);
+
+  .mr-frame header h2, .mr-copy p, .mr-field :is(input,select) { color: var(--ink-primary); }
+  .mr-frame header p, .mr-field input::placeholder, .mr-entry time b { color: var(--ink-muted); }
+  .mr-frame button:enabled:hover { color: var(--accent-hover); background: #d9f1f1; }
+  .mr-field, .mr-field option { background: white; color: var(--moondust); }
+  .mr-field:focus-within { border-color: var(--foam); }
+  .mr-views { background: var(--bg-elevated); }
+  .mr-views button[aria-pressed="true"] { color: var(--foam); background: white; box-shadow: var(--shadow-sm); }
+  .mr-hint, .mr-hint label, .mr-pages, .mr-entry time, .mr-badges { color: var(--moondust); }
+  .mr-list { background: white; scrollbar-color: #b7c9d9 transparent; }
+  .mr-delta { color: var(--foam); background: var(--bg-selected); }
+  .mr-copy::before { background: #7d9ab8; box-shadow: 0 0 0 4px white; }
+  .mr-badges b, .mr-labels button.mr-more { color: var(--accent-2); }
+  .mr-badges :is(strong,em) { color: var(--status-warn); }
+  .mr-labels button:not([aria-pressed="true"],.mr-more), .mr-pages button {
+    color: var(--moondust); background: var(--bg-elevated);
+  }
 }

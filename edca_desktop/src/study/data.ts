@@ -45,6 +45,7 @@ export type Book = {
   sync?: string;
 };
 export type Thread = {
+  bookmarks?: import("./bookmarkPosition").StudyBookmark[];
   id: string;
   title: string;
   time: number;

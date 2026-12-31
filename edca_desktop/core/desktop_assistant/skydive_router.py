@@ -521,9 +521,9 @@ def parse_voice_command(utterance: str, *, has_candidates: bool = False, has_pen
     # Exact standalone phrases only. Dictated text and compound requests must
     # never trigger these shortcuts. Continuous speech still needs a wake word.
     phrase = _clean_alnum(raw)
-    if phrase in {"口令帮助", "口令大全", "查看口令", "你能做什么", "你会什么", "skydive帮助", "skydivehelp"}:
+    if phrase in {"口令帮助", "口令大全", "查看口令", "你能做什么", "你会什么", "ai助手帮助", "skydive帮助", "skydivehelp"}:
         return ParsedCommand(kind="help", raw_text=raw, no_input=True)
-    if phrase in {"skydive状态", "助手状态", "查看助手状态", "查看收音状态", "你在收音吗", "你在看屏吗"}:
+    if phrase in {"ai助手状态", "查看ai助手状态", "skydive状态", "助手状态", "查看助手状态", "查看收音状态", "你在收音吗", "你在看屏吗"}:
         return ParsedCommand(kind="status", raw_text=raw, no_input=True)
 
     command = _REQUEST_PREFIX.sub("", raw, count=1)

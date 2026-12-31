@@ -9,7 +9,9 @@ import mimetypes
 import os
 import secrets
 import signal
+import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -128,6 +130,7 @@ class EDCACoreApp:
         self.group_chat = GroupChatService(self)
         from .study_chat import StudyChat
         self.study_chat = StudyChat(self.group_chat)
+        self.workflows = None
         from .mobile_chat import MobileChat
         self.mobile_chat = MobileChat(self)
         self.experience = ExperienceService(self)
@@ -620,6 +623,8 @@ class EDCACoreApp:
         )
 
     def close(self) -> None:
+        if getattr(self, "workflows", None) is not None:
+            self.workflows.shutdown()
         self._stop_recovery_scheduler()
         if hasattr(self, "enrichment_worker"):
             self.enrichment_worker.stop(timeout=1.0)
@@ -1068,6 +1073,12 @@ class EDCACoreApp:
                 result["local_mirror"] = bool(db is self.main_db and hasattr(self, "device_link")
                                               and self.device_link.is_client_mode())
             return code, result
+        if path == "/api/workflows" or path.startswith("/api/workflows/"):
+            if mobile_peer is not None or query:
+                return 403, {"error": "工作流仅限本机桌面端访问。"}
+            if self.workflows is None:
+                return 503, {"error": "工作流库暂时不可用，请检查数据目录。"}
+            return self.workflows.handle(method, path, body)
         if path.startswith("/api/desktop-assistant/"):
             if mobile_peer is not None:
                 return 403, {"error": "仅限桌面端"}
@@ -2729,7 +2740,9 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
                 return
             clen = int(lengths[0])
             limit = 8 * 1024 * 1024
-            if parsed.path.startswith(("/api/mobile/", "/api/study/")):
+            if parsed.path.startswith("/api/workflows"):
+                limit = 524288
+            elif parsed.path.startswith(("/api/mobile/", "/api/study/")):
                 limit = 131072
             elif parsed.path.startswith("/api/curation/"):
                 limit = 3000000
@@ -2791,6 +2804,12 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
 
     static_root = _DIST_DIR.resolve()
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    # Only the daemon that successfully bound the port may recover interrupted runs.
+    from .workflows import WorkflowService
+    try:
+        app.workflows = WorkflowService(app)
+    except (OSError, sqlite3.Error):
+        print("EDCA: workflow library unavailable", file=sys.stderr)
     srv.daemon_threads = True
     actual_port = srv.server_address[1]
     app.paths.runtime_port_file.write_text(json.dumps({"host": "127.0.0.1", "port": actual_port, "pid": os.getpid(), "started_at": app.started_at}, indent=2) + "\n", encoding="utf-8")

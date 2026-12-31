@@ -1,0 +1,287 @@
+/* Daylight shell. The map and its UI share a single light surface so its
+   transparent canvas can pan and zoom without exposing a rectangular edge. */
+html[data-theme="light"] {
+  --cluster-experience: #7450bf;
+  --cluster-fact: #087694;
+  --cluster-decision: var(--cluster-fact);
+  --cluster-preference: #be3970;
+  --cluster-plan: #ab5d11;
+  --cluster-fused: #08785d;
+  --day-raised: inset 0 1px 0 white, 0 2px 5px #2b507609, 0 6px 16px -10px #30537021;
+
+  .obs-topbar {
+    background: linear-gradient(108deg, #ffffff, #fcfeff 50%, #f7fcfd);
+    box-shadow: 0 2px 12px #34597e08;
+  }
+  .obs-topbar::after { opacity: .2; }
+  .obs-brand img { box-shadow: 0 3px 9px #23668c26; }
+  .obs-brand-tag { border-radius: 6px; border: none; }
+  .obs-nav {
+    border: none;
+    background: none;
+    border-radius: 0;
+    padding-block: 0;
+    height: 100%;
+  }
+  .obs-nav-link {
+    align-self: stretch;
+    border-radius: 0;
+    color: var(--ink-secondary);
+    transition: color .18s var(--ease), background-color .18s var(--ease);
+  }
+  .obs-nav-link:hover { background-color: #eef7f8; color: var(--accent-hover); }
+  .obs-nav-link.active {
+    color: var(--accent);
+    background: linear-gradient(0deg, #0998920e, transparent 75%);
+    box-shadow: none;
+    font-weight: 650;
+  }
+  .obs-nav-link.active::after {
+    bottom: 0;
+    left: 14%;
+    width: 72%;
+    margin: 0;
+    height: 3px;
+    background: var(--accent-gradient);
+    border-radius: 4px 4px 0 0;
+    box-shadow: none;
+  }
+  .obs-status-badge {
+    background: transparent;
+    border-color: transparent;
+    padding-inline: 7px;
+    box-shadow: none;
+  }
+  .obs-status-dot:not(.paused) { animation: none; background: #158364; }
+  .chip-violet { color: var(--accent-3); }
+  .chip-sky { color: var(--accent-2); }
+  .btn:not(.btn-primary,.btn-ghost,.btn-subtle) { box-shadow: var(--day-raised); }
+  .btn:not(.btn-primary,.btn-ghost,.btn-subtle):hover:enabled { box-shadow: var(--shadow-sm); }
+  :is(.tab-btn,.segmented-btn).active {
+    color: var(--accent);
+    background: white;
+    box-shadow: var(--shadow-sm);
+  }
+  :is(.space-select,.search-input,.input,.textarea,.select):not(:focus) {
+    background-color: #f8fafc;
+    box-shadow: none;
+  }
+  .edca-switch input:checked + .edca-switch-track {
+    background: var(--accent-gradient);
+    box-shadow: none;
+  }
+  .edca-switch input:focus-visible + .edca-switch-track { box-shadow: var(--focus-ring); }
+  .btn-primary {
+    border-color: transparent;
+    box-shadow: inset 0 1px 0 #ffffff40, 0 3px 9px #0e727025;
+  }
+  .btn-primary:hover:not(:disabled) {
+    border-color: transparent;
+    box-shadow: 0 5px 14px #046e7838;
+    filter: brightness(1.035);
+  }
+  .btn-primary:hover:not(:disabled)::before { opacity: .5; }
+  .modal-backdrop, :is(.fus-dialog, .wf-modal, .cp-dialog, .memory-review)::backdrop {
+    background: var(--modal-scrim);
+    backdrop-filter: blur(6px);
+  }
+  :is(.obs-topbar, .sky, .modal-dialog) :is(button,select):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+  .obs-nav .obs-nav-link:focus-visible { outline-offset: -4px; }
+  .brief-notice {
+    position: relative;
+    inset: auto;
+    z-index: auto;
+    flex: none;
+    justify-content: center;
+    padding: 2px 36px;
+    border: 0;
+    border-bottom: 1px solid var(--border-hairline);
+    border-radius: 0;
+    background: linear-gradient(95deg, #e9f5fc, #e3f6f5, #e9f5fc);
+    box-shadow: none;
+  }
+  .brief-notice button { font-size: 12px; padding: 4px 7px; border-radius: 6px; }
+  .brief-notice button:hover { color: var(--accent-hover); background: #ffffffa8; }
+  .brief-notice button:last-child {
+    position: absolute;
+    right: 16px;
+    font-size: 18px;
+    line-height: 1;
+  }
+  .brief-notice button:focus-visible { outline: 2px solid var(--accent); }
+  @media (max-height: 670px) {
+    .brief-notice + .obs-workspace .sky-types { margin-top: 5px; }
+  }
+  .sky {
+    --edge: var(--border-hairline);
+    --edge-strong: var(--border-strong);
+    --type: var(--ink-primary);
+    --soft: var(--ink-secondary);
+    --muted: var(--ink-muted);
+    --teal: var(--accent);
+    --panel: linear-gradient(145deg, #fffffffa, #fcfdfff0);
+    background:
+      radial-gradient(ellipse 44% 55% at 50% 53%, #fdfefe 14%, transparent 93%),
+      radial-gradient(ellipse 75% 62% at 60% 4%, #def2fbab, transparent 84%),
+      radial-gradient(ellipse 70% 60% at 8% 90%, #deedfcca, transparent 86%),
+      linear-gradient(135deg, #f4f9fc, #edf7fa 55%, #edf0fb);
+  }
+  .sky::before {
+    background-image: radial-gradient(#6a90b2 .6px, transparent 1px);
+    background-size: 22px 22px;
+    mask-image: radial-gradient(ellipse 45% 68% at 50% 55%, #0001, #0003 68%, transparent);
+  }
+  .sky-heading h1 {
+    background: linear-gradient(115deg, #17314e 12%, #115075 62%, #087776) text;
+    letter-spacing: .035em;
+    font-weight: 720;
+  }
+  .sky-heading select { color-scheme: light; }
+  .sky-heading select:hover { color: var(--teal); }
+  .sky-heading option { color: var(--type); background: white; }
+  .sky-search, .sky-actions > div, .sky-actions > button {
+    background: var(--glass-bg);
+    border-color: var(--edge);
+    box-shadow: var(--day-raised);
+  }
+  .sky-search:hover, .sky-actions > button:hover { border-color: var(--edge-strong); }
+  .sky-search:focus-within {
+    background: white;
+    border-color: #358e96;
+    box-shadow: 0 0 0 3px #0b899416, 0 5px 20px #2c718417;
+  }
+  .sky-search:focus-within > svg { color: var(--teal); }
+  .sky-search kbd {
+    background: #f5f8fc;
+    color: var(--muted);
+    border-color: var(--edge);
+  }
+  .sky-search button.mr-open { color: var(--teal); background: #e5f5f4; }
+  .sky-search button.mr-open:hover { color: var(--accent-hover); background: #cdece9; }
+  .sky-actions > div button { color: var(--soft); }
+  .sky-actions button:hover { color: var(--teal); background: #f2fbfa; }
+  .sky-actions button[aria-pressed="true"] {
+    color: #006d6b;
+    background: #ddf3f1;
+    box-shadow: inset 0 0 0 1px #00746b17;
+    font-weight: 600;
+  }
+  .sky-actions .sky-merge svg { color: var(--accent-3); }
+  .sky-actions .sky-compare, .sky .sky-compare-node {
+    color: #904f06;
+    border-color: #d399474d;
+    background: #fff8ec;
+  }
+  .sky-actions .sky-compare:hover, .sky .sky-compare-node:hover {
+    color: #723f08;
+    background: #ffefd3;
+    border-color: #d3994777;
+  }
+
+  /* The overview, activity and feed flank the canvas. */
+  .sky-pane {
+    border-color: #567ca42b;
+    box-shadow: var(--glass-shadow);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .sky-pane:hover { border-color: #317e9e42; box-shadow: var(--glass-shadow-hover); }
+  .sky-pane h2 { font-weight: 660; }
+  .sky-pane h2 > svg { filter: none; stroke-width: 2; }
+  .sky-pane h2 .sky-pause { background: #f5f8fb; }
+  .sky-pane h2 .sky-pause:hover { border-color: var(--border-accent); background: var(--bg-selected); }
+  .sky-overview { background: radial-gradient(ellipse 80% 57% at 100% 0%, #e7f7fa88, transparent), var(--panel); }
+  .sky-numbers b, .sky-total b { text-shadow: none; color: #173751; }
+  .sky-numbers { container-type: inline-size; }
+  .sky-numbers:not([data-digits="1"],[data-digits="2"],[data-digits="3"],[data-digits="4"]) b {
+    font-size: min(9.3cqi, 32px);
+  }
+  .sky-numbers[data-digits="5"] b { font-size: min(11.7cqi, 36px); }
+  .sky-numbers div + div { padding-left: 17%; }
+  .sky-strip { height: 5px; background: #e6eef6; padding: 0; gap: 3px; box-shadow: none; }
+  .sky-strip:has(i) { background: none; }
+  .sky-strip i { opacity: .83; }
+  .sky-types button { font-weight: 500; color: #344b64; }
+  .sky-types button span {
+    box-shadow: none;
+    background: color-mix(in srgb, var(--tint) 10%, white);
+    transition: transform .18s var(--ease), background .18s var(--ease);
+  }
+  .sky-types button:is(:hover, [aria-pressed=true]) {
+    color: var(--tint);
+    background: color-mix(in srgb, var(--tint) 7%, white);
+  }
+  .sky-types button:is(:hover, [aria-pressed=true]) span {
+    color: white;
+    background: var(--tint);
+    transform: scale(1.04);
+  }
+  .sky-chart {
+    background: repeating-linear-gradient(transparent 0, transparent calc(33.33% - 1px), #2d608615 calc(33.33% - 1px), #2d608615 33.33%);
+  }
+  .sky-chart i {
+    background: linear-gradient(#359aa4, #84cec9);
+    box-shadow: none;
+    transform-origin: bottom;
+  }
+  .sky-chart [data-empty="true"] { background: #c7d6e7; }
+  .sky-chart button:last-child i:not([data-empty=true]),
+  .sky-chart button:is(:hover,:focus-visible) i:not([data-empty=true]) {
+    background: linear-gradient(#066b79, #1aafa4);
+    box-shadow: 0 2px 8px #00746b20;
+  }
+  .sky-feed p { color: #2c435b; }
+  @media (min-width: 1450px) and (min-height: 850px) {
+    .sky-feed p, .sky-types button, .sky-recommendation span { font-size: 14px; }
+    .sky-feed em, .sky-numbers span, .sky-total span { font-size: 13px; }
+    .sky-feed time, .sky-axis { font-size: 12px; }
+  }
+  .sky-feed button:is(:hover,.is-picked) p { color: var(--type); }
+  .sky-feed button:hover { background: color-mix(in srgb, var(--tint) 6%, transparent); }
+  .sky-feed button::before { background: #d8e4ef; }
+  .sky-feed button > span::before {
+    box-shadow: 0 0 0 3px white, 0 0 0 4px color-mix(in srgb, var(--tint) 20%, white);
+  }
+  .sky-feed button:hover > span::before {
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--tint) 15%, white);
+  }
+  .sky-feed em { font-weight: 600; }
+  .sky-suggestions { background: radial-gradient(ellipse at top left, #eeeaff, transparent 78%), var(--panel); }
+  .sky-suggestions h2 > svg, .sky-suggestions h2 button, .sky-suggestions > button > svg { color: var(--accent-3); }
+  .sky-recommendation span { color: #364460; }
+  .sky-recommendation:hover span { color: #58369b; }
+
+  /* Canvas tools and details */
+  .sky-controls, .sky-dock, .sky-notice, .sky-tooltip {
+    background: var(--glass-bg-strong);
+    border-color: var(--edge);
+    box-shadow: var(--glass-shadow);
+  }
+  .sky-controls button { color: var(--soft); }
+  .sky-controls button[aria-pressed=true] { background: var(--bg-selected); color: var(--teal); }
+  .sky-controls button:hover, .sky-notice button:hover { color: var(--accent-hover); background: #d9f0f1; }
+  .sky-dock button:first-of-type {
+    color: var(--accent-ink);
+    background: var(--accent-gradient);
+    box-shadow: none;
+  }
+  .sky-tooltip { border-color: color-mix(in srgb, var(--tip-tint) 32%, white); }
+  .sky-tooltip p { color: var(--type); }
+  .sky-tooltip-head i { box-shadow: none; }
+  .obs-inspector-head { background: linear-gradient(120deg, #ecf7f9, #f5f8ff); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html[data-theme="light"] .sky-pane { animation: daylight-enter .36s var(--ease) backwards; }
+  html[data-theme="light"] :is(.sky-activity,.sky-suggestions) { animation-delay: 65ms; }
+  html[data-theme="light"] .sky-chart i { animation: daylight-rise .48s var(--ease) .13s backwards; }
+}
+@keyframes daylight-enter {
+  from { opacity: 0; transform: translateY(7px); }
+}
+@keyframes daylight-rise {
+  from { transform: scaleY(0); }
+}

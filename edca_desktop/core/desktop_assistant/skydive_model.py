@@ -1411,7 +1411,7 @@ class SkydiveModelClient:
         cli_timeout = 45.0 if cfg.provider in ("codex", "antigravity", "dsh") else 20.0
         res = self.complete_prompt(
             "这是一次连通性检查，请仅简短回复 OK。",
-            system_prompt="你是 EDCA Skydive 屏幕助手，请用不超过 10 个字直接回复。",
+            system_prompt="你是 EDCA AI 助手，请用不超过 10 个字直接回复。",
             timeout_sec=cli_timeout,
             override_cfg=cfg,
             override_api_key=override_api_key,

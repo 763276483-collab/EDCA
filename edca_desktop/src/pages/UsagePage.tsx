@@ -18,17 +18,17 @@ const SOURCE_TABS: Array<{ key: UsageSourceKey; label: string }> = [
 ];
 
 const SOURCE_BADGE: Record<string, { label: string; color: string; bg: string }> = {
-  codex: { label: "Codex", color: "#A78BFA", bg: "rgba(167, 139, 250, 0.16)" },
-  antigravity: { label: "AG", color: "#38BDF8", bg: "rgba(56, 189, 248, 0.15)" },
-  dsh: { label: "DSH", color: "#5EEAD4", bg: "rgba(94, 234, 212, 0.15)" },
+  codex: { label: "Codex", color: "var(--accent-3)", bg: "var(--usage-badge-bg, rgba(167, 139, 250, 0.16))" },
+  antigravity: { label: "AG", color: "var(--accent-2)", bg: "var(--usage-badge-bg, rgba(56, 189, 248, 0.15))" },
+  dsh: { label: "DSH", color: "var(--accent)", bg: "var(--usage-badge-bg, rgba(94, 234, 212, 0.15))" },
 };
 
 const HEAT_COLORS = [
-  "rgba(148, 163, 184, 0.10)", // 0: empty
-  "rgba(94, 234, 212, 0.28)",  // 1
-  "rgba(94, 234, 212, 0.50)",  // 2
-  "rgba(56, 189, 248, 0.74)",  // 3
-  "#5EEAD4",                   // 4: peak
+  "var(--usage-heat-empty, rgba(148, 163, 184, 0.10))",
+  "var(--usage-heat-low, rgba(94, 234, 212, 0.28))",
+  "var(--usage-heat-mid, rgba(94, 234, 212, 0.50))",
+  "var(--usage-heat-high, rgba(56, 189, 248, 0.74))",
+  "var(--accent)",
 ];
 
 function fmtZhTokens(n: number): string {
@@ -370,7 +370,7 @@ export const UsagePage: React.FC = () => {
             </div>
           </div>
 
-          <div className="stat" style={{ ["--stat-accent" as string]: "#F5B041" }}>
+          <div className="stat" style={{ ["--stat-accent" as string]: "var(--usage-cost, #F5B041)" }}>
             <div className="stat-label">
               {source === "dsh" ? "实付费用" : source === "codex" ? "参考费用" : "费用汇总"}
             </div>
@@ -541,7 +541,7 @@ export const UsagePage: React.FC = () => {
                         x2={vw}
                         y1={vh - g * (vh - 14)}
                         y2={vh - g * (vh - 14)}
-                        stroke="rgba(148,163,184,0.12)"
+                        stroke="var(--usage-grid, rgba(148,163,184,0.12))"
                         strokeDasharray="4 4"
                       />
                     ))}
@@ -557,7 +557,7 @@ export const UsagePage: React.FC = () => {
                           width={barW}
                           height={h}
                           rx={3}
-                          fill={w.tokens > 0 ? "#5EEAD4" : "rgba(148,163,184,0.12)"}
+                          fill={w.tokens > 0 ? "var(--accent)" : "var(--usage-grid, rgba(148,163,184,0.12))"}
                           style={{ cursor: w.tokens > 0 ? "pointer" : "default" }}
                           onMouseMove={(e) =>
                             handleMove(e, `${w.startLabel} ~ ${w.endLabel}`, [
@@ -611,8 +611,8 @@ export const UsagePage: React.FC = () => {
                     <svg viewBox={`0 0 ${vw} ${vh + 22}`} style={{ width: "100%", height: "100%", overflow: "visible" }}>
                       <defs>
                         <linearGradient id="usageCumGrad" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor="#5EEAD4" stopOpacity="0.42" />
-                          <stop offset="100%" stopColor="#5EEAD4" stopOpacity="0.02" />
+                          <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.42" />
+                          <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.02" />
                         </linearGradient>
                       </defs>
                       {[0.25, 0.5, 0.75, 1].map((g) => (
@@ -622,19 +622,19 @@ export const UsagePage: React.FC = () => {
                           x2={vw}
                           y1={vh - g * (vh - 18)}
                           y2={vh - g * (vh - 18)}
-                          stroke="rgba(148,163,184,0.12)"
+                          stroke="var(--usage-grid, rgba(148,163,184,0.12))"
                           strokeDasharray="4 4"
                         />
                       ))}
                       <path d={areaPath} fill="url(#usageCumGrad)" />
-                      <path d={linePath} fill="none" stroke="#5EEAD4" strokeWidth={2.4} strokeLinejoin="round" />
+                      <path d={linePath} fill="none" stroke="var(--accent)" strokeWidth={2.4} strokeLinejoin="round" />
                       {pts.map((p) => (
                         <circle
                           key={p.day}
                           cx={p.x}
                           cy={p.y}
                           r={4}
-                          fill="#5EEAD4"
+                          fill="var(--accent)"
                           fillOpacity={0.01}
                           style={{ cursor: "pointer" }}
                           onMouseMove={(e) =>
@@ -694,7 +694,7 @@ export const UsagePage: React.FC = () => {
             <div className="usage-models">
               {report.models.map((m) => {
                 const widthPct = Math.max(0.8, Math.min(100, (m.tokens / maxModelTokens) * 100));
-                const badge = SOURCE_BADGE[m.source] || { label: m.source_label, color: "#a78bfa", bg: "rgba(139,92,246,0.16)" };
+                const badge = SOURCE_BADGE[m.source] || { label: m.source_label, color: "var(--accent-3)", bg: "var(--usage-badge-bg, rgba(139,92,246,0.16))" };
                 return (
                   <div
                     key={`${m.source}:${m.model}`}
@@ -742,7 +742,7 @@ export const UsagePage: React.FC = () => {
                         className="progress-bar"
                         style={{
                           width: `${widthPct}%`,
-                          background: `linear-gradient(90deg, ${badge.color}66 0%, ${badge.color} 100%)`,
+                          background: `linear-gradient(90deg, color-mix(in srgb, ${badge.color} 40%, transparent), ${badge.color})`,
                         }}
                       />
                     </div>

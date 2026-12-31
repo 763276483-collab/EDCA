@@ -1,4 +1,4 @@
-/* Desktop memory map. Keep the sky dark under both application themes. */
+/* Desktop memory map. The daylight palette lives in daylight.css. */
 .sky {
   --pad: clamp(16px, 1.8vw, 40px);
   --inset: clamp(15px, 1.38vw, 26px);

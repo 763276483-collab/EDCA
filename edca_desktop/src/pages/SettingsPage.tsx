@@ -456,12 +456,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
     if (action === "screen_on_request" && value === true) {
       if (!externalVision || !window.confirm(
-        "开启「问时截一张屏幕」？\n\n每次你明确询问屏幕内容时，Skydive 会将前台窗口所在显示器的一张完整截图发送给当前外部视觉模型。画面可能包含其他窗口和通知。\n\n无需逐个授权应用。此开关不会开启自动看屏或授予键鼠操控权限。"
+        "开启「问时截一张屏幕」？\n\n每次你明确询问屏幕内容时，AI 助手会将前台窗口所在显示器的一张完整截图发送给当前外部视觉模型。画面可能包含其他窗口和通知。\n\n无需逐个授权应用。此开关不会开启自动看屏或授予键鼠操控权限。"
       )) return;
     }
     if (action === "screen_context" && value === true) {
       if (!screenOnRequest || !codexVision || !window.confirm(
-        "开启「自动看屏」？\n\n在当前和后续 Skydive 会话中，画面短暂稳定后就会向 Codex 发送首张整屏截图。切换应用或页面后，画面有变化就会自动发图，无需提问。\n\n截图包含前台窗口所在的整块屏幕，可能泄露其他窗口、通知等私人内容。系统会限制发送频率，仍会额外消耗模型额度。\n\n看屏时，只有明确指向某处才会读取鼠标位置。关闭自动看屏或 Skydive 即停止自动发送。"
+        "开启「自动看屏」？\n\n在当前和后续 AI 助手会话中，画面短暂稳定后就会向 Codex 发送首张整屏截图。切换应用或页面后，画面有变化就会自动发图，无需提问。\n\n截图包含前台窗口所在的整块屏幕，可能泄露其他窗口、通知等私人内容。系统会限制发送频率，仍会额外消耗模型额度。\n\n看屏时，只有明确指向某处才会读取鼠标位置。关闭自动看屏或 AI 助手即停止自动发送。"
       )) return;
     }
     setAssistantBusy(true);
@@ -473,16 +473,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         await loadAssistant();
         setAssistantNotice(
           !nextOn
-            ? "已关闭 Skydive 并释放热键、麦克风与屏幕悬浮球。"
+            ? "已关闭 AI 助手并释放热键、麦克风与屏幕悬浮球。"
             : r?.reused
             ? "已保留当前会话的收音和看屏方式。"
             : r?.status?.mic_enabled === false
-            ? "Skydive 已开启，当前只能使用悬浮输入条。请检查语音模型和麦克风。"
+            ? "AI 助手已开启，当前只能使用悬浮输入条。请检查语音模型和麦克风。"
             : r?.hotkey_conflict
-            ? "Skydive 已开启，但当前按键热键有冲突，请在下方切换热键。"
+            ? "AI 助手已开启，但当前按键热键有冲突，请在下方切换热键。"
             : r?.status?.continuous_voice
-            ? "Skydive 已开启连续说话。按 Ctrl+Alt+Esc 中断操作。"
-            : "Skydive 已开启。点击小球或下方按钮可打开悬浮输入条，按住热键说话，Ctrl+Alt+Esc 随时中断。"
+            ? "AI 助手已开启连续说话。按 Ctrl+Alt+Esc 中断操作。"
+            : "AI 助手已开启。点击小球或下方按钮可打开悬浮输入条，按住热键说话，Ctrl+Alt+Esc 随时中断。"
         );
       } else if (action === "reset_overlay_positions") {
         const result = await edcaApi.patchDesktopAssistantConfig({
@@ -568,7 +568,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         });
         await edcaApi.showDesktopAssistant();
         await loadAssistant();
-        setAssistantNotice("已回退并打开旧版测试便笺悬浮窗（Skydive 独立进程已关闭）。");
+        setAssistantNotice("已回退并打开旧版测试便笺悬浮窗（AI 助手独立进程已关闭）。");
       } else {
         const result = await edcaApi.patchDesktopAssistantConfig({ ["desktop_assistant_" + action]: value });
         const saved: AssistantStatus | undefined = result?.status;
@@ -622,7 +622,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <div className="sky-head">
               <div className="sky-brand">
                 <span className="sky-mark"><AudioLines size={22} aria-hidden="true" /></span>
-                <h3 className="settings-section-title">Skydive</h3>
+                <h3 className="settings-section-title">AI 助手</h3>
                 {assistant && <span role="status" className={listening ? "sky-live on" : "sky-live"}>{statusLabel}</span>}
               </div>
               {assistant && <div className="sky-settings-actions">
@@ -633,7 +633,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   onClick={() => void changeAssistant("skydive_stop")}>
                   <Square size={11} fill="currentColor" aria-hidden="true" /> 停止操作
                 </button>}
-                <ToggleSwitch checked={Boolean(sky?.active)} ariaLabel="Skydive" disabled={assistantBusy || (staleVision && !sky?.active)}
+                <ToggleSwitch checked={Boolean(sky?.active)} ariaLabel="AI 助手" disabled={assistantBusy || (staleVision && !sky?.active)}
                   onChange={(v) => void changeAssistant("skydive_toggle", v)} />
               </div>}
             </div>
@@ -649,7 +649,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               {screenContext && !temporaryMode && <div className="sky-tools">
                 <span className="sky-help" role="status">
                   <strong>自动看屏 · {contextLabel}</strong>{" "}
-                  {!codexVision ? "自动看屏仅支持 Codex，请在模型设置中切换后重新开启 Skydive。"
+                  {!codexVision ? "自动看屏仅支持 Codex，请在模型设置中切换后重新开启 AI 助手。"
                     : !screenOnRequest ? "看屏权限不完整，自动发送已暂停。"
                     : staleVision ? "无法确认是否仍在发图，请检查本机后台。"
                     : sky?.active && sky.manual_screen_pause ? "可在控制面板恢复。明确询问画面时仍可能发送整屏截图。"
@@ -657,7 +657,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     : sky?.active && sky.screen_context_state === "protected" ? "当前画面受保护，请切换到普通应用。"
                     : yieldedPreload ? "已优先处理你的指令。切换页面后会继续自动看屏。"
                     : sky?.active ? "画面变化后可能自动发送整屏截图。"
-                    : "开启 Skydive 后会自动发送整屏截图。"}
+                    : "开启 AI 助手后会自动发送整屏截图。"}
                 </span>
                 <button type="button" className="btn" disabled={assistantBusy}
                   onClick={() => void changeAssistant("screen_context", false)}>关闭自动看屏</button>
@@ -790,7 +790,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <p className="sky-help">免按键时最多再接 4 轮，每轮等 20 秒。打开 B 站后说「然后搜猫咪」，提问后说「举个例子」。</p>
                   <p className="sky-help">说「结束对话」清空上下文。新的读屏请求或复杂操作仍需先叫「{savedWakeWord}」。</p>
                 </div>
-                <ToggleSwitch ariaLabel="Skydive 连续对话" disabled={assistantBusy}
+                <ToggleSwitch ariaLabel="AI 助手连续对话" disabled={assistantBusy}
                   checked={assistant.followup ?? true} onChange={(v) => void changeAssistant("followup", v)} />
               </div>
               {sky?.active && sky.voice_filter && <div className="sky-session" aria-label="本次会话的语音统计">
@@ -1162,7 +1162,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       <div className="settings-row-title">按需外部视觉定位</div>
                       <div className="settings-row-sub">开启后，当前视觉模型可接收截图。试说「{savedWakeWord}，请圈出论文中的公式二并解释」。独立指针只作标注，说「清除标注」即可收起。</div>
                     </div>
-                    <ToggleSwitch checked={externalVision} ariaLabel="Skydive 外部视觉" disabled={assistantBusy}
+                    <ToggleSwitch checked={externalVision} ariaLabel="AI 助手外部视觉" disabled={assistantBusy}
                       onChange={(v) => void changeAssistant("external_vision", v)} />
                   </div>
                   <div className="settings-row" id="skydive-screen-on-request">
@@ -1185,12 +1185,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     <div>
                       <div className="settings-row-title">自动看屏{screenContext && " · " + contextLabel}</div>
                       <div className="settings-row-sub">
-                        仅在 Skydive 会话期间工作。画面短暂稳定后，自动向 Codex 发送首张整屏截图。
+                        仅在 AI 助手会话期间工作。画面短暂稳定后，自动向 Codex 发送首张整屏截图。
                         切换应用或页面后，画面有变化就会自动发图。系统会限制频率，但仍可能发送私人内容并额外消耗模型额度。
                       </div>
                       <div className="settings-row-sub">
                         本机跟踪前台窗口和画面变化，不记录按键。可直接问「{savedWakeWord}，这是什么意思？」
-                        看屏时，只有明确指向某处才会读取鼠标位置。关闭此项或 Skydive 即停止自动发送。
+                        看屏时，只有明确指向某处才会读取鼠标位置。关闭此项或 AI 助手即停止自动发送。
                       </div>
                       {!codexVision && <div className="settings-row-sub">自动看屏仅支持 Codex，请先在模型设置中选择并保存 Codex。</div>}
                       {!screenOnRequest && <div className="settings-row-sub">
@@ -1262,7 +1262,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       <div className="settings-row-title">允许 ChatGPT 通过远程 MCP 发送提示</div>
                       <div className="settings-row-sub">已连接的客户端可查询状态、发送文字提示和停止任务，不会共享屏幕或窗口内容。</div>
                     </div>
-                    <ToggleSwitch checked={Boolean(assistant.remote_enabled)} ariaLabel="Skydive 远程 MCP"
+                    <ToggleSwitch checked={Boolean(assistant.remote_enabled)} ariaLabel="AI 助手远程 MCP"
                       onChange={(v) => void changeAssistant("remote_enabled", v)} />
                   </div>
                 </section>}
@@ -1275,7 +1275,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </div>
                     <select
                       className="skydive-model-select sky-key-select"
-                      aria-label="Skydive 按住说话热键"
+                      aria-label="AI 助手按住说话热键"
                       value={assistant.ptt_hotkey || "F8"}
                       disabled={assistantBusy}
                       onChange={(e) => void changeAssistant("ptt_hotkey", e.target.value)}
@@ -1303,8 +1303,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       <div className="settings-row-title">兼容回退（旧版测试便笺原型）</div>
                       <div className="settings-row-sub">
                         {showLegacyFallback
-                          ? "仅用于回退调试旧版空白便笺；切换时会关闭 Skydive 独立进程，无需迁移记忆库。"
-                          : "已收纳为回退选项，日常直接使用 Skydive 即可。"}
+                          ? "仅用于回退调试旧版空白便笺；切换时会关闭 AI 助手独立进程，无需迁移记忆库。"
+                          : "已收纳为回退选项，日常直接使用 AI 助手即可。"}
                       </div>
                     </div>
                     {showLegacyFallback ? (

@@ -101,6 +101,52 @@
 .sd-event span:last-child { text-align:right; font-variant-numeric:tabular-nums; }
 .sd-ok { color:var(--accent); }
 .sd-no-events { padding:16px 0; }
+
+/* Light surfaces and a darker spectrum for the translucent voice waveform. */
+html[data-theme="light"] .sd-dialog {
+  border-color:var(--border-hairline);
+  box-shadow:var(--rim),var(--shadow-lg);
+}
+html[data-theme="light"] .sd-dialog::backdrop { background:rgba(32,54,75,.22); }
+html[data-theme="light"] .sd-side {
+  color:var(--ink-primary);
+  border-color:var(--border-hairline);
+  background:radial-gradient(ellipse at 50% 22%,var(--bg-paper),transparent 47%),
+             linear-gradient(160deg,#eff9f7 0%,#e4f3f2 44%,#edf2fa 100%);
+}
+html[data-theme="light"] .sd-logo svg,
+html[data-theme="light"] .sd-status.on { color:var(--accent); }
+html[data-theme="light"] .sd-wave stop { stop-color:var(--accent-2); }
+html[data-theme="light"] .sd-wave stop:nth-child(3) { stop-color:var(--accent); }
+html[data-theme="light"] .sd-wave stop:nth-child(n+4) { stop-color:#6863b6; }
+html[data-theme="light"] .sd-status i {
+  background:var(--ink-muted); box-shadow:0 0 0 4px var(--bg-subtle);
+}
+html[data-theme="light"] .sd-status.on i {
+  background:var(--accent); box-shadow:0 0 0 4px var(--accent-soft);
+}
+html[data-theme="light"] .sd-info div,
+html[data-theme="light"] .sd-side .sd-side-links button { color:var(--ink-secondary); }
+html[data-theme="light"] .sd-info b { color:var(--ink-primary); }
+html[data-theme="light"] .sd-side .sd-side-links { border-color:var(--border-hairline); }
+html[data-theme="light"] .sd-side-links button svg:last-child { color:var(--ink-muted); }
+html[data-theme="light"] .sd-side .sd-side-links button:hover,
+html[data-theme="light"] .sd-tabs button:not([aria-pressed=true]):hover {
+  background:var(--glass-bg); color:var(--accent);
+}
+html[data-theme="light"] .sd-tabs button[aria-pressed=true] {
+  background:var(--bg-paper); color:var(--accent); box-shadow:var(--shadow-sm);
+}
+html[data-theme="light"] .sd-launch .sd-start:hover:not(:disabled) { box-shadow:var(--shadow-sm); }
+@media (prefers-reduced-motion:no-preference) {
+  html[data-theme="light"] .sd-dialog[open] { animation:sd-panel-in 180ms var(--ease); }
+  html[data-theme="light"] .sd-start > svg { transition:transform 150ms var(--ease); }
+  html[data-theme="light"] .sd-start:not(:disabled):hover > svg { transform:translateX(2px); }
+}
+@keyframes sd-panel-in { from { opacity:0; transform:translateY(5px); } }
+@media (prefers-reduced-motion:reduce) {
+  html[data-theme="light"] .sd-wave.listening { animation:none; }
+}
 @media(max-height:660px) {
   .sd-side .sd-wave { max-height:58px; margin-block:-5px; }
   .sd-panel { min-height:455px; }

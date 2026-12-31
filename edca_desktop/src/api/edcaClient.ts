@@ -611,6 +611,8 @@ export interface OverlayTextStyle {
 }
 
 export const edcaApi = {
+  workflow: <T,>(method: string, suffix = "", body?: unknown) =>
+    req<T>(method, "/api/workflows" + suffix, body),
   studyAgents: () => req<{agents: {agent_type: string; display_name: string}[]}>("GET", "/api/study/agents"),
   studyModels: (agent: string) => req<GroupModelsResponse>("GET", "/api/study/models?agent_type=" + encodeURIComponent(agent)),
   studyTurn: (key: string, method: "GET" | "POST" | "DELETE", body?: {agent:string;model:string;prompt:string}) =>

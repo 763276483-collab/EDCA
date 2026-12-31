@@ -1,18 +1,20 @@
 import { disk, randomStream, tau } from "./constellation";
 
-let cachedGalaxyTile: HTMLCanvasElement | null = null;
+const galaxyTiles = new Map<boolean, HTMLCanvasElement>();
 
-// Only the faint, non-interactive nebula & dust are procedural. Cached once per session
+// Only the faint, non-interactive nebula & dust are procedural. Cached once per theme
 // so switching spaces or tabs never regenerates 58,000+ dust points.
-export function galaxyTexture(): HTMLCanvasElement {
-  if (cachedGalaxyTile) return cachedGalaxyTile;
+export function galaxyTexture(light = false): HTMLCanvasElement {
+  const cached = galaxyTiles.get(light);
+  if (cached) return cached;
   const tile = document.createElement("canvas");
   tile.width = 1800;
   tile.height = 1400;
   const c = tile.getContext("2d")!;
   c.translate(900, 700);
   c.scale(2, 2);
-  c.globalCompositeOperation = "lighter";
+  // Layer transparent pigment over a pale sky. Additive light would wash it out.
+  c.globalCompositeOperation = light ? "source-over" : "lighter";
   const rand = randomStream("edca-milky-way");
   const noise = () => rand() + rand() + rand() + rand() - 2;
   const plume = (x: number, y: number, r: number, color: string, alpha: number) => {
@@ -26,20 +28,23 @@ export function galaxyTexture(): HTMLCanvasElement {
     c.fillRect(x - r, y - r, r * 2, r * 2);
   };
 
-  // Deep ambient galactic halo (cool sapphire, cyan & muted violet depth)
+  // A tilted atmospheric wash and a brighter center.
   c.save();
   c.rotate(-0.28);
   c.scale(1, 0.64);
-  plume(0, 0, 445, "#153b78", 0.44);
-  plume(-122, 10, 278, "#4c35a6", 0.25);
-  plume(148, -12, 268, "#0f6e94", 0.31);
-  plume(28, 72, 210, "#1d4e89", 0.16);
+  plume(0, 0, 445, light ? "#c2e2ff" : "#153b78", 0.44);
+  plume(-122, 10, 278, light ? "#b6b5ff" : "#4c35a6", 0.25);
+  plume(148, -12, 268, light ? "#73e1eb" : "#0f6e94", 0.31);
+  plume(28, 72, 210, light ? "#fcfdff" : "#1d4e89", 0.16);
   c.restore();
 
   // Four logarithmic spiral nebula arms with layered starlight dust
+  const armColors = light
+    ? ["#27becd", "#5b92ee", "#9082e5", "#389bda"]
+    : ["#58d4ff", "#6e8bff", "#9c7aff", "#3fa3ff"];
   for (let arm = 0; arm < 4; arm++) {
     const bright = arm % 2 === 0;
-    const armColor = ["#58d4ff", "#6e8bff", "#9c7aff", "#3fa3ff"][arm];
+    const armColor = armColors[arm];
     const offset = (arm * tau) / 4 + 1.32;
     for (let j = 0; j < 205; j++) {
       const r = 0.08 + rand() * 1.02;
@@ -59,8 +64,9 @@ export function galaxyTexture(): HTMLCanvasElement {
       const p = disk(r, angle);
       const size = 0.32 + rand() ** 5 * 1.38;
       // Subtle cool-white & faint warm core dust accents
-      c.fillStyle =
-        r < 0.26 && j % 17 === 0 ? "#ffe7c2" : j % 3 ? armColor : "#e6f3ff";
+      c.fillStyle = light
+        ? j % 4 ? "#ffffff" : "#5999cd"
+        : r < 0.26 && j % 17 === 0 ? "#ffe7c2" : j % 3 ? armColor : "#e6f3ff";
       c.globalAlpha =
         (bright ? 0.65 : 0.4) * (1 - r * 0.67) * Math.min(1, r * 4.1) * (0.2 + rand() * 0.8);
       c.fillRect(p.x + noise() * 12, p.y + noise() * 12, size, size);
@@ -70,22 +76,22 @@ export function galaxyTexture(): HTMLCanvasElement {
   // Luminous core bloom with crisp warm-white pinpoint nucleus
   c.rotate(-0.28);
   c.scale(1, 0.64);
-  plume(0, 0, 142, "#5ec2ff", 0.25);
-  plume(0, 0, 66, "#8de0ff", 0.34);
-  plume(0, 0, 26, "#e8f6ff", 0.66);
+  plume(0, 0, 142, light ? "#f3fbff" : "#5ec2ff", light ? 0.4 : 0.25);
+  plume(0, 0, 66, light ? "#fffefa" : "#8de0ff", light ? 0.8 : 0.34);
+  plume(0, 0, 26, light ? "#ffffff" : "#e8f6ff", 0.66);
   plume(0, 0, 10, "#fff8ec", 0.48);
 
-  cachedGalaxyTile = tile;
+  galaxyTiles.set(light, tile);
   return tile;
 }
 
-export function drawOrbits(c: CanvasRenderingContext2D, scale: number) {
+export function drawOrbits(c: CanvasRenderingContext2D, scale: number, light = false) {
   c.save();
   c.rotate(-0.28);
 
   // Subtle inner reference ellipse
   c.lineWidth = 0.75 / scale;
-  c.strokeStyle = "#7dd3fc16";
+  c.strokeStyle = light ? "#3877a434" : "#7dd3fc16";
   c.setLineDash([1.5 / scale, 8 / scale]);
   c.beginPath();
   c.ellipse(0, 0, 224, 150, 0, 0, tau);
@@ -93,7 +99,7 @@ export function drawOrbits(c: CanvasRenderingContext2D, scale: number) {
 
   // Primary dashed orbit
   c.lineWidth = 0.85 / scale;
-  c.strokeStyle = "#80d4ff36";
+  c.strokeStyle = light ? "#23779f66" : "#80d4ff36";
   c.setLineDash([2.2 / scale, 6 / scale]);
   c.beginPath();
   c.ellipse(0, 0, 365, 244, 0, 0, tau);
@@ -101,7 +107,7 @@ export function drawOrbits(c: CanvasRenderingContext2D, scale: number) {
 
   // Outer calibrated astrolabe ring
   c.setLineDash([]);
-  c.strokeStyle = "#7bcafa22";
+  c.strokeStyle = light ? "#4280aa45" : "#7bcafa22";
   c.beginPath();
   c.ellipse(0, 0, 386, 259, 0, 0, tau);
   c.stroke();
@@ -110,7 +116,9 @@ export function drawOrbits(c: CanvasRenderingContext2D, scale: number) {
     const a = (tau * i) / 180;
     const major = i % 15 === 0;
     const l = major ? 8.5 : 3;
-    c.strokeStyle = major ? "#9fe3ff7a" : "#8ebff12a";
+    c.strokeStyle = light
+      ? major ? "#28729499" : "#4b85ad68"
+      : major ? "#9fe3ff7a" : "#8ebff12a";
     c.lineWidth = (major ? 0.95 : 0.7) / scale;
     const ca = Math.cos(a);
     const sa = Math.sin(a);
@@ -121,11 +129,11 @@ export function drawOrbits(c: CanvasRenderingContext2D, scale: number) {
     if (i % 30 === 0) {
       const nx = 365 * ca;
       const ny = 244 * sa;
-      c.fillStyle = "#63e8da30";
+      c.fillStyle = light ? "#52bac438" : "#63e8da30";
       c.beginPath();
       c.arc(nx, ny, 4.2 / scale, 0, tau);
       c.fill();
-      c.fillStyle = "#b8eeff";
+      c.fillStyle = light ? "#2a80a2" : "#b8eeff";
       c.beginPath();
       c.arc(nx, ny, 1.55 / scale, 0, tau);
       c.fill();

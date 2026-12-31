@@ -294,6 +294,7 @@
   margin: 6px 0 0 20px;
 }
 .threadTitle {
+  grid-row: 1;
   grid-column: 2/-1;
   min-width: 0;
   background: var(--bg-app);

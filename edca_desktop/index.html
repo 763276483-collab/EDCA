@@ -3,10 +3,21 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="theme-color" content="#070b13" />
+    <style>
+      html { background: #070a11; }
+      html[data-theme="light"] { background: #f2f6fa; }
+    </style>
     <script>
       (() => {
         const root = document.documentElement;
         const bar = document.querySelector('meta[name="theme-color"]');
+        // Paint the previous appearance until settings arrive from the local service.
+        try {
+          const mode = localStorage.getItem("edca.appearance") || "system";
+          if (mode === "light" || (mode === "system" && matchMedia("(prefers-color-scheme: light)").matches)) {
+            root.dataset.theme = "light";
+          }
+        } catch { /* Local storage is optional in embedded windows. */ }
         const sync = () => {
           bar.content = root.dataset.theme === "light" ? "#f9fbff" : "#070b13";
         };
@@ -31,7 +42,7 @@
       content="Local-first, privacy-preserving, cross-agent long-term memory observatory with associative neural visualization and verifiable memory fusion."
     />
   </head>
-  <body style="background:#070A11;color:#E6ECF8;margin:0;">
+  <body style="margin:0;">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

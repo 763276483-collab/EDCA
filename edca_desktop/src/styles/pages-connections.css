@@ -400,3 +400,17 @@
     justify-content: flex-start;
   }
 }
+
+html[data-theme="light"] .conn-page {
+  background: radial-gradient(ellipse at 12% 0, var(--aurora-b), transparent 52%), var(--bg-app);
+  animation: edca-fade-in 180ms var(--ease) both;
+}
+
+html[data-theme="light"] .conn-page .conn-agent:is(:hover, :focus-within) {
+  border-color: var(--border-accent);
+  box-shadow: var(--shadow-sm);
+}
+
+html[data-theme="light"] .conn-page .conn-cap-off {
+  border-color: var(--border-strong);
+}

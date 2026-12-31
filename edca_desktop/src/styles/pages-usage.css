@@ -275,3 +275,38 @@
   border: 1px solid rgba(251, 113, 133, 0.35);
   color: var(--status-err);
 }
+
+/* Keep the heatmap and its legend on one ordered scale in daylight. */
+html[data-theme="light"] .usage-page {
+  --usage-heat-empty: var(--bg-subtle);
+  --usage-heat-low: color-mix(in srgb, var(--accent) 22%, var(--bg-paper));
+  --usage-heat-mid: color-mix(in srgb, var(--accent) 44%, var(--bg-paper));
+  --usage-heat-high: color-mix(in srgb, var(--accent) 70%, var(--bg-paper));
+  --usage-grid: var(--border-hairline);
+  --usage-cost: var(--status-warn);
+  --usage-badge-bg: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+html[data-theme="light"] .usage-source-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+html[data-theme="light"] .usage-source-dot {
+  box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 10%, transparent);
+}
+
+html[data-theme="light"] .usage-heat-cell.has-data:hover {
+  transform: none;
+  box-shadow: 0 0 0 1px var(--bg-paper), 0 0 0 2px var(--accent);
+}
+
+html[data-theme="light"] .usage-error {
+  border-color: color-mix(in srgb, var(--status-err) 25%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme="light"] .usage-source-card:hover {
+    transform: none;
+  }
+}

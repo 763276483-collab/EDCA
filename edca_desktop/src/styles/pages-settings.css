@@ -709,3 +709,50 @@
   .settings-nav h3 { margin-block:14px 4px; }
   .settings-nav button { padding-block:8px; }
 }
+
+html[data-theme="light"] .settings-nav label {
+  background: var(--bg-paper);
+}
+
+html[data-theme="light"] .settings-nav button[aria-current] {
+  background: var(--bg-selected);
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+html[data-theme="light"] .settings-section-card::before {
+  background: linear-gradient(90deg, transparent, var(--border-accent), transparent);
+  opacity: 0.35;
+}
+
+html[data-theme="light"] .settings-tool-card:hover {
+  background: var(--bg-paper);
+  box-shadow: var(--shadow-sm);
+  transform: none;
+}
+
+html[data-theme="light"] .sky-segment {
+  background: var(--bg-subtle);
+  border-color: var(--border-hairline);
+}
+
+html[data-theme="light"] .sky-segment button[aria-pressed="true"] {
+  background: var(--bg-paper);
+  box-shadow: var(--shadow-sm);
+  font-weight: 600;
+}
+
+html[data-theme="light"] .sky-segment button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+html[data-theme="light"] .skydive-diag-banner {
+  background: var(--status-warn-bg);
+  border-color: color-mix(in srgb, var(--status-warn) 25%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-theme="light"] .settings-tool-card:hover .settings-tool-when svg {
+    transform: none;
+  }
+}

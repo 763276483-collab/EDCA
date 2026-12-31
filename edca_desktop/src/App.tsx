@@ -38,6 +38,7 @@ const FusionWorkbenchPage = lazy(() => import("./pages/FusionWorkbenchPage").the
 const ConnectionsPage = lazy(() => import("./pages/ConnectionsPage").then((m) => ({ default: m.ConnectionsPage })));
 const DeviceLinkPage = lazy(() => import("./pages/DeviceLinkPage").then((m) => ({ default: m.DeviceLinkPage })));
 const ToolLibrary = lazy(() => import("./pages/ToolLibrary"));
+const WorkflowPage = lazy(() => import("./pages/WorkflowPage"));
 const ToolsPage = lazy(() => import("./pages/ToolsPage"));
 const GroupChatPage = lazy(() => import("./pages/GroupChatPage").then((m) => ({ default: m.GroupChatPage })));
 const ExperienceCenter = lazy(() => import("./pages/ExperienceCenter").then(m=>({default:m.ExperienceCenter})));
@@ -58,6 +59,7 @@ const LazyFallback: React.FC = () => (
 const TOP_NAV = [
   ["starfield", "记忆星空"],
   ["groups", "群聊协作"],
+  ["workflows", "工作流"],
   ["tools", "工具库"],
   ["experience", "经验中心"],
   ["usage", "用量统计"],
@@ -89,7 +91,14 @@ const SETTINGS_TOOL_META: Record<SettingsToolKey, { title: string; hint: string 
 
 export const App: React.FC = () => {
   const [studyOpen, setStudyOpen] = useState(false);
-  const [nav, setNav] = useState<NavKey>(window.location.hash === "#tools" ? "tools" : "starfield");
+  const [nav, setNav] = useState<NavKey>(window.location.hash === "#tools" ? "tools" : window.location.hash === "#workflows" ? "workflows" : "starfield");
+  const workflowDirty = useRef(false);
+  const leaveWorkflow = useCallback(() => {
+    if (!workflowDirty.current) return true;
+    if (!window.confirm("离开会丢失尚未保存的工作流修改，确定离开？")) return false;
+    workflowDirty.current = false;
+    return true;
+  }, []);
   const [settingsTool, setSettingsTool] = useState<SettingsToolKey | null>(null);
   const [initialSession, setInitialSession] = useState<string | undefined>(undefined);
 
@@ -164,16 +173,27 @@ export const App: React.FC = () => {
 
   const [settingsJump, setSettingsJump] = useState<{ target: SettingsTarget } | null>(null);
   const openSkydiveSettings = useCallback((target: SettingsTarget) => {
+    if (!leaveWorkflow()) return;
     setStudyOpen(false);
     setNav("settings");
     setSettingsTool(null);
     setSettingsJump({target});
-  }, []);
+  }, [leaveWorkflow]);
 
-  const applyTheme = useCallback((t: string) => {
-    const resolved = t === "light" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", resolved);
-  }, []);
+  const [theme, applyTheme] = useState<string | null>(null);
+  React.useLayoutEffect(() => {
+    if (!theme) return;
+    const system = window.matchMedia("(prefers-color-scheme: light)");
+    const sync = () => {
+      const light = theme === "light" || (theme === "system" && system.matches);
+      document.documentElement.dataset.theme = light ? "light" : "dark";
+    };
+    sync();
+    try { localStorage.setItem("edca.appearance", theme); } catch { /* Storage may be disabled. */ }
+    if (theme !== "system") return;
+    system.addEventListener("change", sync);
+    return () => system.removeEventListener("change", sync);
+  }, [theme]);
 
   const changingHost = useRef(false);
   const clearMemoryView = useCallback((reset: boolean) => {
@@ -568,7 +588,7 @@ export const App: React.FC = () => {
     setShowAddModal(false);
     const fresh = await refreshGraph();
     const saved = fresh?.find(m => m.memory_id === res.memory?.memory_id && m.space_id === newMemSpace);
-    if (saved) {
+    if (saved && nav !== "workflows") {
       inspectNode(saved);
       setNav("starfield");
     }
@@ -582,6 +602,7 @@ export const App: React.FC = () => {
       {/* Strict 3-Zone Top Navigation Bar */}
       <header className="obs-topbar">
         <button className="obs-brand" onClick={() => {
+          if (!leaveWorkflow()) return;
           setNav("starfield"); void refreshGraph({ silent: hasLoadedGraph.current });
         }}>
           <img src="/icon.svg" alt="EDCA" width={28} height={28} style={{ borderRadius: 8, flexShrink: 0 }} />
@@ -594,7 +615,9 @@ export const App: React.FC = () => {
             <button
               key={key}
               className={`obs-nav-link ${nav === key ? "active" : ""}`}
+              aria-current={nav === key ? "page" : undefined}
               onClick={() => {
+                if (key !== nav && !leaveWorkflow()) return;
                 setStudyOpen(false);
                 setNav(key);
                 if (key === "settings") { setSettingsTool(null); setSettingsJump(null); }
@@ -618,7 +641,7 @@ export const App: React.FC = () => {
               className="obs-status-badge"
               style={{ cursor: "pointer", borderColor: "var(--accent)", color: "var(--accent)" }}
               title="当前为副电脑模式，点击切换角色或查看主电脑连接状态"
-              onClick={() => setNav("device-link")}
+              onClick={() => { if (leaveWorkflow()) setNav("device-link"); }}
             >
               <span className="obs-status-dot" />
               {health?.remote_target_host ? `副电脑 → ${health.remote_target_host}` : "副电脑模式（待选主电脑）"}
@@ -646,7 +669,7 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
-      {health&&<BriefNotice show={nav!=="experience"} open={()=>setNav("experience")}/>}
+      {health&&<BriefNotice show={nav!=="experience"} open={()=>{if(leaveWorkflow())setNav("experience")}}/>}
 
       <div className="obs-workspace">
         {/* Memory map and the selected memory inspector */}
@@ -1206,6 +1229,9 @@ export const App: React.FC = () => {
               ? <ToolsPage onBack={() => setStudyOpen(false)} />
               : <ToolLibrary onStudy={() => setStudyOpen(true)} />)}
             {nav === "groups" && <GroupChatPage spaces={spaces} />}
+            {nav === "workflows" && <WorkflowPage spaces={spaces} dirty={workflowDirty}
+              disabled={!!(health?.private_mode || health?.is_paused || health?.active_db_mode === "demo")}
+              localHost={health?.device_role === "host"} onMemory={() => void refreshGraph({silent:true})} />}
 
             {/* VIEW 2.2: Standalone Cross-Project Experience Distillation */}
             {nav === "experience" && (

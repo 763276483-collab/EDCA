@@ -561,3 +561,29 @@
   font-size: 12px;
   overflow-x: auto;
 }
+
+html[data-theme="light"] .dl-chip.solid {
+  color: var(--accent-ink);
+}
+
+html[data-theme="light"] :is(.dl-role.selected, .dl-peer.target) {
+  background: var(--bg-selected);
+  box-shadow: inset 3px 0 var(--accent);
+}
+
+html[data-theme="light"] .dl-role:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+html[data-theme="light"] :is(.dl-alert.ok, .dl-step.ok, .dl-chip.ok, .dl-pill.ok, .dl-peer.col.granted) {
+  border-color: color-mix(in srgb, var(--status-ok) 25%, transparent);
+}
+
+html[data-theme="light"] :is(.dl-card-warn, .dl-step.warn, .dl-chip.warn) {
+  border-color: color-mix(in srgb, var(--status-warn) 25%, transparent);
+}
+
+html[data-theme="light"] :is(.dl-alert.err, .dl-step.err, .dl-chip.err) {
+  border-color: color-mix(in srgb, var(--status-err) 25%, transparent);
+}

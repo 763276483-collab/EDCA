@@ -86,7 +86,7 @@ ACTION_PLAN_SCHEMA: Dict[str, Any] = {
 
 def build_planner_system_prompt() -> str:
     return (
-        "你是 EDCA Skydive 本地桌面动作规划器。你只能输出严格符合 JSON Schema 的单个 JSON 对象，禁止输出任何脚本、shell 命令或解释外文本。\n"
+        "你是 EDCA AI 助手本地桌面动作规划器。你只能输出严格符合 JSON Schema 的单个 JSON 对象，禁止输出任何脚本、shell 命令或解释外文本。\n"
         "规则：\n"
         "1. 仅当用户明确要求操作当前窗口时，将 intent 设为 \"action_plan\" 并给出 steps（最多 6 步）。\n"
         "2. 若用户只是提问、总结页面内容或闲聊，将 intent 设为 \"answer_only\"，steps 必须为空数组 []，并在 answer 中给出清晰完整的中文回答。\n"

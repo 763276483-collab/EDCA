@@ -89,7 +89,7 @@ export function SkydiveControl({connected, settings, onSettings}: Props) {
             result.hotkey_conflict ? "热键冲突，请在设置中更换。" : "按住 " + key + " 说话，松开处理。";
           if (auto) msg += " 自动看屏已配置，画面变化后可能发送整屏截图。";
         } else {
-          msg = "Skydive 已关闭，已停止收音和自动看屏。";
+          msg = "AI 助手已关闭，已停止收音和自动看屏。";
         }
       } else if (next === "text" || next === "ptt") {
         const {status} = await edcaApi.skydiveQuickStart(next);
@@ -102,7 +102,7 @@ export function SkydiveControl({connected, settings, onSettings}: Props) {
           result.waiting ? "已解除手动暂停，收到新指令后恢复自动看屏。" : "已恢复自动看屏，画面变化后可能发送整屏截图。";
       } else if (next === "stop") {
         await edcaApi.skydiveStop("topbar_stop", false);
-        msg = "本次操作已停止。" + (live?.continuous_voice ? "仍在收音，关闭 Skydive 可结束收音。" : "等待新指令。");
+        msg = "本次操作已停止。" + (live?.continuous_voice ? "仍在收音，关闭 AI 助手可结束收音。" : "等待新指令。");
       } else if (next === "bar" || next === "hideBar") {
         await edcaApi.skydiveInputBar({visible: next === "bar", focus: next === "bar", require_active: true});
       } else {
@@ -132,16 +132,16 @@ export function SkydiveControl({connected, settings, onSettings}: Props) {
   return <div className="sd-control">
     <div className={"obs-skydive-pill" + (active ? " active" : "")}>
       <button ref={button} type="button" className="obs-skydive-toggle sd-entry" onClick={() => open("control")}
-        title="Skydive 控制面板 · Alt+K / Ctrl+Shift+K" aria-label="Skydive 控制面板"
+        title="AI 助手控制面板 · Alt+K / Ctrl+Shift+K" aria-label="AI 助手控制面板"
         aria-haspopup="dialog" aria-expanded={!!tab} aria-keyshortcuts="Alt+K Control+Shift+K">
         {active && !live?.mic_enabled ? <Keyboard size={15}/> : <AudioLines size={16} />}
-        <span>Skydive</span>
+        <span>AI 助手</span>
         {(active || stale) && <span className="obs-skydive-kbd">{stale ? "待确认" : voice}</span>}
         <ChevronDown size={13} />
       </button>
-      <button type="button" className="sd-switch" aria-label="Skydive 语音操控开关"
+      <button type="button" className="sd-switch" aria-label="AI 助手语音操控开关"
         aria-pressed={active} disabled={!!busy || (!active && (!assistant || stale))}
-        title={active ? "关闭 Skydive 并停止收音" :
+        title={active ? "关闭 AI 助手并停止收音" :
           "按当前设置启动 · " + (assistant?.continuous_voice ? "免按键收音" : "按住 " + key) +
           (auto ? " · 会自动发送整屏截图" : "")}
         onClick={() => void perform(active ? "close" : "start")}>
@@ -158,7 +158,7 @@ export function SkydiveControl({connected, settings, onSettings}: Props) {
       <button type="button" onClick={() => open("control")}>查看</button>
       <button aria-label="关闭提示" onClick={() => setNotice("")}><X size={15} /></button>
     </div>, document.body)}
-    {tab && <Suspense fallback={createPortal(<div className="sd-toast" role="status">正在打开 Skydive…</div>, document.body)}>
+    {tab && <Suspense fallback={createPortal(<div className="sd-toast" role="status">正在打开 AI 助手…</div>, document.body)}>
       <Panel tab={tab} switchTab={t => {setTab(t); setNotice("");}} onClose={close}
         onSettings={target => { close(); onSettings(target); }} notice={notice} busy={busy}
         perform={next => void perform(next)} />

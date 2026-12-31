@@ -164,12 +164,12 @@ export default function SkydivePanel({tab, switchTab, onClose, onSettings, notic
       <i><Icon size={19}/></i><span><strong>{busy === what ? "正在开启…" : name}</strong>{detail}</span>
       <ChevronRight size={17}/>
     </button>;
-  return <dialog ref={modal} className="sd-dialog" aria-label="Skydive 控制面板"
+  return <dialog ref={modal} className="sd-dialog" aria-label="AI 助手控制面板"
     onCancel={e => {e.preventDefault(); onClose();}}
     onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
     <div className="sd-panel">
       <aside className="sd-side">
-        <div className="sd-logo"><AudioLines size={22}/> Skydive</div>
+        <div className="sd-logo"><AudioLines size={22}/> AI 助手</div>
         <AudioWave listening={listening}/>
         <div className={"sd-status" + (active && !stale ? " on" : "")}><i/>{status}</div>
         <div className="sd-info">
@@ -228,7 +228,7 @@ export default function SkydivePanel({tab, switchTab, onClose, onSettings, notic
               (assistant?.screen_on_request ? "本次不自动看屏。明确询问画面时可能发送整屏截图。" : "本次不自动看屏。")}</p>
           </div> : <div className="sd-launch">
             <h2>选择启动方式</h2>
-            <p className="sd-desc">{assistant?.enabled && assistant.engine === "skydive_voice" ? "临时启动仅对这一次生效，保留原有偏好。" : "启动将启用 Skydive，临时模式保留收音和看屏偏好。"}</p>
+            <p className="sd-desc">{assistant?.enabled && assistant.engine === "skydive_voice" ? "临时启动仅对这一次生效，保留原有偏好。" : "启动将启用 AI 助手，临时模式保留收音和看屏偏好。"}</p>
             {startRow("start", Play, "按当前设置启动", voiceMode + (auto ? " · 自动发送整屏截图" : " · 不自动看屏"))}
             <div className="sd-rule">临时启动</div>
             {startRow("text", Keyboard, "只用键盘", "打开悬浮输入条，不收音、不自动看屏")}
@@ -240,7 +240,7 @@ export default function SkydivePanel({tab, switchTab, onClose, onSettings, notic
         <footer>
           {active ? <>
             <button className="sd-halt" disabled={!!busy} title={stopped + " · 保留当前收音模式"} onClick={() => perform("stop")}><Square size={12} fill="currentColor"/>停止操作</button>
-            <button className="sd-exit" disabled={!!busy} onClick={() => perform("close")}><Power/>关闭 Skydive</button>
+            <button className="sd-exit" disabled={!!busy} onClick={() => perform("close")}><Power/>关闭 AI 助手</button>
           </> : <><span><kbd>Alt</kbd> + <kbd>K</kbd> 打开面板</span>
             <button className="sd-foot-link" onClick={() => onSettings("skydive-keys")}>热键与设备 <ArrowRight size={14}/></button></>}
         </footer>

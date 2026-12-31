@@ -118,11 +118,11 @@
 [data-theme="light"] {
   color-scheme: light;
 
-  --bg-void: #090D16;
-  --bg-app: #F4F6FB;
+  --bg-void: #E8EFF6;
+  --bg-app: #F2F6FA;
   --bg-panel: #FFFFFF;
   --bg-paper: #FFFFFF;
-  --bg-elevated: #EEF2F8;
+  --bg-elevated: #ECF2F7;
   --bg-subtle: rgba(15, 23, 42, 0.05);
   --bg-selected: rgba(15, 118, 110, 0.09);
   /* Legacy names still referenced by some pages */
@@ -133,39 +133,39 @@
   --status-danger: var(--status-err);
   --bg-highlight: rgba(109, 40, 217, 0.12);
 
-  --ink-primary: #0F172A;
-  --ink-secondary: #475569;
-  --ink-muted: #64748B;
-  --ink-faint: #94A3B8;
+  --ink-primary: #162D44;
+  --ink-secondary: #405771;
+  --ink-muted: #5D7087;
+  --ink-faint: #72839A;
 
-  --accent: #0F766E;
-  --accent-hover: #115E59;
+  --accent: #06746F;
+  --accent-hover: #005D5E;
   --accent-ink: #FFFFFF;
   --accent-soft: rgba(15, 118, 110, 0.11);
-  --accent-2: #0284C7;
-  --accent-3: #7C3AED;
-  --accent-gradient: linear-gradient(135deg, #0284C7 0%, #0F766E 100%);
+  --accent-2: #096FA8;
+  --accent-3: #7045B4;
+  --accent-gradient: linear-gradient(115deg, #086E93, #067970);
 
-  --border-hairline: rgba(15, 23, 42, 0.1);
-  --border-strong: rgba(15, 23, 42, 0.2);
+  --border-hairline: rgba(42, 80, 121, 0.13);
+  --border-strong: rgba(42, 80, 121, 0.24);
   --border-accent: rgba(15, 118, 110, 0.4);
   --focus-ring: 0 0 0 2px #FFFFFF, 0 0 0 4px #0F766E;
 
-  --status-ok: #15803D;
+  --status-ok: #116931;
   --status-ok-bg: rgba(21, 128, 61, 0.1);
-  --status-warn: #B45309;
+  --status-warn: #97470A;
   --status-warn-bg: rgba(180, 83, 9, 0.1);
   --status-err: #BE123C;
   --status-err-bg: rgba(190, 18, 60, 0.1);
 
-  --glass-bg: rgba(255, 255, 255, 0.72);
-  --glass-bg-strong: rgba(255, 255, 255, 0.88);
+  --glass-bg: rgba(255, 255, 255, 0.82);
+  --glass-bg-strong: rgba(255, 255, 255, 0.94);
   --glass-bg-soft: rgba(15, 23, 42, 0.035);
-  --glass-border: rgba(15, 23, 42, 0.1);
+  --glass-border: var(--border-hairline);
   --glass-border-hover: rgba(15, 118, 110, 0.34);
   --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.92), inset 0 -1px 0 rgba(15, 23, 42, 0.04);
-  --glass-shadow: 0 12px 32px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.05);
-  --glass-shadow-hover: 0 18px 42px rgba(15, 23, 42, 0.12), 0 0 0 1px rgba(15, 118, 110, 0.16);
+  --glass-shadow: 0 8px 26px -10px #30558222, 0 2px 4px #39577906;
+  --glass-shadow-hover: 0 12px 30px -9px #30558230, 0 2px 6px #3957790a;
   --glass-blur: blur(20px) saturate(160%);
 
   --shadow-sm: 0 2px 8px rgba(15, 23, 42, 0.06);
@@ -176,6 +176,7 @@
   --aurora-a: rgba(14, 165, 233, 0.08);
   --aurora-b: rgba(16, 185, 129, 0.06);
   --aurora-c: rgba(99, 102, 241, 0.07);
+  --modal-scrim: rgba(36, 61, 89, 0.24);
 }
 
 /* ============================================================================
@@ -236,8 +237,8 @@ textarea:focus-visible,
 }
 
 ::selection {
-  background: rgba(94, 234, 212, 0.28);
-  color: #FFFFFF;
+  background: light-dark(#bdeae6, rgba(94, 234, 212, 0.28));
+  color: light-dark(#113447, #FFFFFF);
 }
 
 .edca-composer-textarea,
@@ -2397,7 +2398,7 @@ select option {
 }
 
 /* Responsive */
-@media (max-width: 1180px) {
+@media (max-width: 1360px) {
   .obs-topbar {
     gap: 14px;
     padding: 0 14px;
@@ -2428,7 +2429,7 @@ select option {
 
 
 /* Keep the shared header usable when the desktop window is narrow. */
-@media (max-width: 1150px) {
+@media (max-width: 1250px) {
   .obs-nav-link { font-size: 13px; padding-inline: 7px; }
 }
 @media (max-width: 1000px) {

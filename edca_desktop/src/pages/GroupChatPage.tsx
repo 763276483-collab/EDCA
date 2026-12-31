@@ -56,9 +56,9 @@ interface GroupChatPageProps {
 }
 
 const AGENT_LABELS: Record<string, { name: string; color: string }> = {
-  codex: { name: "Codex", color: "#38BDF8" },
-  antigravity: { name: "Antigravity", color: "#A78BFA" },
-  dsh: { name: "DeepSeek Harness", color: "#5EEAD4" },
+  codex: { name: "Codex", color: "var(--gc-codex, #38BDF8)" },
+  antigravity: { name: "Antigravity", color: "var(--gc-antigravity, #A78BFA)" },
+  dsh: { name: "DeepSeek Harness", color: "var(--gc-dsh, #5EEAD4)" },
 };
 
 const PHASE_LABELS: Record<string, string> = {
@@ -1449,7 +1449,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                 left: 0,
                 bottom: 0,
                 zIndex: 40,
-                boxShadow: "8px 0 28px rgba(0, 0, 0, 0.45)",
+                boxShadow: "8px 0 28px var(--gc-drawer-shadow, rgba(0, 0, 0, 0.45))",
               }
             : {}),
         }}
@@ -2487,7 +2487,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                               fontSize: 10.5,
                               padding: "1px 6px",
                               borderRadius: 4,
-                              border: `1px solid ${agentMeta.color}44`,
+                              border: "1px solid color-mix(in srgb, currentColor 26.67%, transparent)",
                               color: agentMeta.color,
                             }}
                           >
@@ -3323,7 +3323,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                   right: 0,
                   bottom: 0,
                   zIndex: 40,
-                  boxShadow: "-8px 0 28px rgba(0, 0, 0, 0.45)",
+                  boxShadow: "-8px 0 28px var(--gc-drawer-shadow, rgba(0, 0, 0, 0.45))",
                 }
               : {}),
           }}
@@ -3406,7 +3406,7 @@ export const GroupChatPage: React.FC<GroupChatPageProps> = ({ spaces }) => {
                             padding: "1px 6px",
                             borderRadius: 4,
                             color: ameta.color,
-                            border: `1px solid ${ameta.color}44`,
+                            border: "1px solid color-mix(in srgb, currentColor 26.67%, transparent)",
                             flexShrink: 0,
                           }}
                         >

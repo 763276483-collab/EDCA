@@ -251,7 +251,7 @@ export function MemoryStarfield({
             <button className="sky-pause" title={paused ? "恢复记录" : "暂停记录"} aria-label={paused ? "恢复记录" : "暂停记录"}
               onClick={onTogglePause}>{paused ? <Play /> : <Pause />}</button>
           </h2>
-          <div className="sky-numbers">
+          <div className="sky-numbers" data-digits={String(Math.max(nodes.length, edges.length)).length}>
             <div><b>{count(nodes.length)}</b><span>记忆节点</span></div>
             <div><b>{count(edges.length)}</b><span>关联连线</span></div>
           </div>

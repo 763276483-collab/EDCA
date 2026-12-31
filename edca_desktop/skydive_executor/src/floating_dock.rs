@@ -2823,7 +2823,7 @@ fn run_dock_thread(
         let Ok(bar_hwnd) = CreateWindowExW(
             bar_ex,
             bar_cls,
-            w!("EDCA Skydive Input"),
+            w!("EDCA AI 助手输入"),
             WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,
@@ -2874,7 +2874,7 @@ fn run_dock_thread(
         let Ok(card_hwnd) = CreateWindowExW(
             card_ex,
             card_cls,
-            w!("EDCA Skydive Reply"),
+            w!("EDCA AI 助手回复"),
             WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,

@@ -555,3 +555,26 @@
     overflow: visible;
   }
 }
+
+html[data-theme="light"] :is(.xp-chip.ok, .xp-toast) {
+  border-color: color-mix(in srgb, var(--status-ok) 25%, transparent);
+}
+
+html[data-theme="light"] .xp-toast.err {
+  border-color: color-mix(in srgb, var(--status-err) 25%, transparent);
+}
+
+html[data-theme="light"] .xp-card.warn {
+  border-color: color-mix(in srgb, var(--status-warn) 35%, transparent);
+}
+
+/* Unchecked entries are still readable and selectable. */
+html[data-theme="light"] .xp-cand {
+  opacity: 1;
+}
+
+html[data-theme="light"] .xp-cand.checked {
+  background: var(--bg-selected);
+  border-color: var(--border-accent);
+  box-shadow: inset 3px 0 var(--accent);
+}

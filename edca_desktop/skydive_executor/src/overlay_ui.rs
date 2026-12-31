@@ -228,7 +228,7 @@ fn ball_display_text(ball: &BallState) -> String {
         (false, true) => status.to_owned(),
         (true, false) => text.to_owned(),
         (true, true) if ball.state == "followup" => "可接着说".into(),
-        (true, true) => "Skydive".into(),
+        (true, true) => "AI 助手".into(),
     };
     caption.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -791,7 +791,7 @@ impl RealOverlayWindow {
             let hwnd = CreateWindowExW(
                 ex,
                 class,
-                w!("EDCA Skydive"),
+                w!("EDCA AI 助手"),
                 WS_POPUP,
                 0,
                 0,

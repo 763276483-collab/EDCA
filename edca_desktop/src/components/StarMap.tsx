@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Expand, Focus, Minus, Pause, Play, Plus, Shrink, Tags, Waypoints } from "lucide-react";
-import { getKindLabel, Sky, Star, tau } from "./constellation";
+import { getKindLabel, kinds, Sky, Star, tau } from "./constellation";
 import { drawOrbits, galaxyTexture } from "./galaxy";
 
 type Props = {
@@ -20,11 +20,12 @@ type Props = {
 
 type Point = { x: number; y: number };
 type Label = Point & { width: number; star: Star };
-type ScreenStar = Point & { star: Star; r: number };
+type ScreenStar = Point & { star: Star; r: number; color: string };
 type PulseArc = { a: Point; b: Point; mid: Point; color: string; strong?: boolean };
 
 const fresh = { x: 0, y: 0, zoom: 1 };
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, n));
+const readTheme = (): "light" | "dark" => document.documentElement.dataset.theme === "light" ? "light" : "dark";
 
 // Reuse the same screen-space buckets for label collision checks and pointer hits.
 // One extra cell on each edge covers the 28px projection margin.
@@ -159,7 +160,8 @@ function labelNodes(
   h: number,
   focus: string | null,
   picked: Set<string>,
-  zoom: number
+  zoom: number,
+  light: boolean
 ) {
   const labels: Label[] = [];
   const used = new Set<string>();
@@ -170,7 +172,8 @@ function labelNodes(
   c.font = '500 12px "Inter Variable", "Microsoft YaHei UI", sans-serif';
   c.textBaseline = "middle";
   for (const p of points) {
-    const { item, id, color } = p.star;
+    const { item, id } = p.star;
+    const { color } = p;
     if (
       !focus &&
       !picked.has(id) &&
@@ -224,10 +227,10 @@ function labelNodes(
       c.stroke();
       dot(c, p.x, p.y, p.r + 3.5, color + "bd", true);
 
-      // Frosted obsidian label pill with top specular highlight & category dot
+      // Frosted label with a category dot
       c.beginPath();
       c.roundRect(x + 0.5, y + 0.5, width, 24, 7);
-      c.fillStyle = "rgba(8, 17, 32, 0.88)";
+      c.fillStyle = light ? "#ffffffef" : "rgba(8, 17, 32, 0.88)";
       c.fill();
       c.strokeStyle = color + "58";
       c.stroke();
@@ -239,7 +242,7 @@ function labelNodes(
       c.stroke();
 
       dot(c, x + 10.5, y + 12.5, 2.5, color);
-      c.fillStyle = "#edf6ff";
+      c.fillStyle = light ? "#203950" : "#edf6ff";
       c.fillText(text, x + 18, y + 12.5);
       labels.push({ x, y, width, star: p.star });
       marked.push(p);
@@ -287,9 +290,12 @@ export function StarMap({
   const [links, setLinks] = useState(true);
   const [paused, setPaused] = useState(() => window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const [inView, setInView] = useState(!document.hidden);
-  const texture = useMemo(galaxyTexture, []);
+  const [theme, setTheme] = useState(readTheme);
+  const light = theme === "light";
+  const texture = useMemo(() => galaxyTexture(light), [light]);
   const { w, h, dpr } = bounds;
   const hovered = hover ? sky.byId.get(hover.id) || null : null;
+  const hoverColor = hovered ? kinds[hovered.kind][theme] : "";
   useEffect(() => setHover(null), [sky, visible]);
 
   // Base canvas only depends on stableFocus (preview/selected); hover renders on lightweight fx layer!
@@ -318,6 +324,9 @@ export function StarMap({
       visibility();
     });
     observer.observe(el);
+    const themeObserver = new MutationObserver(() => setTheme(readTheme()));
+    themeObserver.observe(document.documentElement, { attributeFilter: ["data-theme"] });
+    setTheme(readTheme());
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     const syncMotion = () => setPaused(motion.matches);
     motion.addEventListener("change", syncMotion);
@@ -325,6 +334,7 @@ export function StarMap({
     return () => {
       ro.disconnect();
       observer.disconnect();
+      themeObserver.disconnect();
       motion.removeEventListener("change", syncMotion);
       document.removeEventListener("visibilitychange", visibility);
     };
@@ -385,7 +395,7 @@ export function StarMap({
     c.scale(s, s);
     c.globalAlpha = stableFocus || searching ? 0.56 : 0.92;
     c.drawImage(texture, -450, -350, 900, 700);
-    if (sky.stars.length) drawOrbits(c, s);
+    if (sky.stars.length) drawOrbits(c, s, light);
     c.restore();
 
     const family = stableFocus ? (sky.links.get(stableFocus) || []).slice(0, 18) : [];
@@ -414,22 +424,24 @@ export function StarMap({
           x: (a.x + b.x) / 2 - (b.y - a.y) * 0.09,
           y: (a.y + b.y) / 2 + (b.x - a.x) * 0.09,
         };
-        const light = visible.has(from.id) && visible.has(to.id);
+        const bothVisible = visible.has(from.id) && visible.has(to.id);
+        const color = kinds[from.kind][theme];
+        const ink = e.kind === "fusion" ? "#0c897d" : e.kind === "semantic" ? "#327ab1" : "#317fa1";
         c.globalAlpha = strong
           ? 0.92
-          : !light || stableFocus
+          : !bothVisible || stableFocus
           ? 0.048
           : e.kind === "fusion"
-          ? 0.64
-          : 0.16 + e.weight * 0.12;
+          ? (light ? 0.37 : 0.64)
+          : (light ? 0.22 : 0.16) + e.weight * 0.12;
         c.lineWidth = strong ? 1.55 : 0.85;
-        c.strokeStyle = strong ? "#aef8ff" : from.color;
+        c.strokeStyle = light ? (strong ? "#126e9a" : ink) : (strong ? "#aef8ff" : color);
         c.beginPath();
         c.moveTo(a.x, a.y);
         c.quadraticCurveTo(mid.x, mid.y, b.x, b.y);
         c.stroke();
-        if (strong || (!stableFocus && light && pulses.length < 12)) {
-          pulses.push({ a, b, mid, color: from.color, strong });
+        if (strong || (!stableFocus && bothVisible && pulses.length < 12)) {
+          pulses.push({ a, b, mid, color: light ? ink : color, strong });
         }
       }
     }
@@ -443,18 +455,20 @@ export function StarMap({
     const sparks: ScreenStar[] = [];
 
     for (const star of sky.stars) {
-      const { id, color } = star;
+      const { id } = star;
       const { x, y } = project(star);
       if (x < -28 || y < -28 || x > w + 28 || y > h + 28) continue;
+      const color = kinds[star.kind][theme];
       const active = stableFocus === id || selected === id || picked.has(id);
       const hit = visible.has(id);
       const bright = active || near.has(id) || (hit && searching);
-      c.globalAlpha = bright ? 1 : !hit ? 0.11 : stableFocus ? 0.34 : 0.95;
+      const opacity = bright ? 1 : !hit ? 0.11 : stableFocus ? 0.34 : 0.95;
+      c.globalAlpha = opacity;
       const r = Math.max(
         0.98,
-        (star.r + (active ? 2.3 : bright ? 1 : 0)) * radiusScale * (active ? 1 : density)
+        (star.r + (light ? 0.45 : 0) + (active ? 2.3 : bright ? 1 : 0)) * radiusScale * (active ? 1 : density)
       );
-      const ss: ScreenStar = { x, y, star, r };
+      const ss: ScreenStar = { x, y, star, r, color };
       pointById.set(id, ss);
 
       if (hit || active || near.has(id)) {
@@ -466,16 +480,21 @@ export function StarMap({
           else if (!stableFocus && hit) points.push(ss);
         }
         if (sparks.length < 42 && (bright || !stableFocus)) sparks.push(ss);
-        if (r > 1.2) drawGlow(c, x, y, color, r * (bright ? 6.4 : 4.6));
+        if (r > 1.2) {
+          if (light) c.globalAlpha = opacity * (bright ? 0.58 : 0.32);
+          drawGlow(c, x, y, color, r * (bright ? 6.4 : 4.6));
+          if (light) c.globalAlpha = opacity;
+        }
         if (r > 3.5) {
           drawFlare(c, x, y, color, r * 3.4);
         }
       }
+      if (light && r > 1.4) dot(c, x, y, r + 0.9, "#ffffffec");
       dot(c, x, y, r, color);
-      dot(c, x, y, r * 0.56, "#f7ffff");
+      if (!light || r > 2.8) dot(c, x, y, r * (light ? 0.36 : 0.56), "#f7ffff");
       if (active || near.has(id) || (star.item.pinned && hit)) {
         c.lineWidth = picked.has(id) ? 2 : 1;
-        dot(c, x, y, r + 4.2, picked.has(id) ? "#ffcb78" : color + "d8", true);
+        dot(c, x, y, r + 4.2, picked.has(id) ? (light ? "#b85800" : "#ffcb78") : color + "d8", true);
         if (active) {
           c.lineWidth = 1;
           dot(c, x, y, r + 8.5, color + "64", true);
@@ -485,10 +504,10 @@ export function StarMap({
 
     c.globalAlpha = 1;
     const ordered = priority.length ? priority.concat(points) : points;
-    const rendered = labels ? labelNodes(c, ordered, grid, w, h, stableFocus, picked, cam.zoom) : [];
+    const rendered = labels ? labelNodes(c, ordered, grid, w, h, stableFocus, picked, cam.zoom, light) : [];
     hits.current = { grid, labels: rendered };
     fxState.current = { sparks, pulses, pointById, ox, oy, s };
-  }, [w, h, dpr, cam, texture, s, sky, visible, picked, stableFocus, selected, labels, links, searching, inView]);
+  }, [w, h, dpr, cam, theme, light, texture, s, sky, visible, picked, stableFocus, selected, labels, links, searching, inView]);
 
   // Layer 2: Lightweight FX & Hover Constellation overlay canvas.
   useLayoutEffect(() => {
@@ -497,7 +516,7 @@ export function StarMap({
     motion.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const { sparks, pulses, pointById, ox, oy, s: curScale } = fxState.current;
-    const hoverStar = hover ? sky.byId.get(hover.id) || null : null;
+    const hoverStar = hovered;
     const hoverFamily = hoverStar && links ? (sky.links.get(hoverStar.id) || []).slice(0, 18) : [];
     const hoverPulses: PulseArc[] = [];
     const hoverNeighbors: ScreenStar[] = [];
@@ -514,7 +533,7 @@ export function StarMap({
           x: (a.x + b.x) / 2 - (b.y - a.y) * 0.09,
           y: (a.y + b.y) / 2 + (b.x - a.x) * 0.09,
         };
-        hoverPulses.push({ a, b, mid, color: hoverStar.color, strong: true });
+        hoverPulses.push({ a, b, mid, color: hoverColor, strong: true });
         const peerId = e.source === hoverStar.id ? e.target : e.source;
         if (!seenNear.has(peerId)) {
           seenNear.add(peerId);
@@ -530,8 +549,8 @@ export function StarMap({
       // 1. Ambient starlight breathing & flow pulses
       if (animated) {
         for (const p of sparks) {
-          motion.globalAlpha = 0.28 + 0.24 * Math.sin(t / 840 + p.star.phase);
-          drawGlow(motion, p.x, p.y, p.star.color, 5.8 * p.r);
+          motion.globalAlpha = (light ? 0.48 : 1) * (0.28 + 0.24 * Math.sin(t / 840 + p.star.phase));
+          drawGlow(motion, p.x, p.y, p.color, 5.8 * p.r);
         }
         const activePulses = hoverPulses.length ? hoverPulses : pulses;
         for (let i = 0; i < activePulses.length; i++) {
@@ -542,7 +561,7 @@ export function StarMap({
           const py = a.y * g * g + mid.y * 2 * g * f + b.y * f * f;
           motion.globalAlpha = Math.sin(f * Math.PI) * (strong || stableFocus ? 0.96 : 0.68);
           drawGlow(motion, px, py, color, strong ? 7.5 : 5.5);
-          dot(motion, px, py, strong ? 1.55 : 1.25, "#ffffff");
+          dot(motion, px, py, strong ? 1.55 : 1.25, light ? color : "#ffffff");
         }
       }
 
@@ -556,7 +575,7 @@ export function StarMap({
         };
         if (hoverPulses.length) {
           motion.lineWidth = 1.65;
-          motion.strokeStyle = "#b4faff";
+          motion.strokeStyle = light ? "#0d759a" : "#b4faff";
           motion.globalAlpha = 0.88;
           for (const arc of hoverPulses) {
             motion.beginPath();
@@ -566,17 +585,20 @@ export function StarMap({
           }
         }
         for (const nb of hoverNeighbors) {
+          motion.globalAlpha = light ? 0.36 : 0.86;
+          drawGlow(motion, nb.x, nb.y, nb.color, nb.r * 5.2);
           motion.globalAlpha = 0.86;
-          drawGlow(motion, nb.x, nb.y, nb.star.color, nb.r * 5.2);
           motion.lineWidth = 1.1;
-          dot(motion, nb.x, nb.y, nb.r + 4.2, nb.star.color + "cc", true);
+          dot(motion, nb.x, nb.y, nb.r + 4.2, nb.color + "cc", true);
         }
 
         // Hovered star luminous halo + diffraction flare + segmented orbital reticle
+        motion.globalAlpha = light ? 0.52 : 1;
+        drawGlow(motion, hs.x, hs.y, hoverColor, Math.max(18, hs.r * 7.2));
         motion.globalAlpha = 1;
-        drawGlow(motion, hs.x, hs.y, hoverStar.color, Math.max(18, hs.r * 7.2));
-        drawFlare(motion, hs.x, hs.y, hoverStar.color, Math.max(16, hs.r * 4.2));
-        dot(motion, hs.x, hs.y, hs.r + 1.4, hoverStar.color);
+        drawFlare(motion, hs.x, hs.y, hoverColor, Math.max(16, hs.r * 4.2));
+        if (light) dot(motion, hs.x, hs.y, hs.r + 2.5, "#ffffff");
+        dot(motion, hs.x, hs.y, hs.r + 1.4, hoverColor);
         dot(motion, hs.x, hs.y, (hs.r + 1.4) * 0.56, "#ffffff");
 
         const rot = animated ? t / 2400 : 0.4;
@@ -585,13 +607,13 @@ export function StarMap({
         motion.translate(hs.x, hs.y);
         motion.rotate(rot);
         motion.lineWidth = 1.25;
-        motion.strokeStyle = hoverStar.color + "d8";
+        motion.strokeStyle = hoverColor + "d8";
         motion.setLineDash([5, 5]);
         motion.beginPath();
         motion.arc(0, 0, ringR, 0, tau);
         motion.stroke();
         motion.setLineDash([]);
-        motion.strokeStyle = "#e0fbff88";
+        motion.strokeStyle = light ? "#237394a0" : "#e0fbff88";
         motion.lineWidth = 1;
         motion.beginPath();
         motion.arc(0, 0, ringR + 4.5, 0, Math.PI * 0.36);
@@ -611,9 +633,9 @@ export function StarMap({
           const py = oy + added.y * curScale;
           motion.globalAlpha = 1 - age;
           motion.lineWidth = 1.6;
-          dot(motion, px, py, 8 + 62 * age, added.color, true);
+          dot(motion, px, py, 8 + 62 * age, kinds[added.kind][theme], true);
           motion.globalAlpha = (1 - age) * 0.55;
-          dot(motion, px, py, 4 + 34 * age, "#e6ffff", true);
+          dot(motion, px, py, 4 + 34 * age, light ? "#227f9a" : "#e6ffff", true);
         }
       }
       motion.globalAlpha = 1;
@@ -643,7 +665,7 @@ export function StarMap({
       window.clearTimeout(timer);
       cancelAnimationFrame(request);
     };
-  }, [w, h, dpr, cam, sky, visible, picked, stableFocus, selected, searching, paused, inView, links, hover, recentFusedId]);
+  }, [w, h, dpr, cam, sky, visible, picked, stableFocus, selected, searching, paused, inView, links, hovered, hoverColor, theme, light, recentFusedId]);
 
   const hitAt = ({ x, y }: Point) => {
     const label = hits.current?.labels.find(
@@ -724,12 +746,12 @@ export function StarMap({
               {
                 left: clamp(hover.x + 18, 8, Math.max(8, w - 298)),
                 top: clamp(hover.y + 18, 8, Math.max(8, h - 172)),
-                "--tip-tint": hovered.color,
+                "--tip-tint": hoverColor,
               } as React.CSSProperties
             }
           >
-            <div className="sky-tooltip-head" style={{ color: hovered.color }}>
-              <i style={{ background: hovered.color }} />
+            <div className="sky-tooltip-head" style={{ color: hoverColor }}>
+              <i style={{ background: hoverColor }} />
               <span>
                 {getKindLabel(hovered.item)} · {spaceNames.get(hovered.item.space_id) || hovered.item.space_id} ·{" "}
                 {hovered.item.recorded_at.slice(0, 10)}

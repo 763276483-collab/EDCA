@@ -16,6 +16,12 @@ When you switch daily between **Antigravity, Codex, Claude Code, Gemini CLI, Dee
 - **Past History Import & LLM Curation**: Read-only local scanner to idempotently import past chats/memory files from connected agents, plus an optional LLM-assisted review & curation workflow.
 - **Full Provenance & Control**: Every memory links back to its verbatim quote, revision timeline, and retrieval clues, with pause/private modes and dual-mode cascade deletion.
 
+## On the main branch
+
+- **Workflows (工作流)**. Drag steps on the canvas, connect one output to several steps, or reorder steps in the list. Connections determine which steps run next. Choose an AI to draft a workflow from your description, then review and edit it before running. An AI step sends its input to the selected service.
+- **Study bookmarks (工具库 → 学习工作台)**. Bookmark a question, mark your reading position, or select a passage in an answer. Click a bookmark above the conversation to return to it. The list button opens all bookmarks for renaming or deletion. Bookmarks stay with the conversation on this device.
+- **Light theme**. The memory map, workflow editor, study window and other panels use a coordinated light palette.
+
 ## Quick Start
 
 ### Option A: All-in-One Offline Bundle (Recommended)

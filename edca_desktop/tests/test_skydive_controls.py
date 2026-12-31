@@ -203,6 +203,8 @@ class ControlTests(unittest.TestCase):
             ("现在几点", "local_answer", True),
             ("你能做什么", "help", True),
             ("Skydive 状态", "status", True),
+            ("AI 助手状态", "status", True),
+            ("AI助手帮助", "help", True),
             ("输入：删除 private content", "type_text", False),
             ("把回答框移到右下角", "move_card", False),
             ("把字体改成黄色", "overlay_style", False),

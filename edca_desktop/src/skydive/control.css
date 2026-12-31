@@ -22,6 +22,32 @@
 .sd-toast button { display:flex; background:none; border:0; color:var(--accent); flex:none; cursor:pointer; padding:3px; }
 .sd-spin { animation:sd-spin .9s linear infinite; }
 @keyframes sd-spin { to { transform:rotate(360deg); } }
+
+/* Keep the two switch states legible against the pale toolbar. */
+html[data-theme="light"] .sd-control .obs-skydive-pill {
+  background:var(--bg-panel);
+  box-shadow:var(--rim),var(--shadow-sm);
+}
+html[data-theme="light"] .sd-control .obs-skydive-pill:is(:hover,:focus-within,.active) {
+  border-color:var(--border-accent);
+}
+html[data-theme="light"] .sd-control .obs-skydive-pill.active {
+  background:linear-gradient(110deg,var(--accent-soft),var(--bg-panel));
+}
+html[data-theme="light"] .sd-control :is(.sd-entry svg:first-child,.sd-entry[aria-expanded=true]) {
+  color:var(--accent);
+}
+html[data-theme="light"] .sd-control .obs-skydive-switch { background:var(--ink-muted); }
+html[data-theme="light"] .sd-control .active .obs-skydive-switch { background:var(--accent); }
+html[data-theme="light"] .sd-control .obs-skydive-switch::after { box-shadow:0 1px 3px #17384d38; }
+html[data-theme="light"] .sd-control .obs-skydive-kbd {
+  background:var(--bg-paper); border-color:var(--border-hairline);
+}
+html[data-theme="light"] .sd-toast { background:var(--bg-panel); border-color:var(--border-hairline); }
+@media (prefers-reduced-motion:no-preference) {
+  html[data-theme="light"] .sd-entry svg:last-child { transition:transform 180ms var(--ease); }
+}
+
 .obs-topbar .obs-nav { overflow-x:auto; scrollbar-width:none; }
 .obs-topbar .obs-nav::-webkit-scrollbar { display:none; }
 @media (max-width:1320px) {

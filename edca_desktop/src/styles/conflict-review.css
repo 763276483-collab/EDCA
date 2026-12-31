@@ -1,4 +1,4 @@
-/* Local conflict review inherits the desktop star map's dark palette. */
+/* Local conflict review follows the desktop star map. */
 dialog.cp-dialog {
   --cp-line: #95b4dc29;
   --cp-soft: #afc2d9;
@@ -98,4 +98,35 @@ dialog.cp-dialog {
   .cp-head { padding-block: 8px; }
   .cp-frame .cp-head p, .cp-head .cp-badge { display: none; }
   .cp-saved, .cp-foot, .cp-confirm { padding-block: 7px; }
+}
+
+html[data-theme="light"] dialog.cp-dialog {
+  --cp-line: var(--border-hairline);
+  --cp-soft: var(--ink-secondary);
+  --cp-teal: var(--accent);
+  color-scheme: light;
+  color: var(--ink-primary);
+  background: linear-gradient(135deg, #ebf8fa, transparent 45%), #f8fafe;
+  border-color: var(--cp-line);
+  box-shadow: var(--shadow-lg);
+
+  .cp-frame button { color: var(--cp-soft); border-color: var(--cp-line); background: white; }
+  .cp-frame button:hover:enabled { color: var(--accent-hover); background: var(--bg-selected); }
+  .cp-member {
+    --side: var(--accent);
+    --wash: #dff5f2;
+    border-color: var(--cp-line);
+    background: linear-gradient(155deg, var(--wash), transparent 42%), white;
+  }
+  .cp-member[data-side="1"] { --side: var(--accent-3); --wash: #efeaff; }
+  .cp-member[data-selected="true"] { border-color: var(--side); }
+  .cp-member .cp-select { color: var(--side); background: var(--wash); }
+  .cp-member .cp-select:hover:enabled { background: var(--side); color: white; }
+  .cp-text { color: var(--ink-primary); }
+  .cp-tags span, .cp-quote { color: var(--cp-soft); background: var(--bg-elevated); }
+  .cp-member dt, .cp-member .cp-same { color: var(--ink-muted); }
+  .cp-frame .cp-hint { color: var(--status-warn); background: var(--status-warn-bg); }
+  .cp-confirm { background: var(--bg-elevated); }
+  .cp-saved, .cp-foot .cp-unlink { color: var(--cp-teal); }
+  .cp-frame .cp-submit, .cp-frame .cp-submit:hover:enabled { color: white; background: var(--cp-teal); }
 }

@@ -1,0 +1,411 @@
+/* The world layer is measured in graph coordinates. Nodes and SVG wires share its transform. */
+.wf-editor,
+.wf-paper {
+  min-width: 0;
+  min-height: 0;
+}
+.wf-paper {
+  container-type: inline-size;
+  background: radial-gradient(ellipse at top, var(--aurora-a), transparent 75%), var(--bg-app);
+}
+.wc-bar,
+.wc-zoom,
+.wc-edge-menu,
+.wc-footer,
+.wc-out-row,
+.wc-samples {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.wc-bar {
+  flex: none;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--wf-line);
+  background: var(--glass-bg-soft);
+}
+.wc-spacer {
+  flex: 1;
+}
+.wf .wc-bar button:not(:first-child):not(:hover),
+.wf :is(.wc-edge-menu, .wc-zoom) button:not(:hover) {
+  background: transparent;
+  border-color: transparent;
+}
+.wf .wc-bar button:first-child {
+  color: var(--accent);
+  background: var(--bg-selected);
+  border-color: var(--border-accent);
+}
+.wf-canvas {
+  position: relative;
+  isolation: isolate;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background-image: radial-gradient(circle, var(--border-strong) 0.85px, transparent 1.1px);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+.wf-canvas.moving,
+.wf-canvas.moving * {
+  cursor: grabbing !important;
+}
+.wf-canvas.linking,
+.wf-canvas.linking * {
+  cursor: crosshair !important;
+}
+.wc-space {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  transform-origin: 0 0;
+}
+.wc-links {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+.wc-connection,
+.wc-arrow {
+  --wire: color-mix(in srgb, var(--accent) 55%, var(--ink-muted));
+}
+.wc-connection.yes,
+.wc-arrow.yes {
+  --wire: var(--status-ok);
+}
+.wc-connection.no,
+.wc-arrow.no {
+  --wire: var(--status-warn);
+}
+.wc-connection.active,
+.wc-arrow.active {
+  --wire: var(--accent);
+}
+.wc-curve,
+.wc-ghost {
+  fill: none;
+  stroke: var(--wire);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+.wc-connection.active .wc-curve {
+  stroke-width: 3.4;
+}
+.wc-arrow {
+  fill: var(--wire);
+}
+.wc-ghost {
+  stroke: var(--accent);
+  stroke-dasharray: 7 6;
+}
+html[data-theme="light"] {
+  .wf-paper {
+    background: radial-gradient(ellipse at 44% 30%, #e2f4fc, transparent 73%), #f4f7fc;
+  }
+  .wc-bar { background: #f8fbfd; }
+  .wf .wc-body {
+    box-shadow: var(--glass-shadow);
+    transition: border-color .16s, background .16s, box-shadow .16s;
+  }
+  .wf .wc-block.lift .wc-body {
+    box-shadow: var(--shadow-lg);
+    border-color: var(--node);
+  }
+  .wc-curve { transition: stroke-width .15s; }
+  .wc-connection:hover .wc-curve { stroke-width: 3.4; }
+  @media (prefers-reduced-motion: no-preference) {
+    .wc-ghost { animation: wc-connecting .65s linear infinite; }
+  }
+}
+@keyframes wc-connecting {
+  to { stroke-dashoffset: -26; }
+}
+.wc-hit {
+  pointer-events: stroke;
+  cursor: pointer;
+}
+.wc-block {
+  --node: var(--accent);
+  position: absolute;
+  touch-action: none;
+}
+.wc-block.ai,
+.wc-block.brief {
+  --node: var(--accent-3);
+}
+.wc-block.review,
+.wc-block.condition {
+  --node: var(--status-warn);
+}
+.wc-block.text,
+.wc-block.filter {
+  --node: var(--accent-2);
+}
+.wf .wc-body {
+  width: 100%;
+  height: 100%;
+  cursor: grab;
+  gap: 11px;
+  padding: 12px 13px;
+  background: var(--bg-paper);
+  box-shadow: var(--shadow-md);
+  border: 1.5px solid var(--border-strong);
+  border-radius: 14px;
+  text-align: left;
+}
+.wf .wc-block:is(.selected, :hover, .target) .wc-body,
+.wf .wc-block .wc-body:hover:not(:disabled) {
+  color: var(--ink-primary);
+  background: var(--bg-paper);
+  border-color: var(--node);
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--node) 10%, transparent),
+    var(--shadow-md);
+}
+.wf .wc-block.loose .wc-body {
+  border-style: dashed;
+  border-color: var(--status-warn);
+}
+.wf .wc-block.target .wc-body {
+  background: var(--bg-selected);
+  outline: 2px solid var(--accent);
+}
+.wc-block.lift {
+  z-index: 4;
+  pointer-events: none;
+  opacity: 0.78;
+}
+.wf .terminal .wc-body {
+  border-radius: 26px;
+  gap: 9px;
+  color: var(--ink-primary);
+  background: var(--bg-panel);
+}
+.wf .terminal .wf-icon {
+  width: auto;
+  height: auto;
+  background: none;
+}
+.wf .terminal strong {
+  font-size: 13px;
+  font-weight: 550;
+}
+.wf .wc-block .wf-node-text strong {
+  font-size: 14px;
+}
+.wf .wc-block .wf-node-text small {
+  font-size: 12px;
+}
+.wc-sort {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font: 11px var(--font-mono);
+  color: var(--ink-muted);
+}
+.wf .wc-block button.wc-port {
+  position: absolute;
+  min-height: 0;
+  height: 24px;
+  width: 24px;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  cursor: crosshair;
+  background: transparent;
+  z-index: 1;
+}
+.wf .wc-block .wc-port:before {
+  content: "";
+  width: 12px;
+  height: 12px;
+  display: block;
+  border-radius: 50%;
+  background: var(--bg-panel);
+  border: 2px solid var(--node);
+  box-sizing: border-box;
+  transition: transform 0.12s;
+}
+.wf .wc-block button.wc-port:hover:not(:disabled) {
+  background: transparent;
+}
+.wf .wc-block .wc-port.inlet {
+  top: 0;
+}
+.wf .wc-block .wc-port.outlet {
+  top: 100%;
+}
+.wf .wc-block .wc-port.outlet:before {
+  background: var(--node);
+  border: 2px solid var(--bg-panel);
+  box-shadow: 0 0 0 1px var(--node);
+}
+.wf .wc-block .wc-port:is(.picked, :hover):before,
+.wf .linking .wc-port.inlet:before {
+  transform: scale(1.4);
+  background: var(--node);
+}
+.wf .wc-block .wc-port.yes {
+  --node: var(--status-ok);
+  left: calc(50% - 53px);
+}
+.wf .wc-block .wc-port.no {
+  --node: var(--status-warn);
+  left: calc(50% + 53px);
+}
+.wc-port span {
+  position: absolute;
+  top: 11px;
+  left: 24px;
+  color: var(--node);
+  font-size: 11px;
+  background: var(--bg-panel);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+.wc-footer {
+  position: absolute;
+  bottom: 10px;
+  left: 13px;
+  right: 13px;
+  justify-content: space-between;
+  pointer-events: none;
+  cursor: default;
+}
+.wc-zoom,
+.wc-edge-menu,
+.wc-hint,
+.wc-floating {
+  background: var(--bg-panel);
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-sm);
+  padding: 3px;
+  pointer-events: auto;
+}
+.wf .wc-zoom,
+.wf .wc-edge-menu {
+  gap: 0;
+}
+.wf .wc-zoom button,
+.wf .wc-edge-menu button {
+  font-size: 12px;
+  padding: 4px 7px;
+  min-height: 27px;
+}
+.wc-hint {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  border-color: var(--wf-line);
+  padding: 6px 10px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+.wc-hint.warn {
+  color: var(--status-warn);
+}
+.wc-edge-menu {
+  position: absolute;
+  box-shadow: var(--shadow-lg);
+  cursor: default;
+}
+.wc-floating {
+  position: fixed;
+  z-index: 1000;
+  pointer-events: none;
+  color: var(--accent);
+  padding: 7px 12px;
+}
+.wf .wf-inspect {
+  position: relative;
+  flex: none;
+  padding-top: 20px;
+}
+.wf .wf-inspect .wc-close {
+  position: absolute;
+  right: 9px;
+  top: 13px;
+  background: none;
+  border-color: transparent;
+}
+.wf .wf-inspect > :nth-child(2) {
+  margin-right: 26px;
+  min-height: 23px;
+}
+.wf .wf-inspect .wf-option,
+.wf .wf-inspect .wc-order {
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.wf .wf-inspect .wc-order {
+  justify-content: start;
+  padding: 12px;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.wc-out-row {
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+.wf .wc-out-row button {
+  border-color: transparent;
+  background: transparent;
+}
+.wc-planner {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  padding: 0;
+  border: 0;
+  margin: 0;
+}
+.wc-planner label {
+  min-width: 0;
+}
+.wc-samples {
+  flex-wrap: wrap;
+}
+.wf .wc-samples button {
+  font-size: 12px;
+  padding: 5px 8px;
+}
+.wf .wf-banner {
+  top: auto;
+  bottom: 56px;
+}
+@container (max-width:540px) {
+  .wc-bar {
+    padding: 8px;
+    gap: 2px;
+  }
+  .wc-bar button span {
+    display: none;
+  }
+  .wc-hint {
+    font-size: 11px;
+  }
+}
+@container (max-width:420px) {
+  .wc-footer {
+    justify-content: center;
+  }
+  .wc-hint {
+    display: none;
+  }
+  .wf .wc-bar button:first-child {
+    padding: 5px;
+  }
+}

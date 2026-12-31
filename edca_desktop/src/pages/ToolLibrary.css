@@ -9,3 +9,33 @@
 .tool-symbol {background:var(--bg-selected);padding:13px;border-radius:14px}
 .tool-cards strong {color:var(--ink-primary);font-size:21px}
 .tool-launch {margin-top:10px;font-weight:600}
+
+html[data-theme="light"] .tool-cards button {
+  box-shadow: var(--shadow-sm);
+  transition: border-color 180ms var(--ease), box-shadow 180ms var(--ease);
+}
+
+html[data-theme="light"] .tool-cards button:is(:hover, :focus-visible) {
+  border-color: var(--border-accent);
+  box-shadow: var(--shadow-md);
+}
+
+html[data-theme="light"] .tool-cards button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+html[data-theme="light"] .tool-symbol {
+  color: var(--accent-ink);
+  background: var(--accent-gradient);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html[data-theme="light"] .tool-launch svg {
+    transition: transform 180ms var(--ease);
+  }
+
+  html[data-theme="light"] .tool-cards button:is(:hover, :focus-visible) .tool-launch svg {
+    transform: translate(2px, -2px);
+  }
+}

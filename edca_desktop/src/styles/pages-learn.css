@@ -308,3 +308,51 @@
   color: var(--ink-muted);
   font-size: 13px;
 }
+
+/* Map the learning page's local surface names onto the desktop palette. */
+html[data-theme="light"] .learn-page {
+  --line-subtle: var(--border-hairline);
+  --surface-1: var(--bg-panel);
+  --surface-2: var(--bg-subtle);
+}
+
+html[data-theme="light"] :is(.learn-stat-card, .learn-card) {
+  box-shadow: var(--shadow-sm);
+}
+
+html[data-theme="light"] .learn-tab:hover {
+  color: var(--ink-primary);
+  background: var(--bg-subtle);
+}
+
+html[data-theme="light"] :is(.learn-tab.active, .learn-pill-accent) {
+  color: var(--accent);
+  background: var(--bg-selected);
+  border-color: var(--border-accent);
+}
+
+html[data-theme="light"] :is(.learn-pill-ok, .learn-notice-ok) {
+  color: var(--status-ok);
+  background: var(--status-ok-bg);
+}
+
+html[data-theme="light"] :is(.learn-pill-err, .learn-notice-err) {
+  color: var(--status-err);
+  background: var(--status-err-bg);
+}
+
+html[data-theme="light"] .learn-notice {
+  border-color: color-mix(in srgb, currentColor 25%, transparent);
+}
+
+html[data-theme="light"] .learn-pill-warn {
+  color: var(--status-warn);
+  background: var(--status-warn-bg);
+}
+
+html[data-theme="light"] .learn-pos { color: var(--status-ok); }
+html[data-theme="light"] .learn-neg { color: var(--status-err); }
+
+html[data-theme="light"] :is(.learn-code-pre, .learn-table th) {
+  background: var(--bg-elevated);
+}

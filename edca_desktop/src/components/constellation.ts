@@ -1,11 +1,16 @@
 import type { GraphEdge, MemoryItem } from "../api/edcaClient";
 
+// DOM legends follow color-scheme. Canvas needs literal colors for its alpha stops.
+function category(label: string, light: string, dark: string) {
+  return { label, light, dark, color: `light-dark(${light}, ${dark})` };
+}
+
 export const kinds = {
-  decision_fact: { label: "事实与决策", color: "#55e2ee" },
-  experience: { label: "经历与经验", color: "#b397ff" },
-  plan: { label: "计划与目标", color: "#ffbf69" },
-  preference: { label: "长期偏好", color: "#ff8db8" },
-  fused: { label: "融合记忆", color: "#66edb5" },
+  decision_fact: category("事实与决策", "#087694", "#55e2ee"),
+  experience: category("经历与经验", "#7450bf", "#b397ff"),
+  plan: category("计划与目标", "#ab5d11", "#ffbf69"),
+  preference: category("长期偏好", "#be3970", "#ff8db8"),
+  fused: category("融合记忆", "#08785d", "#66edb5"),
 };
 export type Kind = keyof typeof kinds;
 export type KindFilter = Kind | "all";
@@ -51,7 +56,7 @@ export function disk(r: number, angle: number) {
 }
 
 export type Star = {
-  x: number; y: number; id: string; kind: Kind; color: string; item: MemoryItem;
+  x: number; y: number; id: string; kind: Kind; item: MemoryItem;
   rank: number; phase: number; r: number;
 };
 
@@ -113,7 +118,7 @@ export function makeSky(nodes: MemoryItem[], edges: GraphEdge[]) {
       }
       const rank = (m.pinned ? 4 : 0) + (key === "fused" ? 2 : 0) +
         (m.importance ?? 0.5) + Math.min(0.6, (links.get(id)?.length || 0) * 0.16) + rand() * 0.6;
-      const star: Star = { ...pos, kind: key, item: m, id, rank, color: kinds[key].color,
+      const star: Star = { ...pos, kind: key, item: m, id, rank,
         phase: rand() * tau, r: rank > 2 ? 4.3 : 1.1 + rand() ** 2 * 1.95 };
       const hash = Math.floor(pos.x / cell) * 1024 + Math.floor(pos.y / cell);
       const bucket = overlap.get(hash) || [];

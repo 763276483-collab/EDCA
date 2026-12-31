@@ -24,6 +24,7 @@ import { Answer, engine, Paper, Wave } from "../study/Media";
 import { excerpts } from "../study/excerpts";
 import { Marks } from "../study/Marks";
 import { useStudy } from "../study/useStudy";
+import { BookmarkBar, TurnBookmark, type BookmarkHandle } from "../study/BookmarkBar";
 import "../study/style.css";
 const actions: Tool[] = [
   { name: "解释", prompt: "用具体例子解释这段内容。" },
@@ -85,6 +86,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
     loaded = useRef(false),
     fileInput = useRef<HTMLInputElement>(null);
   const b = books.find((x) => x.id === t?.active);
+  const bookmarkBar = useRef<BookmarkHandle>(null);
   const columns = useColumns(!!b);
   const anchor = useRef<Mark | undefined>(undefined);
   const prev = t?.notes.find((n) => n.id === parent);
@@ -703,6 +705,8 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
           </section>
         )}
         <section className={"threadChat" + (empty ? " firstChat" : "")}>
+          <BookmarkBar key={t.id} ref={bookmarkBar} history={chat} turns={t.notes}
+            bookmarks={t.bookmarks} save={bookmarks => changeThread(t.id, { bookmarks })} />
           {empty ? (
             <div className="welcome">
               <BookOpen size={32} />
@@ -720,7 +724,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
               {t.notes.map((n) => {
                 const doc = docs.find((d) => d.id === n.source);
                 return (
-                  <div key={n.id} className="stNote">
+                  <div key={n.id} className="stNote" data-study-turn={n.id}>
                     {n.excerpts && (
                       <details>
                         <summary>本次使用的资料摘录</summary>
@@ -747,11 +751,15 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                         )}
                       </small>
                     )}
-                    <h4>{n.q}</h4>
+                    <div className="bm-question">
+                      <h4>{n.q}</h4>
+                      <TurnBookmark bar={bookmarkBar} id={n.id}
+                        saved={!!t.bookmarks?.some(m => m.turn === n.id && m.offset == null)} />
+                    </div>
                     <small>
                       {labels[n.agent || ""] || "学习助手"} {n.model || ""}
                     </small>
-                    <Answer text={n.a} />
+                    <div data-study-answer><Answer text={n.a} /></div>
                     {n.turn && <Waiting started={n.started} />}
                     {n.error && (
                       <p className="stErr">

@@ -130,4 +130,4 @@ def local_guide(kind: str, live: Dict[str, Any], *, wake: str, hotkey: str, stop
         scope = "仅指示与移动" if movement_only else "前台鼠标控制" if foreground else "键鼠仅限已授权应用"
         lines = [mode, f"麦克风 · {mic}", f"自动看屏 · {auto}",
                  "提问时整屏截图 · " + ("允许" if on_request else "关闭"), f"操作范围 · {scope}"]
-    return "\n".join(lines + [f"{stop} 停止操作，关闭 Skydive 结束收音"])
+    return "\n".join(lines + [f"{stop} 停止操作，关闭 AI 助手结束收音"])

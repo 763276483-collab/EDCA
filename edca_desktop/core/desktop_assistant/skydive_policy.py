@@ -109,7 +109,7 @@ def diagnose_skydive_error(
     ):
         return {
             "error_code": code,
-            "user_message": "执行器未连接，请重新启动 Skydive 会话。",
+            "user_message": "执行器未连接，请重新启动 AI 助手会话。",
             "resolution": {"id": "reconnect_executor", "kind": "reconnect_executor", "label": "重新连接执行器"},
         }
     if code == "elevated_window_forbidden":
