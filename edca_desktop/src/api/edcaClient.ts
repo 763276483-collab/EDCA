@@ -624,6 +624,16 @@ export const edcaApi = {
   workflow: <T,>(method: string, suffix = "", body?: unknown) =>
     req<T>(method, "/api/workflows" + suffix, body),
   studyAgents: () => req<{agents: {agent_type: string; display_name: string}[]}>("GET", "/api/study/agents"),
+  studyMic: async (id: string, action: "start" | "renew" | "end") => {
+    if (phoneTransport || !["127.0.0.1", "localhost"].includes(window.location.hostname))
+      throw Error("语音输入仅支持本机桌面端。");
+    return req<{ok: boolean}>("POST", "/api/study/dictation", {id, action}, AbortSignal.timeout(4000));
+  },
+  studyTranscribe: async (pcm16: string, signal: AbortSignal) => {
+    if (phoneTransport || !["127.0.0.1", "localhost"].includes(window.location.hostname))
+      throw Error("语音输入仅支持本机桌面端。");
+    return req<{text: string}>("POST", "/api/study/transcribe", {pcm16}, signal);
+  },
   studyModels: (agent: string) => req<GroupModelsResponse>("GET", "/api/study/models?agent_type=" + encodeURIComponent(agent)),
   studyTurn: (
     key: string, method: "GET" | "POST" | "DELETE",

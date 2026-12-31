@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { MessageSquarePlus, Quote, X } from "lucide-react";
+import { BookmarkPlus, Highlighter, MessageSquarePlus, PenLine, Quote, X } from "lucide-react";
 import "./answerSelection.css";
 
 export type AnswerExcerpt = { id: string; question: string; text: string };
-type Pick = { id: string; text: string; x: number; y: number };
+export type AnswerPassage = { id: string; text: string; offset: number; excerpt: string };
+export type MarkAction = "highlight" | "note" | "bookmark";
+type Pick = AnswerPassage & { x: number; y: number };
 const limit = 4000;
 
 function currentPick(history: HTMLElement): Pick | undefined {
@@ -26,17 +28,24 @@ function currentPick(history: HTMLElement): Pick | undefined {
     r.bottom > top && r.top < bottom && r.right > box.left && r.left < box.right);
   const last = lines[lines.length - 1];
   if (!last) return;
-  const x = Math.max(box.left + 4, Math.min(last.left, box.right - 128));
+  const raw = range.toString();
+  if (!raw.trim()) return;
+  const prefix = document.createRange();
+  prefix.selectNodeContents(root);
+  prefix.setEnd(range.startContainer, range.startOffset);
+  const offset = prefix.toString().length + raw.length - raw.trimStart().length;
+  const x = Math.max(6, Math.min(last.left, box.right - 344, innerWidth - 350));
   const y = last.bottom + 51 < bottom ? last.bottom + 7 : Math.max(top + 3, lines[0].top - 49);
-  return { id:root.dataset.answerId!, text, x, y };
+  return { id:root.dataset.answerId!, text, offset, excerpt: raw.trim(), x, y };
 }
 
-export function AnswerSelection({ history, onPick }: {
+export function AnswerSelection({ history, onPick, onMark }: {
   history: RefObject<HTMLDivElement>;
   onPick: (id:string, text:string) => void;
+  onMark: (pick: AnswerPassage, action: MarkAction) => void;
 }) {
   const [pick, set] = useState<Pick>();
-  const trigger = useRef<HTMLButtonElement>(null);
+  const trigger = useRef<HTMLDivElement>(null);
   useEffect(() => {
     let frame = 0;
     let dragging = false;
@@ -79,18 +88,22 @@ export function AnswerSelection({ history, onPick }: {
     };
   }, [history]);
   if (!pick) return null;
-  return createPortal(<button type="button" ref={trigger} className="answer-follow"
-    style={{ left: pick.x, top: pick.y }} aria-label="追问这段"
-    onPointerDown={e=>e.preventDefault()} onMouseDown={e=>e.preventDefault()}
-    onClick={()=>{
-      const text = pick.text.slice(0,limit).replace(/[\uD800-\uDBFF]$/, "");
-      window.getSelection()?.removeAllRanges();
-      set(undefined);
-      onPick(pick.id, text);
-    }}>
-    <MessageSquarePlus size={16}/>
-    {pick.text.length>limit ? "追问前 4000 字" : "追问这段"}
-  </button>, document.body);
+  const choose = (action?: MarkAction) => {
+    window.getSelection()?.removeAllRanges();
+    set(undefined);
+    if (action) onMark(pick, action);
+    else onPick(pick.id, pick.text.slice(0,limit).replace(/[\uD800-\uDBFF]$/, ""));
+  };
+  return createPortal(<div ref={trigger} className="answer-tools" role="group" aria-label="回答选段操作"
+    style={{ left: pick.x, top: pick.y }}
+    onPointerDown={e=>e.preventDefault()} onMouseDown={e=>e.preventDefault()}>
+    <button type="button" onClick={()=>choose("highlight")}><Highlighter size={15}/>标重点</button>
+    <button type="button" onClick={()=>choose("note")}><PenLine size={15}/>写批注</button>
+    <button type="button" onClick={()=>choose("bookmark")}><BookmarkPlus size={15}/>加书签</button>
+    <button type="button" aria-label="追问这段" className="answer-follow" onClick={()=>choose()}>
+      <MessageSquarePlus size={15}/>{pick.text.length>limit ? "追问前 4000 字" : "追问这段"}
+    </button>
+  </div>, document.body);
 }
 
 export function AnswerQuote({ item, onClear }: { item?: AnswerExcerpt; onClear?: () => void }) {

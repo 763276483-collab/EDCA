@@ -20,6 +20,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 import numpy as np
 
 from .skydive_router import ends_in_stop, is_stop_phrase
+from ..study_dictation import mic_focus
 
 _SAMPLE_RATE = 16000
 _CHUNK_SAMPLES = 1600  # 100ms frames
@@ -635,6 +636,14 @@ class SkydiveVoiceController:
 
         with self._lock:
             if not self.is_current(generation) or self._mode == "idle":
+                return
+            # A study question is not an ambient desktop command. Drop its
+            # entire tail, preserving the user's explicit PTT key and settings.
+            if self._mode == "continuous" and mic_focus.active():
+                if not self._discard_until_quiet:
+                    self._reset_capture_locked()
+                    self._discard_until_quiet = True
+                self._silence_samples = 0
                 return
             self._mic_level = min(1.0, rms * 8.0)
             if self._mode == "ptt_holding":

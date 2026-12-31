@@ -174,8 +174,10 @@
 .study dialog::backdrop {
   background: #020617aa;
 }
-.study form {
+.study .study-paste-form {
   width: min(560px, 70vw);
+  max-width: 100%;
+  box-sizing: border-box;
 }
 .stEmpty {
   margin: auto;
@@ -381,6 +383,55 @@
   padding: 7px;
   flex-shrink: 0;
 }
+.study .compose .stVoiceBtn {
+  border-radius: 50%;
+  padding: 7px;
+  flex: none;
+  color: var(--accent);
+  background: var(--bg-selected);
+  border-color: transparent;
+}
+.study .stVoiceBtn:hover { border-color: var(--accent); }
+.stVoiceLive, .stListening, .study .stVoiceError {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+.stVoiceLive, .stVoiceLive > span { flex: 1; color: var(--accent); }
+.study .stNoteMic, .studyMark .stNoteMic {
+  background: var(--bg-selected);
+  color: var(--accent);
+  border: none;
+  border-radius: 50%;
+  padding: 6px;
+}
+.studyMark .stVoiceLive { width: 100%; }
+.studyMark .stVoiceLive button { display: inline-flex; }
+.studyMark .stVoiceLive .stVoiceDone { background: var(--bg-selected); color: var(--accent); }
+.studyMark .stVoiceError { display: flex; color: var(--status-err); }
+.stVoiceLive > span { font-size: 12px; font-variant-numeric: tabular-nums; }
+.stVoiceLive button { flex: none; }
+.study .stVoiceDone { color: var(--accent-ink); background: var(--accent); gap: 3px; }
+.stMicLevel {
+  flex: 1;
+  height: 5px;
+  max-width: 110px;
+  border-radius: 4px;
+  background: var(--bg-selected);
+}
+.stMicLevel::before {
+  content: "";
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  border-radius: inherit;
+  transform: scaleX(var(--level,0));
+  transform-origin: left;
+  transition: transform .09s linear;
+}
+.study .stVoiceError { margin: 0 0 7px; color: var(--status-err); }
+.study .stVoiceError button { margin-left: auto; border: none; padding: 2px; }
 .study .stNote h4 {
   padding: 10px 15px;
   border-radius: 13px 13px 2px 13px;

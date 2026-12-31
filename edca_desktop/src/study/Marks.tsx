@@ -14,6 +14,7 @@ import { Book, Mark, uid, type MarkImageChange } from "./data";
 import "./marks.css";
 import { MarkImages } from "./MarkImages";
 import { summaryPreview } from "./answerSummary";
+import { useStudyVoice } from "./StudyVoice";
 
 type Box = { left: number; top: number; width: number; height: number };
 type Spot = { mark: Mark; boxes: Box[] };
@@ -453,6 +454,10 @@ export function Marks({ book, reader, persist, jump, quote, answers, bookmark, o
   }, [popup]);
   const el = reader.current;
   const active = popup?.kind === "edit" ? popup.mark : null;
+  const noteInput = useRef<HTMLTextAreaElement>(null);
+  const voice = useStudyVoice(noteInput, active?.body || "", body => {
+    if (active) edit({ ...active, body });
+  }, active?.id, !active);
   const linked = active ? replies(active) : [];
   // Reposition once when opening a passage. Typing and late summaries must not
   // take the reader away from an older reply they have selected.
@@ -574,13 +579,16 @@ export function Marks({ book, reader, persist, jump, quote, answers, bookmark, o
                   onChange={(e) => edit({ ...active, label: e.target.value })}
                 />
                 <textarea
+                  ref={noteInput}
                   key={active.id}
                   autoFocus={!active.body && !active.imageIds?.length && !linked.length}
                   aria-label="批注内容"
                   placeholder="写下想法，或粘贴图片…"
-                  value={active.body}
+                  value={voice.value}
+                  readOnly={voice.active}
                   onChange={(e) => edit({ ...active, body: e.target.value })}
                 />
+                {voice.notice}
                 <MarkImages book={book.id} key={"images-" + active.id} ids={active.imageIds || []}
                   change={images => {
                     const imageIds = [
@@ -590,7 +598,7 @@ export function Marks({ book, reader, persist, jump, quote, answers, bookmark, o
                     edit({ ...active, imageIds }, images);
                   }}/>
                 <div className="markHead">
-                  {confirm ? (
+                  {voice.active ? voice.controls : confirm ? (
                     <>
                       <button
                         className="remove"
@@ -605,6 +613,7 @@ export function Marks({ book, reader, persist, jump, quote, answers, bookmark, o
                     </>
                   ) : (
                     <>
+                      {voice.noteButton}
                       <button onClick={() => ask(active)}>问 AI</button>
                       {stored.some((m) => m.id === active.id) && (
                         <button

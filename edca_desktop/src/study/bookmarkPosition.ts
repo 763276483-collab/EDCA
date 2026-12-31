@@ -1,6 +1,11 @@
-// Old question bookmarks remain in storage. Their offsets do not refer to a document.
+// Answer offsets are local to one rendered turn and never refer to a document.
+// Older bookmarks have no kind or color and are still plain AI bookmarks.
 export type StudyBookmark = {
   id: string; turn: string; label: string; offset?: number; excerpt?: string;
+  color?: "gold" | "mint" | "pink";
+  body?: string;
+  bookmarked?: boolean;
+  quote?: string;
 };
 
 export type ReaderBookmark = {
@@ -66,7 +71,7 @@ function visibleText(root: HTMLElement, box: DOMRect) {
   }
 }
 
-function locate(root: HTMLElement, start: number, excerpt: string) {
+export function locate(root: HTMLElement, start: number, excerpt: string) {
   const raw = root.textContent || "";
   if (!raw.startsWith(excerpt, start)) {
     start = raw.indexOf(excerpt);

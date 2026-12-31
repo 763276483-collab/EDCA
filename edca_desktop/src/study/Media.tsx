@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import katex from "katex";
@@ -194,7 +194,8 @@ function Figure({ code }: { code: string }) {
     </>
   );
 }
-export function Answer({ text }: { text: string }) {
+// Keep rendered text nodes (and their highlight ranges) stable while typing.
+export const Answer = memo(function Answer({ text }: { text: string }) {
   return (
     <>
       {text.split(/(\x60{3}(?:svg|demo)\s*[\s\S]*?\x60{3})/gi).map((s, i) => {
@@ -263,4 +264,4 @@ export function Answer({ text }: { text: string }) {
       })}
     </>
   );
-}
+});

@@ -17,6 +17,7 @@ from .group_chat import (
     extract_session_and_text_from_jsonl, kill_process_tree,
 )
 from .privacy import redact_sensitive_text
+from .study_dictation import StudyDictation, mic_focus
 
 
 def _study_answer(raw):
@@ -90,8 +91,15 @@ class StudyChat:
         self.agents = agents
         self.lock = threading.RLock()
         self.turns = {}
+        self.dictation = StudyDictation()
 
     def handle(self, method, path, body, query, peer=None):
+        if path in ("/api/study/transcribe", "/api/study/dictation"):
+            if peer is not None or query:
+                return 403, {"error": "语音输入仅限本机学习工作台。"}
+            if method != "POST":
+                return 405, {"error": "请求方式不支持。"}
+            return mic_focus.handle(body) if path == "/api/study/dictation" else self.dictation.transcribe(body)
         if path == "/api/study/agents" and method == "GET":
             return 200, {"agents": [
                 {"agent_type": key, "display_name": meta["display_name"]}

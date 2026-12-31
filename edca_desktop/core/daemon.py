@@ -2742,6 +2742,9 @@ def run_daemon_server(host: str = "127.0.0.1", port: int = 0, data_dir: Optional
             limit = 8 * 1024 * 1024
             if parsed.path.startswith("/api/workflows"):
                 limit = 524288
+            elif method == "POST" and parsed.path == "/api/study/transcribe":
+                from .study_dictation import MAX_BODY
+                limit = MAX_BODY
             elif parsed.path.startswith(("/api/mobile/", "/api/study/")):
                 limit = 131072
             elif parsed.path.startswith("/api/curation/"):

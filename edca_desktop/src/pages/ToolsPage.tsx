@@ -4,10 +4,13 @@ import { useEffect, useLayoutEffect, useState, useRef } from "react";
 import {
   ArrowLeft,
   ArrowUp,
+  Bookmark,
+  BookmarkPlus,
   BookOpen,
   Check,
   FilePlus2,
   MessageSquare,
+  Mic,
   Paperclip,
   PencilLine,
   Plus,
@@ -27,6 +30,8 @@ import { excerpts } from "../study/excerpts";
 import { Marks } from "../study/Marks";
 import { revealAnswer } from "../study/summaryTurn";
 import { useStudy } from "../study/useStudy";
+import { useStudyVoice } from "../study/StudyVoice";
+import { useAnswerMarks } from "../study/AnswerMarks";
 import { BookmarkBar, type BookmarkHandle } from "../study/BookmarkBar";
 import { AnswerSelection, AnswerQuote, type AnswerExcerpt } from "../study/AnswerSelection";
 import "../study/style.css";
@@ -98,6 +103,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
   const b = books.find((x) => x.id === t?.active);
   const bookmarkBar = useRef<BookmarkHandle>(null);
   const columns = useColumns(!!b);
+  const voice = useStudyVoice(input, q, Q, t?.id, columns.cls.includes("hideRight"));
   const [answerTarget, jumpToAnswer] = useState<{ id: string }>();
   useLayoutEffect(() => {
     if (answerTarget) revealAnswer(chat.current, answerTarget.id);
@@ -113,6 +119,9 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
   const canSend = agents.some((x) => x.agent_type === agent);
   const busy = t?.notes.find((n) => n.turn);
   const followLatest = useRef(true);
+  const answerMarks = useAnswerMarks(chat, t,
+    bookmarks => t && changeThread(t.id, { bookmarks }),
+    () => { followLatest.current = false; columns.openChat(); }, fail);
   useLayoutEffect(() => {
     const list = chat.current;
     if (!busy?.turn || !list?.lastElementChild) return;
@@ -254,7 +263,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
     }
   }
   async function send() {
-    if (!t || !q.trim() || busy || !canSend || importing || searching) return;
+    if (!t || !q.trim() || busy || !canSend || importing || searching || voice.active || q.length > 3200) return;
     if (b && !loaded.current && !quote && !prev) {
       fail("资料尚未加载完成");
       return;
@@ -379,6 +388,12 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
       </form>
     );
   }
+  const bookmarkStrip = <BookmarkBar
+    key={"bookmarks-" + (b?.id || t.id)} ref={bookmarkBar} reader={reader} page={b?.page || 0}
+    marks={b?.readerBookmarks} answers={answerMarks}
+    onPage={page => b && open(b, page, 0)}
+    save={readerBookmarks => b && updateBook(b.id, { readerBookmarks })}
+  />;
   const compose = (
     <div className="compose">
       <AnswerQuote item={answerExcerpt} onClear={() => {
@@ -400,9 +415,9 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
       )}
       <textarea
         ref={input}
-        readOnly={searching}
+        readOnly={searching || voice.active}
         maxLength={3200}
-        value={q}
+        value={voice.value}
         onChange={(e) => Q(e.target.value)}
         onKeyDown={(e) => {
           if (
@@ -416,12 +431,16 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
           }
         }}
         placeholder={
+          voice.active ? "请说出你的问题，完成后可以编辑…" :
           answerExcerpt ? "针对这段回答继续提问…" :
           b ? "询问当前资料，或选中一段原文…" : "输入学习问题，或添加资料…"
         }
         rows={3}
       />
+      {voice.notice}
+      {q.length > 3200 && <small role="alert">问题超过 3200 字，请删减后再发送。</small>}
       <div className="stRow">
+        {voice.active ? voice.controls : <>
         <button
           aria-label="添加资料"
           title="添加资料"
@@ -470,6 +489,10 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
               </option>
             ))}
         </select>
+        <button type="button" className="stVoiceBtn" aria-label="语音输入"
+          title="语音输入 · 本机识别，完成后可编辑" disabled={searching || importing}
+          onMouseDown={e => e.preventDefault()} onClick={voice.start}><Mic size={17}/></button>
+        </>}
         {searching ? (
           <button aria-label="取消检索" onClick={() => search.current?.abort()}>
             <Square size={15} />
@@ -481,12 +504,12 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
           >
             <Square size={15} />
           </button>
-        ) : (
+        ) : !voice.active && (
           <button
             className="stSend"
             aria-label="发送"
             title="发送 · Enter"
-            disabled={!q.trim() || !canSend || importing}
+            disabled={!q.trim() || !canSend || importing || q.length > 3200}
             onClick={send}
           >
             <ArrowUp size={19} />
@@ -497,6 +520,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
   );
   return (
     <div className="study">
+      {answerMarks.editor}
       <header>
         <button onClick={onBack}>
           <ArrowLeft size={16} />
@@ -682,15 +706,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                 <X size={14} />
               </button>
             </div>
-            <BookmarkBar
-              key={b.id}
-              ref={bookmarkBar}
-              reader={reader}
-              page={b.page}
-              marks={b.readerBookmarks}
-              onPage={(page) => open(b, page, 0)}
-              save={(readerBookmarks) => updateBook(b.id, { readerBookmarks })}
-            />
+            {bookmarkStrip}
             <div
               className="stRead"
               ref={reader}
@@ -768,6 +784,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
           </section>
         )}
         <section className={"threadChat" + (empty ? " firstChat" : "")}>
+          {!b && !empty && bookmarkStrip}
           {empty ? (
             <div className="welcome">
               <BookOpen size={32} />
@@ -786,6 +803,8 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
               {!t.notes.length && <p>选中原文提问，或直接询问当前页。</p>}
               {t.notes.map((n) => {
                 const doc = docs.find((d) => d.id === n.source);
+                const saved = answerMarks.marks.filter(m => m.turn === n.id);
+                const pinned = saved.some(m => m.offset == null);
                 return (
                   <div key={n.id} data-note-id={n.id} className="stNote">
                     {n.excerpts && (
@@ -820,12 +839,16 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                       {labels[n.agent || ""] || "学习助手"} {n.model || ""}
                     </small>
                     {!!n.a && <div data-answer-id={n.id}><Answer text={n.a} /></div>}
+                    {saved.filter(m => m.body).map(m =>
+                      <button className="answer-note" key={m.id} onClick={() => answerMarks.edit(m)}
+                        title="查看或编辑回答批注"><PencilLine size={14}/><span>{m.body}</span></button>)}
                     <ReferenceSources hits={n.references} load={id => readReference(t.id, id)} />
                     {n.turn && <Waiting started={n.started} turn={n.turn} statuses={statuses} />}
                     {n.error && (
                       <p className="stErr">
                         {n.error}{" "}
                         <button
+                          disabled={voice.active}
                           onClick={() => {
                             Q(n.q);
                             if (doc) {
@@ -844,6 +867,11 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
                     )}
                     {n.a && (
                       <div className="stRow wrap">
+                        <button onClick={() => answerMarks.whole(n.id, n.q)} title="给整条 AI 回答加书签"
+                          className={pinned ? "chosen" : undefined}>
+                          {pinned ? <Bookmark size={14} fill="currentColor"/> : <BookmarkPlus size={14}/>}
+                          {pinned ? "编辑书签" : "加书签"}
+                        </button>
                         <button
                           onClick={() =>
                             void add(n.q.slice(0, 48) + ".md", n.a).catch(warn)
@@ -877,7 +905,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
               })}
             </div>
           )}
-          {!searching && <AnswerSelection key={t.id} history={chat} onPick={(id, text) => {
+          {!searching && <AnswerSelection key={t.id} history={chat} onMark={answerMarks.choose} onPick={(id, text) => {
             const note = t.notes.find(row => row.id === id);
             if (!note?.a) return;
             S("");
@@ -890,6 +918,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
               {actions.concat(tools).map((a, i) => (
                 <button
                   key={i}
+                  disabled={voice.active}
                   onClick={() => {
                     Q(a.prompt);
                     input.current?.focus();
@@ -947,6 +976,7 @@ export default function ToolsPage({ onBack }: { onBack: () => void }) {
       </div>
       <dialog ref={paste}>
         <form
+          className="study-paste-form"
           onSubmit={(e) => {
             e.preventDefault();
             const f = e.currentTarget,
